@@ -72,8 +72,8 @@ constexpr uint64_t padded(uint64_t rows) { return (rows + 31) / 32 * 32; }
 
 }  // namespace
 
-struct mv_engine {
-  mv_config c;
+struct ulm_engine {
+  ulm_config c;
   id<MTLDevice> device;
   id<MTLCommandQueue> queue;
   id<MTLLibrary> library;
@@ -91,7 +91,7 @@ struct mv_engine {
   bool tensor = false, has_accelerators = false;
   int share = 1;           // query heads per attention threadgroup
   int attention_sgs = 16;  // simdgroups per attention threadgroup
-  Slot slots[MV_SLOTS];
+  Slot slots[ULM_SLOTS];
   int next_slot = 0;
   int previous_slot = 0;
   std::string device_name;
@@ -179,7 +179,7 @@ bool uses_tensor(const Linear& l, int n) { return l.group_sums && n >= kTensorTh
 
 // Prepares the input of the linear layers that read it next. Returns whether they
 // must wait for it.
-bool encode_sums(mv_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, int n) {
+bool encode_sums(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, int n) {
   if (!uses_tensor(l, n)) return false;
   [e setComputePipelineState:l.group_sums];
   bind(e, 0, in);
@@ -189,7 +189,7 @@ bool encode_sums(mv_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, int
   return true;
 }
 
-void encode_tiles(mv_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, id<MTLBuffer> out,
+void encode_tiles(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, id<MTLBuffer> out,
                   int n) {
   for (int done = 0; done < n;) {
     const int left = n - done;
@@ -210,7 +210,7 @@ void encode_tiles(mv_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, id
   }
 }
 
-void encode_linear(mv_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, id<MTLBuffer> out,
+void encode_linear(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, id<MTLBuffer> out,
                    int n) {
   const bool matrix = l.qmm && n >= kMatrixThreshold;
   [e setComputePipelineState:matrix ? l.qmm : l.qmv];
@@ -232,7 +232,7 @@ void encode_linear(mv_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, i
   }
 }
 
-void encode_norm(mv_engine* m, Encoder e, const Span& weight, bool add, int n) {
+void encode_norm(ulm_engine* m, Encoder e, const Span& weight, bool add, int n) {
   [e setComputePipelineState:add ? m->add_norm : m->norm];
   bind(e, 0, m->h);
   bind(e, 1, m->d);
@@ -242,8 +242,8 @@ void encode_norm(mv_engine* m, Encoder e, const Span& weight, bool add, int n) {
   [e dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(8 * 32, 1, 1)];
 }
 
-void encode_attention(mv_engine* m, Encoder e, const Layer& l, const Slot& s) {
-  const mv_config& c = m->c;
+void encode_attention(ulm_engine* m, Encoder e, const Layer& l, const Slot& s) {
+  const ulm_config& c = m->c;
   bind(e, 0, m->rotated);
   bind(e, 2, s.pos);
   bind(e, 3, s.seq);
@@ -270,8 +270,8 @@ void encode_attention(mv_engine* m, Encoder e, const Layer& l, const Slot& s) {
   }
 }
 
-void encode_step(mv_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int n) {
-  const mv_config& c = m->c;
+void encode_step(ulm_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int n) {
+  const ulm_config& c = m->c;
   [e setComputePipelineState:m->embed];
   bind(e, 0, m->embedding.weight);
   bind(e, 1, m->embedding.scales);
@@ -362,24 +362,24 @@ void encode_step(mv_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int n
 
 }  // namespace
 
-const char* mv_error(void) { return g_error.c_str(); }
+const char* ulm_error(void) { return g_error.c_str(); }
 
-uint64_t mv_memory_budget(void) {
+uint64_t ulm_memory_budget(void) {
   @autoreleasepool {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     return device ? device.recommendedMaxWorkingSetSize : 0;
   }
 }
 
-int mv_uses_tensor(mv_engine* m) { return m->tensor; }
+int ulm_uses_tensor(ulm_engine* m) { return m->tensor; }
 
-int mv_has_accelerators(mv_engine* m) { return m->has_accelerators; }
+int ulm_has_accelerators(ulm_engine* m) { return m->has_accelerators; }
 
-const char* mv_device_name(mv_engine* m) { return m->device_name.c_str(); }
+const char* ulm_device_name(ulm_engine* m) { return m->device_name.c_str(); }
 
-mv_engine* mv_create(const mv_config* config, const char* source, const float* inv_freq) {
+ulm_engine* ulm_create(const ulm_config* config, const char* source, const float* inv_freq) {
   @autoreleasepool {
-    const mv_config& c = *config;
+    const ulm_config& c = *config;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     if (!device) {
       fail("no Metal device");
@@ -429,7 +429,7 @@ mv_engine* mv_create(const mv_config* config, const char* source, const float* i
       return nullptr;
     }
 
-    mv_engine* m = new mv_engine();
+    ulm_engine* m = new ulm_engine();
     m->c = c;
     m->device = device;
     m->device_name = device.name.UTF8String;
@@ -462,7 +462,7 @@ mv_engine* mv_create(const mv_config* config, const char* source, const float* i
       s.runs = m->allocate(n * 8);
       s.tables = m->allocate((uint64_t)c.max_seqs * c.max_blocks * 4);
       s.out_rows = m->allocate(c.max_seqs * 4);
-      s.samples = m->allocate(c.max_seqs * sizeof(mv_sample));
+      s.samples = m->allocate(c.max_seqs * sizeof(ulm_sample));
       s.out = m->allocate(c.max_seqs * 4);
       s.logits = m->allocate(seqs * c.vocab * two);
     }
@@ -483,7 +483,7 @@ mv_engine* mv_create(const mv_config* config, const char* source, const float* i
   }
 }
 
-void mv_destroy(mv_engine* m) {
+void ulm_destroy(ulm_engine* m) {
   if (!m) return;
   @autoreleasepool {
     for (Slot& s : m->slots) [s.commands waitUntilCompleted];
@@ -497,7 +497,7 @@ void mv_destroy(mv_engine* m) {
   }
 }
 
-int mv_add_file(mv_engine* m, const char* path, uint64_t data_start) {
+int ulm_add_file(ulm_engine* m, const char* path, uint64_t data_start) {
   @autoreleasepool {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return fail(std::string("cannot open ") + path);
@@ -545,7 +545,7 @@ int mv_add_file(mv_engine* m, const char* path, uint64_t data_start) {
   }
 }
 
-int mv_set_tensor(mv_engine* m, const char* name, int file, uint64_t offset) {
+int ulm_set_tensor(ulm_engine* m, const char* name, int file, uint64_t offset) {
   if (file < 0 || file >= (int)m->files.size()) return fail("no such file");
   const File& f = m->files[file];
   if (f.data_start + offset >= f.buffer.length) return fail(std::string("bad offset for ") + name);
@@ -553,9 +553,9 @@ int mv_set_tensor(mv_engine* m, const char* name, int file, uint64_t offset) {
   return 0;
 }
 
-int mv_finalize(mv_engine* m) {
+int ulm_finalize(ulm_engine* m) {
   @autoreleasepool {
-    const mv_config& c = m->c;
+    const ulm_config& c = m->c;
     const int q_out = c.heads * c.head_dim, kv_out = c.kv_heads * c.head_dim;
     if (!m->find("model.embed_tokens", c.dim, c.vocab, m->embedding)) return -1;
     if (!m->find("model.norm.weight", m->final_norm)) return -1;
@@ -619,11 +619,11 @@ int mv_finalize(mv_engine* m) {
   }
 }
 
-int mv_submit(mv_engine* m, int n, const int32_t* tokens, const int32_t* pos, const int32_t* seq,
+int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, const int32_t* seq,
               int n_seqs, const int32_t* tables, int n_out, const int32_t* out_rows,
-              const mv_sample* samples) {
+              const ulm_sample* samples) {
   @autoreleasepool {
-    const mv_config& c = m->c;
+    const ulm_config& c = m->c;
     if (n < 1 || n > c.max_tokens || n_seqs < 1 || n_seqs > c.max_seqs || n_out < 0 ||
         n_out > c.max_seqs)
       return fail("step is empty or too large");
@@ -647,7 +647,7 @@ int mv_submit(mv_engine* m, int n, const int32_t* tokens, const int32_t* pos, co
     memcpy(s.seq.contents, seq, n * 4);
     memcpy(s.tables.contents, tables, (size_t)n_seqs * c.max_blocks * 4);
     memcpy(s.out_rows.contents, out_rows, n_out * 4);
-    memcpy(s.samples.contents, samples, n_out * sizeof(mv_sample));
+    memcpy(s.samples.contents, samples, n_out * sizeof(ulm_sample));
     s.n_out = n_out;
     // Stretches of consecutive tokens go to the prompt kernel, the rest one by one.
     int* singles = (int*)s.singles.contents;
@@ -671,14 +671,14 @@ int mv_submit(mv_engine* m, int n, const int32_t* tokens, const int32_t* pos, co
     [commands commit];
     s.commands = commands;
     m->previous_slot = index;
-    m->next_slot = (index + 1) % MV_SLOTS;
+    m->next_slot = (index + 1) % ULM_SLOTS;
     return index;
   }
 }
 
-int mv_wait(mv_engine* m, int slot, int32_t* out, double* gpu_seconds) {
+int ulm_wait(ulm_engine* m, int slot, int32_t* out, double* gpu_seconds) {
   @autoreleasepool {
-    if (slot < 0 || slot >= MV_SLOTS || !m->slots[slot].commands) return fail("no such step");
+    if (slot < 0 || slot >= ULM_SLOTS || !m->slots[slot].commands) return fail("no such step");
     Slot& s = m->slots[slot];
     [s.commands waitUntilCompleted];
     id<MTLCommandBuffer> commands = s.commands;
@@ -691,6 +691,6 @@ int mv_wait(mv_engine* m, int slot, int32_t* out, double* gpu_seconds) {
   }
 }
 
-const uint16_t* mv_logits(mv_engine* m, int slot) {
+const uint16_t* ulm_logits(ulm_engine* m, int slot) {
   return (const uint16_t*)m->slots[slot].logits.contents;
 }
