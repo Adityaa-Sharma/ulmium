@@ -59,7 +59,8 @@ const uint16_t* ulm_logits(ulm_engine* e, int slot);
 const uint16_t* ulm_hidden(ulm_engine* e, int slot);
 
 // Multiplies n tokens [n][in] by one matrix of the first layer, such as "q", the way a
-// step of n tokens does. y is [n][out]. For tests, with no step in flight.
+// step of n tokens does. y is [n][out]. "mlp" runs the whole MLP, and "gate" and "up" keep
+// 16-bit activations as they are only rounded there. For tests, with no step in flight.
 int ulm_multiply(ulm_engine* e, const char* name, const uint16_t* x, int n, uint16_t* y);
 
 // Whether the kernels for the neural accelerators are in use.

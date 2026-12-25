@@ -51,7 +51,7 @@ class Checkpoint:
         self.rng = np.random.default_rng(bits)
         self.qk_norm, self.bits, self.group, self.kind = qk_norm, bits, group, kind
         self.heads, self.kv_heads = heads, kv_heads
-        self.w, self.raw = {}, {}
+        self.w, self.raw, self.middle = {}, {}, {}
         self.linear("model.embed_tokens", vocab, DIM, 1.0)
         if not tied:
             self.linear("lm_head", vocab, DIM, 1.0)
@@ -109,6 +109,7 @@ class Checkpoint:
         )
         scales, s = self.small((2 * spread / levels).astype(np.float32))
         biases, b = self.small((-spread).astype(np.float32))
+        self.middle[name] = b + 8 * s
         packed = q if self.bits == 8 else q[:, ::2] | (q[:, 1::2] << 4)
         self.raw[name + ".weight"] = ("U32", packed.copy().view(np.uint32))
         self.raw[name + ".scales"] = (self.kind, scales)
@@ -247,25 +248,54 @@ def test_multiply(loaded, n):
         x = rng.normal(size=(n, w.shape[1])) * rng.choice([0.01, 1, 30], (n, w.shape[1]))
         x[0, :64] = 0
         stored, x = checkpoint.small(x.astype(np.float32))
-        y = np.zeros((n, len(w)), np.uint16)
-        model._check(
-            model._lib.ulm_multiply(
-                model._handle, name.encode(), stored.tobytes(), n, y.ctypes.data
-            )
-        )
-        got = from_bfloat(y) if checkpoint.kind == "BF16" else y.view(np.float16)
+        got = run(model, checkpoint.kind, name, stored, len(w))
         want = x @ w.T
-        rows = rounded(model, n)
+        rows = rounded(model, n) if name not in ("gate", "up") else None  # see test_mlp
         if rows is not None and rows.any():
             # The rounding error only meets the part of a weight above the 8th level.
-            raw = checkpoint.raw[f"model.layers.0.{full}.scales"][1]
-            scales = from_bfloat(raw) if checkpoint.kind == "BF16" else raw.astype(np.float32)
-            biases = checkpoint.raw[f"model.layers.0.{full}.biases"][1]
-            biases = from_bfloat(biases) if checkpoint.kind == "BF16" else biases.astype(float)
-            middle = np.repeat(biases + 8 * scales, 64, axis=1)
+            middle = np.repeat(checkpoint.middle[f"model.layers.0.{full}"], 64, axis=1)
             want = want + ((to_int8(x) - x) * rows[:, None]) @ (w - middle).T
         error = np.abs(got - want).max(1) / np.abs(want).max(1)
         assert error.max() < 0.01, f"{name}: relative error {error.max():.4f}"
+
+
+def run(model, kind, name, x, out):
+    y = np.zeros((len(x), out), np.uint16)
+    model._check(
+        model._lib.ulm_multiply(model._handle, name.encode(), x.tobytes(), len(x), y.ctypes.data)
+    )
+    return from_bfloat(y) if kind == "BF16" else y.view(np.float16)
+
+
+@pytest.mark.parametrize("n", [1, 16, 63, 64, 65, 100, 128])
+def test_mlp(loaded, n):
+    checkpoint, model = loaded
+    w = {a: checkpoint.w[f"model.layers.0.mlp.{a}_proj"].T for a in ("gate", "up", "down")}
+    x = np.random.default_rng(n).normal(size=(n, DIM))
+    _, x = checkpoint.small(x.astype(np.float32))
+    # Leave out values halfway between two integers, which may round either way.
+    groups = x.reshape(n, -1, 64)
+    codes = groups * 127 / np.abs(groups).max(-1, keepdims=True)
+    x[(np.abs(codes % 1 - 0.5) < 1e-4).reshape(x.shape)] = 0
+    stored, x = checkpoint.small(x)
+    got = run(model, checkpoint.kind, "mlp", stored, DIM)
+    rows = rounded(model, n)
+
+    def near(x):
+        return x if rows is None else np.where(rows[:, None], to_int8(x), x)
+
+    # The engine rounds with exact sums, which adds back the error's share of the bias.
+    def linear(x, name):
+        full = f"model.layers.0.mlp.{name}_proj"
+        middle = np.repeat(checkpoint.middle[full], checkpoint.group, axis=1).T
+        return x @ w[name] + (near(x) - x) @ (w[name] - middle)
+
+    g = linear(x, "gate")
+    # The engine rounds what it would have stored, a 16-bit value.
+    _, inner = checkpoint.small((g / (1 + np.exp(-g)) * linear(x, "up")).astype(np.float32))
+    want = linear(inner, "down")
+    error = np.abs(got - want).max(1) / np.abs(want).max(1)
+    assert error.max() < 0.01, f"relative error {error.max():.4f}"
 
 
 def table(model, *blocks):
@@ -402,7 +432,18 @@ def test_embeddings(loaded, monkeypatch):
     scheduler.add(alone)
     while scheduler.busy:
         scheduler.step()
-    assert chat.output == alone.output
+    if model.uses_int8:
+        # Which tokens share a step decides which are rounded, so the outputs may differ.
+        # But every token must be a best one, as far as rounding lets the engine tell.
+        tokens = np.array(chat.prompt + chat.output)
+        mask = np.zeros(len(tokens), bool)
+        mask[: len(chat.prompt)] = seen[tuple(chat.prompt)]
+        want, near = checkpoint.forward(tokens), checkpoint.forward(tokens, mask)
+        for i, token in enumerate(chat.output, len(chat.prompt) - 1):
+            off = (0.03 + 2 * distance(near[i], want[i])) * np.abs(want[i]).max()
+            assert want[i][token] > want[i].max() - 2 * off
+    else:
+        assert chat.output == alone.output
     assert scheduler.pool.free == model.config.blocks
 
 
