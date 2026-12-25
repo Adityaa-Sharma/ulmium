@@ -6,8 +6,8 @@ Ulmium is an LLM inference engine for Apple silicon, with its own Metal kernels.
 many requests at once like vLLM and SGLang, and it does not use MLX, PyTorch or
 llama.cpp.
 
-Version 0.1 is an early build. It runs Llama and Qwen3 text models from 4-bit and
-8-bit MLX checkpoints.
+Version 0.1 is an early build. It runs Llama and Qwen3 text models and Qwen3
+embedding models from 4-bit and 8-bit MLX checkpoints.
 
 ## How it works
 
@@ -53,6 +53,21 @@ llm = LLM("mlx-community/Qwen3-0.6B-4bit")
 print(llm.generate(["The capital of France is"], max_tokens=16))
 ```
 
+### Embeddings
+
+Embedding models that use the last token of a text, such as Qwen3-Embedding, work
+through `/v1/embeddings` or from Python:
+
+```python
+llm = LLM("mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ")
+vectors = llm.embed(["What is the capital of China?", "Beijing is the capital of China."])
+```
+
+Vectors have unit length. `dimensions` shortens them, which only keeps its quality in
+models trained for it, as Qwen3-Embedding is. Ulmium adds no instructions to your
+texts. For search, the Qwen3-Embedding authors recommend writing queries as
+`Instruct: <task>\nQuery:<query>` and leaving documents as they are.
+
 ## Test and measure
 
 ```sh
@@ -64,6 +79,6 @@ The Metal tests compare logits with a plain NumPy version of the model.
 
 ## Not done yet
 
-- Embedding and reranking models
+- Reranking models, and embedding models that average their tokens
 - Mixture-of-experts models, Gemma, and GGUF files
 - Structured output and tool call parsing

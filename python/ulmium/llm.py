@@ -1,6 +1,8 @@
-"""Offline generation."""
+"""Offline generation and embeddings."""
 
 from pathlib import Path
+
+import numpy as np
 
 from .engine import Model
 from .scheduler import Request, Scheduler
@@ -42,6 +44,15 @@ class LLM:
             Request(self.text.encode(p), stop_ids=self.text.stop_ids, **sampling) for p in prompts
         ]
         return [self.text.tokenizer.decode(r.output) for r in self.run(requests)]
+
+    def embed(self, texts: list[str | list[int]], dimensions: int | None = None) -> np.ndarray:
+        """Returns one unit-length vector per text, as rows of a float32 array."""
+        size = self.model.config.dim if dimensions is None else dimensions
+        if size < 1:
+            raise ValueError("dimensions must be at least 1")
+        prompts = [self.text.encode(t) if isinstance(t, str) else t for t in texts]
+        requests = self.run([Request(p, embed=size) for p in prompts])
+        return np.array([r.vector for r in requests], np.float32).reshape(-1, size)
 
     def close(self):
         self.model.close()

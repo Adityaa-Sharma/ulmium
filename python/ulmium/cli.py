@@ -111,7 +111,7 @@ def main():
         p.set_defaults(run=run)
         p.add_argument("model", help="checkpoint folder or Hugging Face id")
         p.add_argument("--max-context", type=int, default=8192, help="tokens per request")
-        p.add_argument("--max-seqs", type=int, default=32, help="requests per step")
+        p.add_argument("--max-seqs", type=int, default=32, help="requests generating at once")
         p.add_argument("--max-tokens-per-step", type=int, default=512)
         p.add_argument("--kv-gb", type=float, help="KV cache size (default: chosen from memory)")
         return p
@@ -147,6 +147,8 @@ def main():
         sys.exit(f"error: {error}")
     try:
         args.run(args, llm)
+    except ValueError as error:
+        sys.exit(f"error: {error}")
     finally:
         llm.close()
 
