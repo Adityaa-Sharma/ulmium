@@ -8,6 +8,7 @@
 //   DIM, HEADS, KV_HEADS, HEAD_DIM, VOCAB, QK_NORM, EPS
 //   BLOCK    tokens per KV block
 //   MAX_BLOCKS  entries per sequence in the block table
+//   TENSOR   whether to build the kernels that use the GPU's neural accelerators
 //
 // A step works on a flat list of N tokens. Each token knows its sequence and its
 // position, so prompt and decode tokens from different requests share a step
@@ -168,6 +169,91 @@ kernel void qmm(device const uchar* w [[buffer(0)]],
     for (int i = 0; i < 8; i++) o[i] = T(xd[i]);
   }
 }
+
+#if TENSOR
+// The same product on the neural accelerators (Apple10 and later). They multiply x
+// by the packed weights q as stored, but cannot apply our scales, so each
+// quantization group g is one product, scaled in registers:
+//   y = sum over g of (x_g * q_g) * scale_g + sum(x_g) * bias_g
+// The bias part is a small product of its own, with the sums from group_sums.
+kernel void group_sums(device const T* x [[buffer(0)]],
+                       device float* sums [[buffer(1)]],
+                       uint2 p [[thread_position_in_grid]]) {
+  x += p.y * IN + p.x * GROUP;
+  float sum = 0;
+  for (int i = 0; i < GROUP; i++) sum += float(x[i]);
+  sums[p.y * (IN / GROUP) + p.x] = sum;
+}
+
+#if BITS == 4
+typedef uint4b_format Packed;
+#else
+typedef uchar Packed;
+#endif
+
+// Simdgroups per threadgroup: SG_ROWS x SG_COLS, each with a ROWS x 32 output tile.
+// Buffers are padded to 32 rows, so tiles never need bounds checks.
+constant int SG_ROWS [[function_constant(3)]];
+constant int SG_COLS [[function_constant(4)]];
+
+template <int ROWS>
+kernel void qmm_tensor(device uchar* w [[buffer(0)]],
+                       device const T* scales [[buffer(1)]],
+                       device T* biases [[buffer(2)]],
+                       device T* x [[buffer(3)]],
+                       device T* y [[buffer(4)]],
+                       device float* sums [[buffer(5)]],
+                       uint2 tg [[threadgroup_position_in_grid]],
+                       uint sg [[simdgroup_index_in_threadgroup]],
+                       threadgroup float* shared [[threadgroup(0)]]) {
+  using namespace mpp::tensor_ops;
+  constexpr int COLS = 32;
+  const int groups = IN / GROUP;
+  const int out0 = (tg.x * SG_COLS + sg % SG_COLS) * COLS;
+  const int tok0 = (tg.y * SG_ROWS + sg / SG_COLS) * ROWS;
+  w += ulong(out0) * (IN * BITS / 8);
+  scales += ulong(out0) * groups;
+  biases += ulong(out0) * groups;
+  x += tok0 * IN;
+  sums += tok0 * groups;
+  shared += sg * ROWS * COLS;
+
+  // A cooperative tensor's layout depends on its operation, so the bias product
+  // reaches the other one through memory.
+  constexpr auto bias_shape =
+      matmul2d_descriptor(ROWS, COLS, static_cast<int>(dynamic_extent), false, true);
+  matmul2d<bias_shape, execution_simdgroup> bias_product;
+  tensor s(sums, dextents<int, 2>(groups, ROWS), array<int, 2>{1, groups});
+  tensor b(biases, dextents<int, 2>(groups, COLS), array<int, 2>{1, groups});
+  tensor start(shared, extents<int, COLS, ROWS>(), array<int, 2>{1, COLS});
+  bias_product.run(s, b, start);
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+
+  using X = tensor<device T, extents<int, GROUP, ROWS>, tensor_inline>;
+  using W = tensor<device Packed, extents<int, GROUP, COLS>, tensor_inline>;
+  constexpr auto shape = matmul2d_descriptor(ROWS, COLS, GROUP, false, true);
+  matmul2d<shape, execution_simdgroup> product;
+  auto acc = product.template get_destination_cooperative_tensor<X, W, float>();
+  acc.load(start);
+  for (int g = 0; g < groups; g++) {
+    X xg(x + g * GROUP, extents<int, GROUP, ROWS>(), array<int, 2>{1, IN});
+    W wg(w + g * (GROUP * BITS / 8), extents<int, GROUP, COLS>(), array<int, 2>{1, IN});
+    auto part = product.template get_destination_cooperative_tensor<X, W, float>();
+    product.run(xg, wg, part);
+#pragma clang loop unroll(full)
+    for (ushort i = 0; i < part.get_capacity(); i++)
+      acc[i] += part[i] * float(scales[part.get_multidimensional_index(i)[0] * groups + g]);
+  }
+  auto rounded = product.template get_destination_cooperative_tensor<X, W, T>();
+#pragma clang loop unroll(full)
+  for (ushort i = 0; i < rounded.get_capacity(); i++) rounded[i] = T(acc[i]);
+  tensor out(y + tok0 * OUT + out0, extents<int, COLS, ROWS>(), array<int, 2>{1, OUT});
+  rounded.store(out);
+}
+template [[host_name("qmm_tensor8")]] kernel decltype(qmm_tensor<8>) qmm_tensor<8>;
+template [[host_name("qmm_tensor16")]] kernel decltype(qmm_tensor<16>) qmm_tensor<16>;
+template [[host_name("qmm_tensor32")]] kernel decltype(qmm_tensor<32>) qmm_tensor<32>;
+#endif
 
 // ---------------------------------------------------------------- norms, MLP
 

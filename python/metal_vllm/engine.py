@@ -17,7 +17,7 @@ class Config(C.Structure):
         (name, C.c_int32)
         for name in (
             "vocab dim hidden layers heads kv_heads head_dim bits group qk_norm bfloat "
-            "block_tokens blocks max_blocks max_tokens max_seqs"
+            "block_tokens blocks max_blocks max_tokens max_seqs tensor"
         ).split()
     ] + [("eps", C.c_float)]
 
@@ -42,6 +42,7 @@ def _library():
         ("mv_submit", i, [p, i, p, p, p, i, p, i, p, p]),
         ("mv_wait", i, [p, i, p, C.POINTER(C.c_double)]),
         ("mv_logits", p, [p, i]),
+        ("mv_uses_tensor", i, [p]),
         ("mv_device_name", s, [p]),
         ("mv_memory_budget", C.c_uint64, []),
     ]:
@@ -87,7 +88,9 @@ class Model:
         max_seqs: int = 32,
         max_tokens: int = 512,
         kv_gb: float | None = None,
+        tensor: bool = True,
     ):
+        """tensor=False keeps to the kernels for GPUs without neural accelerators."""
         self._handle = None
         path = Path(path)
         cfg = json.loads((path / "config.json").read_text())
@@ -167,6 +170,7 @@ class Model:
             max_blocks=max_blocks,
             max_tokens=max_tokens,
             max_seqs=max_seqs,
+            tensor=tensor,
             eps=cfg["rms_norm_eps"],
         )
         source = (HERE / "kernels.metal").read_bytes()
@@ -183,6 +187,7 @@ class Model:
                 self._check(lib.mv_set_tensor(self._handle, name.encode(), index, offset))
         self._check(lib.mv_finalize(self._handle))
         self.device = lib.mv_device_name(self._handle).decode()
+        self.uses_tensor = bool(lib.mv_uses_tensor(self._handle))
 
     @staticmethod
     def _check_shapes(tensors, dim, hidden, vocab, heads, kv_heads, head_dim, bits, group):

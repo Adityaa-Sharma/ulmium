@@ -40,6 +40,8 @@ struct Linear {
   Span weight, scales, biases;
   int in = 0, out = 0;
   id<MTLComputePipelineState> qmv = nil, qmm = nil;
+  // Neural accelerator kernels: tiles of 8, 16 and 32 tokens, and 2x2 tiles of 32.
+  id<MTLComputePipelineState> group_sums = nil, tile[3] = {}, block = nil;
 };
 
 struct Layer {
@@ -55,8 +57,12 @@ struct Slot {
   int n_out = 0;
 };
 
-// Below this many tokens, one matrix-vector product per token beats tiling.
-constexpr int kMatrixThreshold = 8;
+// From this many tokens, tiling beats one matrix-vector product per token.
+constexpr int kTensorThreshold = 5;
+constexpr int kMatrixThreshold = 15;
+
+// Tiles may touch rows past the last token, so per-token buffers are padded.
+constexpr uint64_t padded(uint64_t rows) { return (rows + 31) / 32 * 32; }
 
 }  // namespace
 
@@ -74,7 +80,8 @@ struct mv_engine {
   std::vector<Layer> layers;
   Linear embedding, head;
   Span final_norm;
-  id<MTLBuffer> inv_freq, h, x, q, k, v, a, d, gate, up, last;
+  id<MTLBuffer> inv_freq, h, x, q, k, v, a, d, gate, up, last, sums;
+  bool tensor = false;
   Slot slots[MV_SLOTS];
   int next_slot = 0;
   int previous_slot = 0;
@@ -87,16 +94,19 @@ struct mv_engine {
     return b;
   }
 
-  // in, out and add become function constants 0 to 2.
-  id<MTLComputePipelineState> pipeline(const char* name, int in = 0, int out = 0, bool add = false) {
+  // in, out, add, sg_rows and sg_cols become function constants 0 to 4.
+  id<MTLComputePipelineState> pipeline(const char* name, int in = 0, int out = 0, bool add = false,
+                                       int sg_rows = 1, int sg_cols = 1) {
     std::string key = std::string(name) + ":" + std::to_string(in) + ":" + std::to_string(out) +
-                      ":" + std::to_string(add);
+                      ":" + std::to_string(add) + ":" + std::to_string(sg_rows * 8 + sg_cols);
     auto it = pipelines.find(key);
     if (it != pipelines.end()) return it->second;
     MTLFunctionConstantValues* values = [MTLFunctionConstantValues new];
     [values setConstantValue:&in type:MTLDataTypeInt atIndex:0];
     [values setConstantValue:&out type:MTLDataTypeInt atIndex:1];
     [values setConstantValue:&add type:MTLDataTypeBool atIndex:2];
+    [values setConstantValue:&sg_rows type:MTLDataTypeInt atIndex:3];
+    [values setConstantValue:&sg_cols type:MTLDataTypeInt atIndex:4];
     NSError* error = nil;
     id<MTLFunction> f = [library newFunctionWithName:@(name) constantValues:values error:&error];
     id<MTLComputePipelineState> p =
@@ -127,7 +137,14 @@ struct mv_engine {
       return false;
     l.qmv = pipeline("qmv", in, out);
     if (!l.qmv) return false;
-    if (out % 32 == 0) {
+    if (out % 32 == 0 && tensor) {
+      l.group_sums = pipeline("group_sums", in, out);
+      l.tile[0] = pipeline("qmm_tensor8", in, out);
+      l.tile[1] = pipeline("qmm_tensor16", in, out);
+      l.tile[2] = pipeline("qmm_tensor32", in, out);
+      if (!l.group_sums || !l.tile[0] || !l.tile[1] || !l.tile[2]) return false;
+      if (out % 64 == 0 && !(l.block = pipeline("qmm_tensor32", in, out, false, 2, 2))) return false;
+    } else if (out % 32 == 0) {
       l.qmm = pipeline("qmm", in, out);
       if (!l.qmm) return false;
     }
@@ -148,12 +165,49 @@ void bind(Encoder e, int index, id<MTLBuffer> b) { [e setBuffer:b offset:0 atInd
 // The encoder is concurrent, so this is where one stage waits for the last.
 void barrier(Encoder e) { [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
 
-void encode_linear(Encoder e, const Linear& l, id<MTLBuffer> in, id<MTLBuffer> out, int n) {
+bool uses_tensor(const Linear& l, int n) { return l.group_sums && n >= kTensorThreshold; }
+
+// Prepares the input of the linear layers that read it next. Returns whether they
+// must wait for it.
+bool encode_sums(mv_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, int n) {
+  if (!uses_tensor(l, n)) return false;
+  [e setComputePipelineState:l.group_sums];
+  bind(e, 0, in);
+  bind(e, 1, m->sums);
+  [e dispatchThreads:MTLSizeMake(l.in / m->c.group, n, 1)
+      threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+  return true;
+}
+
+void encode_tiles(mv_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, id<MTLBuffer> out,
+                  int n) {
+  for (int done = 0; done < n;) {
+    const int left = n - done;
+    const bool block = l.block && left > 32;
+    const int size = left <= 8 ? 0 : left <= 16 ? 1 : 2;
+    const int rows = block ? 64 : 8 << size;
+    // Whole blocks first, then the smallest tile that covers the rest.
+    const int count = block ? MAX(1, left / 64) : size == 2 ? MAX(1, left / 32) : 1;
+    [e setComputePipelineState:block ? l.block : l.tile[size]];
+    [e setBuffer:in offset:(uint64_t)done * l.in * 2 atIndex:3];
+    [e setBuffer:out offset:(uint64_t)done * l.out * 2 atIndex:4];
+    [e setBuffer:m->sums offset:(uint64_t)done * (l.in / m->c.group) * 4 atIndex:5];
+    const int sgs = block ? 4 : 1;
+    [e setThreadgroupMemoryLength:(block ? 32 : rows) * 32 * 4 * sgs atIndex:0];
+    [e dispatchThreadgroups:MTLSizeMake(l.out / (block ? 64 : 32), count, 1)
+        threadsPerThreadgroup:MTLSizeMake(32 * sgs, 1, 1)];
+    done += rows * count;
+  }
+}
+
+void encode_linear(mv_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, id<MTLBuffer> out,
+                   int n) {
   const bool matrix = l.qmm && n >= kMatrixThreshold;
   [e setComputePipelineState:matrix ? l.qmm : l.qmv];
   bind(e, 0, l.weight);
   bind(e, 1, l.scales);
   bind(e, 2, l.biases);
+  if (uses_tensor(l, n)) return encode_tiles(m, e, l, in, out, n);
   bind(e, 3, in);
   bind(e, 4, out);
   if (matrix) {
@@ -194,9 +248,10 @@ void encode_step(mv_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int n
     encode_norm(m, e, l.attention_norm, add, n);
     add = true;
     barrier(e);
-    encode_linear(e, l.q, m->x, m->q, n);
-    encode_linear(e, l.k, m->x, m->k, n);
-    encode_linear(e, l.v, m->x, m->v, n);
+    if (encode_sums(m, e, l.q, m->x, n)) barrier(e);
+    encode_linear(m, e, l.q, m->x, m->q, n);
+    encode_linear(m, e, l.k, m->x, m->k, n);
+    encode_linear(m, e, l.v, m->x, m->v, n);
     barrier(e);
 
     [e setComputePipelineState:m->kv_write];
@@ -229,12 +284,14 @@ void encode_step(mv_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int n
         threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
     barrier(e);
 
-    encode_linear(e, l.o, m->a, m->d, n);
+    if (encode_sums(m, e, l.o, m->a, n)) barrier(e);
+    encode_linear(m, e, l.o, m->a, m->d, n);
     barrier(e);
     encode_norm(m, e, l.mlp_norm, true, n);
     barrier(e);
-    encode_linear(e, l.gate, m->x, m->gate, n);
-    encode_linear(e, l.up, m->x, m->up, n);
+    if (encode_sums(m, e, l.gate, m->x, n)) barrier(e);
+    encode_linear(m, e, l.gate, m->x, m->gate, n);
+    encode_linear(m, e, l.up, m->x, m->up, n);
     barrier(e);
     [e setComputePipelineState:m->swiglu];
     bind(e, 0, m->gate);
@@ -242,7 +299,8 @@ void encode_step(mv_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int n
     [e dispatchThreads:MTLSizeMake((NSUInteger)c.hidden * n, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     barrier(e);
-    encode_linear(e, l.down, m->up, m->d, n);
+    if (encode_sums(m, e, l.down, m->up, n)) barrier(e);
+    encode_linear(m, e, l.down, m->up, m->d, n);
     barrier(e);
   }
   if (!s.n_out) return;
@@ -255,7 +313,8 @@ void encode_step(mv_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int n
   bind(e, 2, m->last);
   [e dispatchThreads:MTLSizeMake(c.dim, s.n_out, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   barrier(e);
-  encode_linear(e, m->head, m->last, s.logits, s.n_out);
+  if (encode_sums(m, e, m->head, m->last, s.n_out)) barrier(e);
+  encode_linear(m, e, m->head, m->last, s.logits, s.n_out);
   barrier(e);
   [e setComputePipelineState:m->sample];
   bind(e, 0, s.logits);
@@ -279,6 +338,8 @@ uint64_t mv_memory_budget(void) {
   }
 }
 
+int mv_uses_tensor(mv_engine* m) { return m->tensor; }
+
 const char* mv_device_name(mv_engine* m) { return m->device_name.c_str(); }
 
 mv_engine* mv_create(const mv_config* config, const char* source, const float* inv_freq) {
@@ -289,20 +350,38 @@ mv_engine* mv_create(const mv_config* config, const char* source, const float* i
       fail("no Metal device");
       return nullptr;
     }
-    NSString* prelude = [NSString
-        stringWithFormat:@"#include <metal_stdlib>\n#define T %s\n#define BITS %d\n#define GROUP %d\n#define DIM %d\n"
+    NSString* defines = [NSString
+        stringWithFormat:@"#define T %s\n#define BITS %d\n#define GROUP %d\n#define DIM %d\n"
                           "#define HEADS %d\n#define KV_HEADS %d\n#define HEAD_DIM %d\n"
                           "#define VOCAB %d\n#define QK_NORM %d\n#define EPS %.9ef\n"
-                          "#define BLOCK %d\n#define MAX_BLOCKS %d\n#line 1\n",
+                          "#define BLOCK %d\n#define MAX_BLOCKS %d\n#line 1\n%s",
                          c.bfloat ? "bfloat" : "half", c.bits, c.group, c.dim, c.heads, c.kv_heads,
-                         c.head_dim, c.vocab, c.qk_norm, c.eps, c.block_tokens, c.max_blocks];
+                         c.head_dim, c.vocab, c.qk_norm, c.eps, c.block_tokens, c.max_blocks, source];
+    // Our short macro names would break Apple's headers, so those come first.
     MTLCompileOptions* options = [MTLCompileOptions new];
-    options.languageVersion = MTLLanguageVersion3_1;
+    id<MTLLibrary> library = nil;
     NSError* error = nil;
-    id<MTLLibrary> library =
-        [device newLibraryWithSource:[prelude stringByAppendingString:@(source)]
-                             options:options
-                               error:&error];
+    bool tensor = false;
+    if (@available(macOS 26.4, *)) {  // the first version with 4-bit tensors
+      if (c.tensor && [device supportsFamily:MTLGPUFamilyMetal4] &&
+          [device supportsFamily:(MTLGPUFamily)1010 /* Apple10 */]) {
+        options.languageVersion = MTLLanguageVersion4_0;
+        library = [device
+            newLibraryWithSource:[@"#include <metal_stdlib>\n#include <metal_tensor>\n"
+                                   "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
+                                   "#define TENSOR 1\n" stringByAppendingString:defines]
+                         options:options
+                           error:&error];
+        tensor = library != nil;  // if not, the kernels below still work
+      }
+    }
+    if (!library) {
+      options.languageVersion = MTLLanguageVersion3_1;
+      library = [device newLibraryWithSource:[@"#include <metal_stdlib>\n#define TENSOR 0\n"
+                                                 stringByAppendingString:defines]
+                                     options:options
+                                       error:&error];
+    }
     if (!library) {
       fail("cannot compile kernels: " + describe(error));
       return nullptr;
@@ -314,7 +393,8 @@ mv_engine* mv_create(const mv_config* config, const char* source, const float* i
     m->device_name = device.name.UTF8String;
     m->queue = [device newCommandQueue];
     m->library = library;
-    const uint64_t n = c.max_tokens, two = 2;
+    m->tensor = tensor;
+    const uint64_t n = padded(c.max_tokens), seqs = padded(c.max_seqs), two = 2;
     m->inv_freq = m->allocate(c.head_dim / 2 * sizeof(float));
     m->h = m->allocate(n * c.dim * two);
     m->x = m->allocate(n * c.dim * two);
@@ -325,7 +405,9 @@ mv_engine* mv_create(const mv_config* config, const char* source, const float* i
     m->v = m->allocate(n * c.kv_heads * c.head_dim * two);
     m->gate = m->allocate(n * c.hidden * two);
     m->up = m->allocate(n * c.hidden * two);
-    m->last = m->allocate((uint64_t)c.max_seqs * c.dim * two);
+    m->last = m->allocate(seqs * c.dim * two);
+    const uint64_t widest = MAX(MAX(c.dim, c.hidden), c.heads * c.head_dim);
+    m->sums = m->allocate(MAX(n, seqs) * (widest / c.group) * sizeof(float));
     for (Slot& s : m->slots) {
       s.tokens = m->allocate(n * 4);
       s.pos = m->allocate(n * 4);
@@ -334,7 +416,7 @@ mv_engine* mv_create(const mv_config* config, const char* source, const float* i
       s.out_rows = m->allocate(c.max_seqs * 4);
       s.samples = m->allocate(c.max_seqs * sizeof(mv_sample));
       s.out = m->allocate(c.max_seqs * 4);
-      s.logits = m->allocate((uint64_t)c.max_seqs * c.vocab * two);
+      s.logits = m->allocate(seqs * c.vocab * two);
     }
     const uint64_t kv_bytes =
         (uint64_t)c.blocks * c.kv_heads * c.block_tokens * c.head_dim * two;
