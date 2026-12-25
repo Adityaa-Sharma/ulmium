@@ -77,6 +77,9 @@ ulmium bench mlx-community/Qwen3-0.6B-4bit      # speed at batch 1, 8 and 16
 
 The Metal tests compare logits with a plain NumPy version of the model.
 
+[docs/benchmarks.md](docs/benchmarks.md) compares Ulmium with mlx-lm, llama.cpp and
+text-embeddings-inference.
+
 ## Not done yet
 
 - Reranking models, and embedding models that average their tokens
