@@ -1,0 +1,546 @@
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <map>
+#include <string>
+#include <vector>
+
+#include "engine.h"
+
+namespace {
+
+thread_local std::string g_error;
+
+int fail(const std::string& message) {
+  g_error = message;
+  return -1;
+}
+
+std::string describe(NSError* error) {
+  return error ? std::string(error.localizedDescription.UTF8String) : "unknown error";
+}
+
+struct Span {
+  id<MTLBuffer> buffer = nil;
+  uint64_t offset = 0;
+};
+
+struct File {
+  id<MTLBuffer> buffer = nil;
+  void* map = nullptr;  // null when the data was copied into the buffer
+  size_t map_size = 0;
+  uint64_t data_start = 0;  // offset of the tensor data within the buffer
+};
+
+struct Linear {
+  Span weight, scales, biases;
+  int in = 0, out = 0;
+  id<MTLComputePipelineState> qmv = nil, qmm = nil;
+};
+
+struct Layer {
+  Linear q, k, v, o, gate, up, down;
+  Span attention_norm, mlp_norm, q_norm, k_norm;
+  id<MTLBuffer> keys = nil, values = nil;
+};
+
+// Everything the CPU writes for a step or reads back from it.
+struct Slot {
+  id<MTLBuffer> tokens, pos, seq, tables, out_rows, samples, out, logits;
+  id<MTLCommandBuffer> commands = nil;
+  int n_out = 0;
+};
+
+// Below this many tokens, one matrix-vector product per token beats tiling.
+constexpr int kMatrixThreshold = 8;
+
+}  // namespace
+
+struct mv_engine {
+  mv_config c;
+  id<MTLDevice> device;
+  id<MTLCommandQueue> queue;
+  id<MTLLibrary> library;
+  id residency = nil;
+  std::vector<id<MTLBuffer>> resident;
+  std::vector<File> files;
+  std::map<std::string, Span> tensors;
+  std::map<std::string, id<MTLComputePipelineState>> pipelines;
+  id<MTLComputePipelineState> embed, norm, add_norm, swiglu, kv_write, attention, gather, sample;
+  std::vector<Layer> layers;
+  Linear embedding, head;
+  Span final_norm;
+  id<MTLBuffer> inv_freq, h, x, q, k, v, a, d, gate, up, last;
+  Slot slots[MV_SLOTS];
+  int next_slot = 0;
+  int previous_slot = 0;
+  std::string device_name;
+
+  id<MTLBuffer> allocate(uint64_t bytes) {
+    id<MTLBuffer> b = [device newBufferWithLength:MAX(bytes, 16ull)
+                                          options:MTLResourceStorageModeShared];
+    if (b) resident.push_back(b);
+    return b;
+  }
+
+  // in, out and add become function constants 0 to 2.
+  id<MTLComputePipelineState> pipeline(const char* name, int in = 0, int out = 0, bool add = false) {
+    std::string key = std::string(name) + ":" + std::to_string(in) + ":" + std::to_string(out) +
+                      ":" + std::to_string(add);
+    auto it = pipelines.find(key);
+    if (it != pipelines.end()) return it->second;
+    MTLFunctionConstantValues* values = [MTLFunctionConstantValues new];
+    [values setConstantValue:&in type:MTLDataTypeInt atIndex:0];
+    [values setConstantValue:&out type:MTLDataTypeInt atIndex:1];
+    [values setConstantValue:&add type:MTLDataTypeBool atIndex:2];
+    NSError* error = nil;
+    id<MTLFunction> f = [library newFunctionWithName:@(name) constantValues:values error:&error];
+    id<MTLComputePipelineState> p =
+        f ? [device newComputePipelineStateWithFunction:f error:&error] : nil;
+    if (!p) {
+      fail(std::string("cannot build kernel ") + name + ": " + describe(error));
+      return nil;
+    }
+    pipelines[key] = p;
+    return p;
+  }
+
+  bool find(const std::string& name, Span& span) {
+    auto it = tensors.find(name);
+    if (it == tensors.end()) {
+      fail("missing tensor " + name);
+      return false;
+    }
+    span = it->second;
+    return true;
+  }
+
+  bool find(const std::string& name, int in, int out, Linear& l) {
+    l.in = in;
+    l.out = out;
+    if (!find(name + ".weight", l.weight) || !find(name + ".scales", l.scales) ||
+        !find(name + ".biases", l.biases))
+      return false;
+    l.qmv = pipeline("qmv", in, out);
+    if (!l.qmv) return false;
+    if (out % 32 == 0) {
+      l.qmm = pipeline("qmm", in, out);
+      if (!l.qmm) return false;
+    }
+    return true;
+  }
+};
+
+namespace {
+
+using Encoder = id<MTLComputeCommandEncoder>;
+
+void bind(Encoder e, int index, const Span& s) {
+  [e setBuffer:s.buffer offset:s.offset atIndex:index];
+}
+
+void bind(Encoder e, int index, id<MTLBuffer> b) { [e setBuffer:b offset:0 atIndex:index]; }
+
+// The encoder is concurrent, so this is where one stage waits for the last.
+void barrier(Encoder e) { [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
+
+void encode_linear(Encoder e, const Linear& l, id<MTLBuffer> in, id<MTLBuffer> out, int n) {
+  const bool matrix = l.qmm && n >= kMatrixThreshold;
+  [e setComputePipelineState:matrix ? l.qmm : l.qmv];
+  bind(e, 0, l.weight);
+  bind(e, 1, l.scales);
+  bind(e, 2, l.biases);
+  bind(e, 3, in);
+  bind(e, 4, out);
+  if (matrix) {
+    [e setBytes:&n length:sizeof n atIndex:5];
+    [e setThreadgroupMemoryLength:32 * 32 * 4 atIndex:0];
+    [e setThreadgroupMemoryLength:32 * 32 * 4 atIndex:1];
+    [e dispatchThreadgroups:MTLSizeMake(l.out / 32, (n + 31) / 32, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+  } else {
+    [e dispatchThreadgroups:MTLSizeMake(l.out / 8, n, 1)
+        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+  }
+}
+
+void encode_norm(mv_engine* m, Encoder e, const Span& weight, bool add, int n) {
+  [e setComputePipelineState:add ? m->add_norm : m->norm];
+  bind(e, 0, m->h);
+  bind(e, 1, m->d);
+  bind(e, 2, weight);
+  bind(e, 3, m->x);
+  [e dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
+void encode_step(mv_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int n) {
+  const mv_config& c = m->c;
+  [e setComputePipelineState:m->embed];
+  bind(e, 0, m->embedding.weight);
+  bind(e, 1, m->embedding.scales);
+  bind(e, 2, m->embedding.biases);
+  bind(e, 3, s.tokens);
+  bind(e, 4, previous);
+  bind(e, 5, m->h);
+  [e dispatchThreads:MTLSizeMake(c.dim, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  barrier(e);
+
+  bool add = false;
+  for (Layer& l : m->layers) {
+    encode_norm(m, e, l.attention_norm, add, n);
+    add = true;
+    barrier(e);
+    encode_linear(e, l.q, m->x, m->q, n);
+    encode_linear(e, l.k, m->x, m->k, n);
+    encode_linear(e, l.v, m->x, m->v, n);
+    barrier(e);
+
+    [e setComputePipelineState:m->kv_write];
+    bind(e, 0, m->k);
+    bind(e, 1, m->v);
+    bind(e, 2, c.qk_norm ? l.k_norm : l.attention_norm);
+    bind(e, 3, m->inv_freq);
+    bind(e, 4, s.pos);
+    bind(e, 5, s.seq);
+    bind(e, 6, s.tables);
+    bind(e, 7, l.keys);
+    bind(e, 8, l.values);
+    [e dispatchThreadgroups:MTLSizeMake(c.kv_heads, n, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    barrier(e);
+
+    [e setComputePipelineState:m->attention];
+    bind(e, 0, m->q);
+    bind(e, 1, c.qk_norm ? l.q_norm : l.attention_norm);
+    bind(e, 2, m->inv_freq);
+    bind(e, 3, s.pos);
+    bind(e, 4, s.seq);
+    bind(e, 5, s.tables);
+    bind(e, 6, l.keys);
+    bind(e, 7, l.values);
+    bind(e, 8, m->a);
+    [e setThreadgroupMemoryLength:16 * c.head_dim * 4 atIndex:0];
+    [e setThreadgroupMemoryLength:16 * 8 atIndex:1];
+    [e dispatchThreadgroups:MTLSizeMake(c.heads, n, 1)
+        threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+    barrier(e);
+
+    encode_linear(e, l.o, m->a, m->d, n);
+    barrier(e);
+    encode_norm(m, e, l.mlp_norm, true, n);
+    barrier(e);
+    encode_linear(e, l.gate, m->x, m->gate, n);
+    encode_linear(e, l.up, m->x, m->up, n);
+    barrier(e);
+    [e setComputePipelineState:m->swiglu];
+    bind(e, 0, m->gate);
+    bind(e, 1, m->up);
+    [e dispatchThreads:MTLSizeMake((NSUInteger)c.hidden * n, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    barrier(e);
+    encode_linear(e, l.down, m->up, m->d, n);
+    barrier(e);
+  }
+  if (!s.n_out) return;
+
+  encode_norm(m, e, m->final_norm, true, n);
+  barrier(e);
+  [e setComputePipelineState:m->gather];
+  bind(e, 0, m->x);
+  bind(e, 1, s.out_rows);
+  bind(e, 2, m->last);
+  [e dispatchThreads:MTLSizeMake(c.dim, s.n_out, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  barrier(e);
+  encode_linear(e, m->head, m->last, s.logits, s.n_out);
+  barrier(e);
+  [e setComputePipelineState:m->sample];
+  bind(e, 0, s.logits);
+  bind(e, 1, s.samples);
+  bind(e, 2, s.out);
+  NSUInteger threads = MIN(m->sample.maxTotalThreadsPerThreadgroup, (NSUInteger)1024) / 32 * 32;
+  [e setThreadgroupMemoryLength:32 * 4 atIndex:0];
+  [e setThreadgroupMemoryLength:32 * 4 atIndex:1];
+  [e dispatchThreadgroups:MTLSizeMake(s.n_out, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+}
+
+}  // namespace
+
+const char* mv_error(void) { return g_error.c_str(); }
+
+uint64_t mv_memory_budget(void) {
+  @autoreleasepool {
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    return device ? device.recommendedMaxWorkingSetSize : 0;
+  }
+}
+
+const char* mv_device_name(mv_engine* m) { return m->device_name.c_str(); }
+
+mv_engine* mv_create(const mv_config* config, const char* source, const float* inv_freq) {
+  @autoreleasepool {
+    const mv_config& c = *config;
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (!device) {
+      fail("no Metal device");
+      return nullptr;
+    }
+    NSString* prelude = [NSString
+        stringWithFormat:@"#include <metal_stdlib>\n#define T %s\n#define BITS %d\n#define GROUP %d\n#define DIM %d\n"
+                          "#define HEADS %d\n#define KV_HEADS %d\n#define HEAD_DIM %d\n"
+                          "#define VOCAB %d\n#define QK_NORM %d\n#define EPS %.9ef\n"
+                          "#define BLOCK %d\n#define MAX_BLOCKS %d\n#line 1\n",
+                         c.bfloat ? "bfloat" : "half", c.bits, c.group, c.dim, c.heads, c.kv_heads,
+                         c.head_dim, c.vocab, c.qk_norm, c.eps, c.block_tokens, c.max_blocks];
+    MTLCompileOptions* options = [MTLCompileOptions new];
+    options.languageVersion = MTLLanguageVersion3_1;
+    NSError* error = nil;
+    id<MTLLibrary> library =
+        [device newLibraryWithSource:[prelude stringByAppendingString:@(source)]
+                             options:options
+                               error:&error];
+    if (!library) {
+      fail("cannot compile kernels: " + describe(error));
+      return nullptr;
+    }
+
+    mv_engine* m = new mv_engine();
+    m->c = c;
+    m->device = device;
+    m->device_name = device.name.UTF8String;
+    m->queue = [device newCommandQueue];
+    m->library = library;
+    const uint64_t n = c.max_tokens, two = 2;
+    m->inv_freq = m->allocate(c.head_dim / 2 * sizeof(float));
+    m->h = m->allocate(n * c.dim * two);
+    m->x = m->allocate(n * c.dim * two);
+    m->d = m->allocate(n * c.dim * two);
+    m->q = m->allocate(n * c.heads * c.head_dim * two);
+    m->a = m->allocate(n * c.heads * c.head_dim * two);
+    m->k = m->allocate(n * c.kv_heads * c.head_dim * two);
+    m->v = m->allocate(n * c.kv_heads * c.head_dim * two);
+    m->gate = m->allocate(n * c.hidden * two);
+    m->up = m->allocate(n * c.hidden * two);
+    m->last = m->allocate((uint64_t)c.max_seqs * c.dim * two);
+    for (Slot& s : m->slots) {
+      s.tokens = m->allocate(n * 4);
+      s.pos = m->allocate(n * 4);
+      s.seq = m->allocate(n * 4);
+      s.tables = m->allocate((uint64_t)c.max_seqs * c.max_blocks * 4);
+      s.out_rows = m->allocate(c.max_seqs * 4);
+      s.samples = m->allocate(c.max_seqs * sizeof(mv_sample));
+      s.out = m->allocate(c.max_seqs * 4);
+      s.logits = m->allocate((uint64_t)c.max_seqs * c.vocab * two);
+    }
+    const uint64_t kv_bytes =
+        (uint64_t)c.blocks * c.kv_heads * c.block_tokens * c.head_dim * two;
+    m->layers.resize(c.layers);
+    for (Layer& l : m->layers) {
+      l.keys = m->allocate(kv_bytes);
+      l.values = m->allocate(kv_bytes);
+      if (!l.keys || !l.values) {
+        fail("cannot allocate the KV cache, use fewer blocks");
+        delete m;
+        return nullptr;
+      }
+    }
+    memcpy(m->inv_freq.contents, inv_freq, c.head_dim / 2 * sizeof(float));
+    return m;
+  }
+}
+
+void mv_destroy(mv_engine* m) {
+  if (!m) return;
+  @autoreleasepool {
+    for (Slot& s : m->slots) [s.commands waitUntilCompleted];
+    std::vector<File> files = m->files;
+    for (File& f : m->files) f.buffer = nil;
+    delete m;
+    for (File& f : files) {
+      f.buffer = nil;
+      if (f.map) munmap(f.map, f.map_size);
+    }
+  }
+}
+
+int mv_add_file(mv_engine* m, const char* path, uint64_t data_start) {
+  @autoreleasepool {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return fail(std::string("cannot open ") + path);
+    struct stat st;
+    if (fstat(fd, &st) || (uint64_t)st.st_size < data_start) {
+      close(fd);
+      return fail(std::string("cannot read ") + path);
+    }
+    const uint64_t size = st.st_size;
+    File f;
+    if (data_start % 16 == 0) {
+      const size_t page = getpagesize();
+      f.map_size = (size + page - 1) / page * page;
+      void* map = mmap(nullptr, f.map_size, PROT_READ, MAP_SHARED, fd, 0);
+      if (map != MAP_FAILED) {
+        f.map = map;
+        f.data_start = data_start;
+        f.buffer = [m->device newBufferWithBytesNoCopy:map
+                                                length:f.map_size
+                                               options:MTLResourceStorageModeShared
+                                           deallocator:nil];
+        if (!f.buffer) {
+          munmap(map, f.map_size);
+          f.map = nullptr;
+        }
+      }
+    }
+    if (!f.buffer) {  // misaligned data, or the file could not be mapped
+      const uint64_t bytes = size - data_start;
+      f.data_start = 0;
+      f.buffer = [m->device newBufferWithLength:MAX(bytes, 16ull)
+                                        options:MTLResourceStorageModeShared];
+      for (uint64_t done = 0; f.buffer && done < bytes;) {
+        ssize_t got = pread(fd, (char*)f.buffer.contents + done,
+                            MIN(bytes - done, 1ull << 30), data_start + done);
+        if (got <= 0) f.buffer = nil;
+        else done += got;
+      }
+    }
+    close(fd);
+    if (!f.buffer) return fail(std::string("cannot load ") + path);
+    m->resident.push_back(f.buffer);
+    m->files.push_back(f);
+    return (int)m->files.size() - 1;
+  }
+}
+
+int mv_set_tensor(mv_engine* m, const char* name, int file, uint64_t offset) {
+  if (file < 0 || file >= (int)m->files.size()) return fail("no such file");
+  const File& f = m->files[file];
+  if (f.data_start + offset >= f.buffer.length) return fail(std::string("bad offset for ") + name);
+  m->tensors[name] = Span{f.buffer, f.data_start + offset};
+  return 0;
+}
+
+int mv_finalize(mv_engine* m) {
+  @autoreleasepool {
+    const mv_config& c = m->c;
+    const int q_out = c.heads * c.head_dim, kv_out = c.kv_heads * c.head_dim;
+    if (!m->find("model.embed_tokens", c.dim, c.vocab, m->embedding)) return -1;
+    if (!m->find("model.norm.weight", m->final_norm)) return -1;
+    if (m->tensors.count("lm_head.weight")) {
+      if (!m->find("lm_head", c.dim, c.vocab, m->head)) return -1;
+    } else {
+      m->head = m->embedding;
+    }
+    for (int i = 0; i < c.layers; i++) {
+      Layer& l = m->layers[i];
+      const std::string p = "model.layers." + std::to_string(i) + ".";
+      if (!m->find(p + "input_layernorm.weight", l.attention_norm) ||
+          !m->find(p + "post_attention_layernorm.weight", l.mlp_norm) ||
+          !m->find(p + "self_attn.q_proj", c.dim, q_out, l.q) ||
+          !m->find(p + "self_attn.k_proj", c.dim, kv_out, l.k) ||
+          !m->find(p + "self_attn.v_proj", c.dim, kv_out, l.v) ||
+          !m->find(p + "self_attn.o_proj", q_out, c.dim, l.o) ||
+          !m->find(p + "mlp.gate_proj", c.dim, c.hidden, l.gate) ||
+          !m->find(p + "mlp.up_proj", c.dim, c.hidden, l.up) ||
+          !m->find(p + "mlp.down_proj", c.hidden, c.dim, l.down))
+        return -1;
+      if (c.qk_norm && (!m->find(p + "self_attn.q_norm.weight", l.q_norm) ||
+                        !m->find(p + "self_attn.k_norm.weight", l.k_norm)))
+        return -1;
+    }
+    m->embed = m->pipeline("embed");
+    m->norm = m->pipeline("add_norm", 0, 0, false);
+    m->add_norm = m->pipeline("add_norm", 0, 0, true);
+    m->swiglu = m->pipeline("swiglu");
+    m->kv_write = m->pipeline("kv_write");
+    m->attention = m->pipeline("attention");
+    m->gather = m->pipeline("gather");
+    m->sample = m->pipeline("sample");
+    if (!m->embed || !m->norm || !m->add_norm || !m->swiglu || !m->kv_write || !m->attention ||
+        !m->gather || !m->sample)
+      return -1;
+    if (m->attention.maxTotalThreadsPerThreadgroup < 512)
+      return fail("the attention kernel needs 512 threads per threadgroup");
+
+    // Keep weights and KV wired so that steps do not pay for residency.
+    if (@available(macOS 15.0, *)) {
+      MTLResidencySetDescriptor* d = [MTLResidencySetDescriptor new];
+      d.initialCapacity = m->resident.size();
+      NSError* error = nil;
+      id<MTLResidencySet> set = [m->device newResidencySetWithDescriptor:d error:&error];
+      if (set) {
+        for (id<MTLBuffer> b : m->resident) [set addAllocation:b];
+        [set commit];
+        [set requestResidency];
+        [m->queue addResidencySet:set];
+        m->residency = set;
+      }
+    }
+    return 0;
+  }
+}
+
+int mv_submit(mv_engine* m, int n, const int32_t* tokens, const int32_t* pos, const int32_t* seq,
+              int n_seqs, const int32_t* tables, int n_out, const int32_t* out_rows,
+              const mv_sample* samples) {
+  @autoreleasepool {
+    const mv_config& c = m->c;
+    if (n < 1 || n > c.max_tokens || n_seqs < 1 || n_seqs > c.max_seqs || n_out < 0 ||
+        n_out > c.max_seqs)
+      return fail("step is empty or too large");
+    // An index outside its table would make the GPU write to arbitrary memory.
+    for (int i = 0; i < n; i++) {
+      if (tokens[i] >= c.vocab || tokens[i] < -c.max_seqs) return fail("token id out of range");
+      if (seq[i] < 0 || seq[i] >= n_seqs) return fail("sequence index out of range");
+      if (pos[i] < 0 || pos[i] >= c.max_blocks * c.block_tokens)
+        return fail("position out of range");
+    }
+    for (int i = 0; i < n_seqs * c.max_blocks; i++)
+      if (tables[i] < 0 || tables[i] >= c.blocks) return fail("block index out of range");
+    for (int i = 0; i < n_out; i++)
+      if (out_rows[i] < 0 || out_rows[i] >= n) return fail("output row out of range");
+
+    const int index = m->next_slot;
+    Slot& s = m->slots[index];
+    if (s.commands) return fail("too many steps in flight");
+    memcpy(s.tokens.contents, tokens, n * 4);
+    memcpy(s.pos.contents, pos, n * 4);
+    memcpy(s.seq.contents, seq, n * 4);
+    memcpy(s.tables.contents, tables, (size_t)n_seqs * c.max_blocks * 4);
+    memcpy(s.out_rows.contents, out_rows, n_out * 4);
+    memcpy(s.samples.contents, samples, n_out * sizeof(mv_sample));
+    s.n_out = n_out;
+
+    id<MTLCommandBuffer> commands = [m->queue commandBufferWithUnretainedReferences];
+    Encoder e = [commands computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    encode_step(m, e, s, m->slots[m->previous_slot].out, n);
+    [e endEncoding];
+    [commands commit];
+    s.commands = commands;
+    m->previous_slot = index;
+    m->next_slot = (index + 1) % MV_SLOTS;
+    return index;
+  }
+}
+
+int mv_wait(mv_engine* m, int slot, int32_t* out, double* gpu_seconds) {
+  @autoreleasepool {
+    if (slot < 0 || slot >= MV_SLOTS || !m->slots[slot].commands) return fail("no such step");
+    Slot& s = m->slots[slot];
+    [s.commands waitUntilCompleted];
+    id<MTLCommandBuffer> commands = s.commands;
+    s.commands = nil;
+    if (commands.status == MTLCommandBufferStatusError)
+      return fail("GPU step failed: " + describe(commands.error));
+    if (gpu_seconds) *gpu_seconds = commands.GPUEndTime - commands.GPUStartTime;
+    memcpy(out, s.out.contents, s.n_out * 4);
+    return 0;
+  }
+}
+
+const uint16_t* mv_logits(mv_engine* m, int slot) {
+  return (const uint16_t*)m->slots[slot].logits.contents;
+}

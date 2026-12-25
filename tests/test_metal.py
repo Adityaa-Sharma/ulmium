@@ -1,0 +1,248 @@
+"""Compares the Metal engine with a plain NumPy implementation on tiny random models."""
+
+import json
+import sys
+
+import numpy as np
+import pytest
+
+from metal_vllm.engine import Model, inverse_frequencies
+from metal_vllm.scheduler import Request, Scheduler
+
+pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="needs Metal")
+
+VOCAB, DIM, HIDDEN, LAYERS, HEADS, KV_HEADS, HEAD_DIM = 256, 128, 320, 2, 4, 2, 64
+
+
+def bfloat(a):
+    bits = np.asarray(a, np.float32).view(np.uint32)
+    return ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
+
+
+def from_bfloat(a):
+    return (a.astype(np.uint32) << 16).view(np.float32)
+
+
+class Checkpoint:
+    """Writes a random checkpoint and keeps the dequantized weights."""
+
+    def __init__(self, path, bits, qk_norm, kind, tied, group=64):
+        self.rng = np.random.default_rng(bits)
+        self.qk_norm, self.bits, self.group, self.kind = qk_norm, bits, group, kind
+        self.w, self.raw = {}, {}
+        self.linear("model.embed_tokens", VOCAB, DIM, 1.0)
+        if not tied:
+            self.linear("lm_head", VOCAB, DIM, 1.0)
+        self.vector("model.norm", DIM)
+        for i in range(LAYERS):
+            p = f"model.layers.{i}."
+            self.vector(p + "input_layernorm", DIM)
+            self.vector(p + "post_attention_layernorm", DIM)
+            self.linear(p + "self_attn.q_proj", HEADS * HEAD_DIM, DIM)
+            self.linear(p + "self_attn.k_proj", KV_HEADS * HEAD_DIM, DIM)
+            self.linear(p + "self_attn.v_proj", KV_HEADS * HEAD_DIM, DIM)
+            self.linear(p + "self_attn.o_proj", DIM, HEADS * HEAD_DIM)
+            self.linear(p + "mlp.gate_proj", HIDDEN, DIM)
+            self.linear(p + "mlp.up_proj", HIDDEN, DIM)
+            self.linear(p + "mlp.down_proj", DIM, HIDDEN)
+            if qk_norm:
+                self.vector(p + "self_attn.q_norm", HEAD_DIM)
+                self.vector(p + "self_attn.k_norm", HEAD_DIM)
+        self.cfg = {
+            "model_type": "qwen3" if qk_norm else "llama",
+            "hidden_size": DIM,
+            "intermediate_size": HIDDEN,
+            "num_hidden_layers": LAYERS,
+            "num_attention_heads": HEADS,
+            "num_key_value_heads": KV_HEADS,
+            "head_dim": HEAD_DIM,
+            "vocab_size": VOCAB,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "max_position_embeddings": 1024,
+            "quantization": {"bits": bits, "group_size": group},
+        }
+        (path / "config.json").write_text(json.dumps(self.cfg))
+        self.save(path / "model.safetensors")
+
+    def small(self, a):
+        """Rounds to the checkpoint's float type. Returns stored and float32 values."""
+        if self.kind == "BF16":
+            stored = bfloat(a)
+            return stored, from_bfloat(stored)
+        stored = a.astype(np.float16)
+        return stored, stored.astype(np.float32)
+
+    def vector(self, name, size):
+        stored, value = self.small(self.rng.uniform(0.5, 1.5, size).astype(np.float32))
+        self.raw[name + ".weight"] = (self.kind, stored)
+        self.w[name] = value
+
+    def linear(self, name, out, width, gain=None):
+        levels = 2**self.bits
+        q = self.rng.integers(0, levels, (out, width), dtype=np.uint8)
+        spread = (gain or 2.0 / np.sqrt(width)) * self.rng.uniform(
+            0.5, 1.5, (out, width // self.group)
+        )
+        scales, s = self.small((2 * spread / levels).astype(np.float32))
+        biases, b = self.small((-spread).astype(np.float32))
+        packed = q if self.bits == 8 else q[:, ::2] | (q[:, 1::2] << 4)
+        self.raw[name + ".weight"] = ("U32", packed.copy().view(np.uint32))
+        self.raw[name + ".scales"] = (self.kind, scales)
+        self.raw[name + ".biases"] = (self.kind, biases)
+        self.w[name] = np.repeat(s, self.group, axis=1) * q + np.repeat(b, self.group, axis=1)
+
+    def save(self, path):
+        header, data = {}, b""
+        for name, (kind, a) in self.raw.items():
+            start = len(data)
+            data += a.tobytes()
+            header[name] = {
+                "dtype": kind,
+                "shape": list(a.shape),
+                "data_offsets": [start, len(data)],
+            }
+        text = json.dumps(header).encode()
+        path.write_bytes(len(text).to_bytes(8, "little") + text + data)
+
+    def forward(self, tokens):
+        w, n = self.w, len(tokens)
+
+        def norm(x, weight):
+            return x / np.sqrt((x**2).mean(-1, keepdims=True) + 1e-6) * weight
+
+        angle = np.arange(n)[:, None] * inverse_frequencies(self.cfg, HEAD_DIM)
+        cos, sin = np.cos(angle)[:, None], np.sin(angle)[:, None]
+
+        def rope(x):
+            a, b = x[..., : HEAD_DIM // 2], x[..., HEAD_DIM // 2 :]
+            return np.concatenate([a * cos - b * sin, a * sin + b * cos], -1)
+
+        h = w["model.embed_tokens"][tokens]
+        for i in range(LAYERS):
+            p = f"model.layers.{i}."
+            x = norm(h, w[p + "input_layernorm"])
+            q = (x @ w[p + "self_attn.q_proj"].T).reshape(n, HEADS, HEAD_DIM)
+            k = (x @ w[p + "self_attn.k_proj"].T).reshape(n, KV_HEADS, HEAD_DIM)
+            v = (x @ w[p + "self_attn.v_proj"].T).reshape(n, KV_HEADS, HEAD_DIM)
+            if self.qk_norm:
+                q = norm(q, w[p + "self_attn.q_norm"])
+                k = norm(k, w[p + "self_attn.k_norm"])
+            q, k = rope(q), rope(k)
+            k, v = (np.repeat(a, HEADS // KV_HEADS, axis=1) for a in (k, v))
+            score = np.einsum("ihd,jhd->hij", q, k) / np.sqrt(HEAD_DIM)
+            score[:, np.triu(np.ones((n, n), bool), 1)] = -np.inf
+            score = np.exp(score - score.max(-1, keepdims=True))
+            score /= score.sum(-1, keepdims=True)
+            a = np.einsum("hij,jhd->ihd", score, v).reshape(n, -1)
+            h = h + a @ w[p + "self_attn.o_proj"].T
+            x = norm(h, w[p + "post_attention_layernorm"])
+            g, u = x @ w[p + "mlp.gate_proj"].T, x @ w[p + "mlp.up_proj"].T
+            h = h + (g / (1 + np.exp(-g)) * u) @ w[p + "mlp.down_proj"].T
+        return norm(h, w["model.norm"]) @ w.get("lm_head", w["model.embed_tokens"]).T
+
+
+CASES = {
+    "qwen3-4bit": (4, True, "BF16", True, 64),
+    "qwen3-8bit": (8, True, "BF16", True, 64),
+    "llama-4bit-f16": (4, False, "F16", False, 64),
+    "llama-4bit-group32": (4, False, "BF16", False, 32),
+}
+
+
+@pytest.fixture(params=CASES.values(), ids=CASES.keys())
+def loaded(request, tmp_path):
+    bits, qk_norm, kind, tied, group = request.param
+    checkpoint = Checkpoint(tmp_path, bits, qk_norm, kind, tied, group)
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05)
+    yield checkpoint, model
+    model.close()
+
+
+def close(got, want):
+    error = np.abs(got - want).max() / np.abs(want).max()
+    assert error < 0.03, f"relative error {error:.4f}"
+
+
+def table(model, *blocks):
+    t = np.zeros((1, model.config.max_blocks), np.int32)
+    t[0, : len(blocks)] = blocks
+    return t
+
+
+@pytest.mark.parametrize("chunk", [1, 7, 8, 45, 100])
+def test_logits(loaded, chunk):
+    """Every way of splitting a prompt into steps gives the reference logits."""
+    checkpoint, model = loaded
+    tokens = np.random.default_rng(1).integers(0, VOCAB, 100)
+    want = checkpoint.forward(tokens)
+    blocks = table(model, 5, 2, 9, 0)  # out of order on purpose
+    for start in range(0, 100, chunk):
+        part = tokens[start : start + chunk]
+        pos = np.arange(start, start + len(part))
+        slot = model.submit(part, pos, np.zeros(len(part)), blocks, [len(part) - 1], [0], [0])
+        out, _ = model.wait(slot, 1)
+        got = model.logits(slot, 0)
+        close(got, want[pos[-1]])
+        assert out[0] == got.argmax()
+
+
+def test_sequences_do_not_mix(loaded):
+    checkpoint, model = loaded
+    rng = np.random.default_rng(2)
+    prompts = [rng.integers(0, VOCAB, n) for n in (3, 40, 17)]
+    tables = np.concatenate([table(model, 4, 1), table(model, 7, 3), table(model, 0, 6)])
+    ends = np.cumsum([len(p) for p in prompts])
+    slot = model.submit(
+        np.concatenate(prompts),
+        np.concatenate([np.arange(len(p)) for p in prompts]),
+        np.repeat(np.arange(3), [len(p) for p in prompts]),
+        tables,
+        ends - 1,
+        [0] * 3,
+        [0] * 3,
+    )
+    model.wait(slot, 3)
+    for i, prompt in enumerate(prompts):
+        close(model.logits(slot, i), checkpoint.forward(prompt)[-1])
+
+
+def test_scheduler_matches_single_step_runs(loaded):
+    _, model = loaded
+    rng = np.random.default_rng(3)
+    prompts = [rng.integers(0, VOCAB, n).tolist() for n in (5, 60, 33)]
+
+    def run(in_flight):
+        scheduler = Scheduler(model, in_flight)
+        requests = [Request(p, 20) for p in prompts]
+        for r in requests:
+            scheduler.add(r)
+        while scheduler.busy:
+            scheduler.step()
+        return [r.output for r in requests]
+
+    assert run(1) == run(2) == run(3)
+
+
+def test_gpu_sampling_follows_the_softmax(loaded):
+    _, model = loaded
+    counts = np.zeros(VOCAB)
+    rounds, temperature = 500, 4.0
+    for i in range(rounds):
+        slot = model.submit(
+            [3], [0], [0], table(model, 0), [0] * 8, [temperature] * 8, range(i * 8, i * 8 + 8)
+        )
+        out, _ = model.wait(slot, 8)
+        np.add.at(counts, out, 1)
+        logits = model.logits(slot, 0) / temperature
+    p = np.exp(logits - logits.max())
+    p /= p.sum()
+    total = rounds * 8
+    assert np.all(np.abs(counts / total - p) < 5 * np.sqrt(p * (1 - p) / total) + 2 / total)
+
+
+def test_bad_step_is_refused(loaded):
+    _, model = loaded
+    for tokens, pos, blocks in [([VOCAB], [0], [0]), ([0], [100000], [0]), ([0], [0], [10**6])]:
+        with pytest.raises(RuntimeError):
+            model.submit(tokens, pos, [0], table(model, *blocks), [0], [0], [0])

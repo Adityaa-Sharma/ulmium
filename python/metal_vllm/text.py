@@ -1,0 +1,113 @@
+"""Tokenizer, chat template and incremental detokenization."""
+
+import json
+from datetime import datetime
+from pathlib import Path
+
+import jinja2
+from jinja2.ext import loopcontrols
+from jinja2.sandbox import ImmutableSandboxedEnvironment
+from tokenizers import Tokenizer
+
+
+def _raise(message):
+    raise ValueError(message)
+
+
+class Text:
+    def __init__(self, path: str | Path):
+        path = Path(path)
+        self.tokenizer = Tokenizer.from_file(str(path / "tokenizer.json")).compile()
+        cfg = self._read(path / "tokenizer_config.json")
+        generation = self._read(path / "generation_config.json")
+        eos = generation.get("eos_token_id") or self._read(path / "config.json").get("eos_token_id")
+        ids = set(eos if isinstance(eos, list) else [] if eos is None else [eos])
+        self.special = {}
+        for name in ("bos_token", "eos_token"):
+            token = cfg.get(name)
+            self.special[name] = token["content"] if isinstance(token, dict) else token
+        if self.special["eos_token"]:
+            ids.add(self.tokenizer.token_to_id(self.special["eos_token"]))
+        self.stop_ids = frozenset(ids - {None})
+
+        template = cfg.get("chat_template")
+        if isinstance(template, list):
+            template = {t["name"]: t["template"] for t in template}.get("default")
+        if (path / "chat_template.jinja").exists():
+            template = (path / "chat_template.jinja").read_text()
+        self.template = None
+        if template:
+            env = ImmutableSandboxedEnvironment(
+                trim_blocks=True, lstrip_blocks=True, extensions=[loopcontrols]
+            )
+            env.filters["tojson"] = lambda v, indent=None: json.dumps(
+                v, ensure_ascii=False, indent=indent
+            )
+            env.globals["raise_exception"] = _raise
+            env.globals["strftime_now"] = lambda f: datetime.now().strftime(f)
+            self.template = env.from_string(template)
+
+    @staticmethod
+    def _read(path: Path) -> dict:
+        return json.loads(path.read_text()) if path.exists() else {}
+
+    def encode(self, text: str) -> list[int]:
+        return self.tokenizer.encode(text).ids
+
+    def encode_chat(self, messages: list[dict], **kwargs) -> list[int]:
+        if self.template is None:
+            raise ValueError("this model has no chat template")
+        try:
+            text = self.template.render(
+                messages=messages, add_generation_prompt=True, **self.special, **kwargs
+            )
+        except jinja2.TemplateError as error:
+            raise ValueError(f"the chat template rejected the messages: {error}") from error
+        # The template already wrote the special tokens.
+        return self.tokenizer.encode(text, add_special_tokens=False).ids
+
+
+class Detokenizer:
+    """Turns tokens into text as they arrive, holding back incomplete characters."""
+
+    def __init__(self, text: Text):
+        self._decode = text.tokenizer.decode
+        self._ids: list[int] = []
+        self._start = 0  # first token of the decoding window
+        self._sent = 0  # tokens whose text has been returned
+
+    def add(self, tokens: list[int], final: bool = False) -> str:
+        self._ids += tokens
+        before = self._decode(self._ids[self._start : self._sent])
+        after = self._decode(self._ids[self._start :])
+        if after.endswith("\ufffd") and not final:
+            return ""
+        self._start, self._sent = self._sent, len(self._ids)
+        return after[len(before) :]
+
+
+class StopStrings:
+    """Cuts text at the first stop string, even one split across pieces."""
+
+    def __init__(self, stops: list[str]):
+        self.stops = [s for s in stops if s]
+        self.hit = False
+        self._held = ""
+
+    def add(self, piece: str, final: bool = False) -> str:
+        if self.hit:
+            return ""
+        text = self._held + piece
+        found = [i for i in (text.find(s) for s in self.stops) if i >= 0]
+        if found:
+            self.hit = True
+            return text[: min(found)]
+        hold = 0
+        if not final:
+            for s in self.stops:
+                for n in range(min(len(s) - 1, len(text)), hold, -1):
+                    if text.endswith(s[:n]):
+                        hold = n
+                        break
+        self._held = text[len(text) - hold :]
+        return text[: len(text) - hold]
