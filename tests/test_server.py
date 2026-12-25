@@ -1,10 +1,12 @@
+import base64
 import json
 
+import numpy as np
 import pytest
 from starlette.testclient import TestClient
 from tokenizers import Tokenizer, decoders, models
 
-from test_scheduler import FakeModel, expected
+from test_scheduler import DIM, FakeModel, expected, expected_vector
 from ulmium.scheduler import Scheduler
 from ulmium.server import create_app
 from ulmium.text import Detokenizer, StopStrings
@@ -89,6 +91,57 @@ def test_stop_string(client):
 def test_bad_requests(client, body):
     r = client.post("/v1/completions", json=body)
     assert r.status_code == 400 and r.json()["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    "value, prompts",
+    [
+        ("hi", [[104, 105]]),
+        (["hi", "a"], [[104, 105], [97]]),
+        ([5, 6, 7], [[5, 6, 7]]),
+        ([[5, 6], [7]], [[5, 6], [7]]),
+        ([f"text {i}" for i in range(200)], [[ord(c) for c in f"text {i}"] for i in range(200)]),
+    ],
+)
+def test_embeddings(client, value, prompts):
+    r = client.post("/v1/embeddings", json={"input": value, "model": "x"}).json()
+    assert r["object"] == "list" and r["model"] == "fake"
+    assert [d["index"] for d in r["data"]] == list(range(len(prompts)))
+    for item, prompt in zip(r["data"], prompts):
+        np.testing.assert_allclose(item["embedding"], expected_vector(prompt), rtol=1e-6)
+    count = sum(map(len, prompts))
+    assert r["usage"] == {"prompt_tokens": count, "total_tokens": count}
+
+
+def test_embedding_formats(client):
+    body = {"input": "hi", "encoding_format": "base64", "dimensions": 3}
+    r = client.post("/v1/embeddings", json=body).json()
+    vector = np.frombuffer(base64.b64decode(r["data"][0]["embedding"]), "<f4")
+    np.testing.assert_allclose(vector, expected_vector([104, 105], 3), rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"input": ""},
+        {"input": []},
+        {"input": ["hi", ""]},
+        {"input": ["hi", 5]},
+        {"input": [[]]},
+        {"input": [5000]},
+        {"input": ["hi", "x" * 100]},
+        {"input": "hi", "encoding_format": "int8"},
+        {"input": "hi", "dimensions": 0},
+        {"input": "hi", "dimensions": DIM + 1},
+        [],
+    ],
+)
+def test_bad_embedding_requests(client, body):
+    r = client.post("/v1/embeddings", json=body)
+    assert r.status_code == 400 and r.json()["error"]["message"]
+    # One bad text must not leave the server stuck.
+    assert client.post("/v1/embeddings", json={"input": "hi"}).status_code == 200
 
 
 def test_stop_strings_across_pieces():

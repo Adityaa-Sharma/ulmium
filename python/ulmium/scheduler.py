@@ -24,8 +24,10 @@ class Request:
     top_k: int = 0
     seed: int | None = None
     stop_ids: frozenset[int] = frozenset()
+    embed: int = 0  # make a vector with this many dimensions instead of text
 
     output: list[int] = field(default_factory=list, init=False)
+    vector: np.ndarray | None = field(default=None, init=False)
     finish_reason: str | None = field(default=None, init=False)
     cached_tokens: int = field(default=0, init=False)
 
@@ -68,6 +70,7 @@ def sample_cpu(logits: np.ndarray, request: Request) -> int:
 class Step:
     slot: int
     outputs: list[Request]
+    embeds: list[Request]
     tokens: int
 
 
@@ -78,7 +81,7 @@ class Scheduler:
         self.block_tokens = c.block_tokens
         self.max_blocks = c.max_blocks
         self.max_tokens = c.max_tokens
-        self.max_seqs = c.max_seqs
+        self.max_outputs = c.max_outputs
         self.in_flight = in_flight
         self.pool = BlockPool(c.blocks)
         self.waiting: deque[Request] = deque()
@@ -93,11 +96,20 @@ class Scheduler:
             raise ValueError("the prompt is empty")
         if request.max_tokens < 1:
             raise ValueError("max_tokens must be at least 1")
+        if request.embed:
+            if not self.model.can_embed:
+                raise ValueError("this model's way of making embeddings is not supported")
+            if not 1 <= request.embed <= self.model.config.dim:
+                raise ValueError(f"dimensions must be from 1 to {self.model.config.dim}")
+            limit += 1  # needs no room for an answer
+        elif not self.model.can_generate:
+            raise ValueError("this model only makes embeddings")
         if len(request.prompt) >= limit:
             raise ValueError(
                 f"the prompt has {len(request.prompt)} tokens, the limit is {limit - 1}"
             )
-        request.max_tokens = min(request.max_tokens, limit - len(request.prompt))
+        room = 1 if request.embed else limit - len(request.prompt)
+        request.max_tokens = min(request.max_tokens, room)
         self.waiting.append(request)
 
     def cancel(self, request: Request):
@@ -131,9 +143,10 @@ class Scheduler:
             if n and request in self.running and self._reserve(request, n, batch):
                 batch.append((request, n))
                 budget -= n
-        while budget and self.waiting and len(self.running) < self.max_seqs:
+        generating = sum(not r.embed for r in self.running)
+        while budget and self.waiting:
             request = self.waiting[0]
-            if request.pending:
+            if request.pending or (not request.embed and generating >= self.max_outputs):
                 break
             self._reuse_prefix(request)
             n = min(self._remaining(request), budget)
@@ -144,6 +157,7 @@ class Scheduler:
                 break
             self.waiting.popleft()
             self.running.append(request)
+            generating += not request.embed
             if not self._reserve(request, n, batch):
                 break
             batch.append((request, n))
@@ -221,6 +235,7 @@ class Scheduler:
         seq = np.empty(total, np.int32)
         tables = np.zeros((len(batch), self.max_blocks), np.int32)
         rows, temperatures, seeds, outputs = [], [], [], []
+        hidden_rows, embeds = [], []
         at = 0
         for i, (r, n) in enumerate(batch):
             end = at + n
@@ -231,7 +246,11 @@ class Scheduler:
             seq[at:end] = i
             tables[i, : len(r.blocks)] = r.blocks
             r.pos += n
-            if r.pos >= len(r.tokens):
+            if r.pos >= len(r.tokens) and r.embed:
+                r.pending += 1
+                hidden_rows.append(end - 1)
+                embeds.append(r)
+            elif r.pos >= len(r.tokens):
                 r.source = (self.step_id, len(rows))
                 r.pending += 1
                 rows.append(end - 1)
@@ -239,11 +258,16 @@ class Scheduler:
                 seeds.append(r.rng.getrandbits(32))
                 outputs.append(r)
             at = end
-        slot = self.model.submit(tokens, pos, seq, tables, rows, temperatures, seeds)
-        self.steps.append(Step(slot, outputs, total))
+        slot = self.model.submit(tokens, pos, seq, tables, rows, temperatures, seeds, hidden_rows)
+        self.steps.append(Step(slot, outputs, embeds, total))
         self.step_id += 1
         for r, _ in batch:
             self._publish(r)
+        # Steps run in order, so a later one can already have these blocks.
+        for r in embeds:
+            self.running.remove(r)
+            self.pool.release(r.blocks)
+            r.blocks = []
 
     # ------------------------------------------------------------ collecting
 
@@ -269,6 +293,16 @@ class Scheduler:
             if len(r.output) >= r.max_tokens:
                 self._finish(r, "length")
             changed.append((r, [token]))
+        if step.embeds:
+            vectors = self.model.hidden(step.slot, len(step.embeds))
+            for r, vector in zip(step.embeds, vectors):
+                r.pending -= 1
+                if r.finish_reason:
+                    continue
+                vector = vector[: r.embed]
+                r.vector = vector / np.linalg.norm(vector)
+                self._finish(r, "stop")
+                changed.append((r, []))
         return changed
 
     def _finish(self, request: Request, reason: str):

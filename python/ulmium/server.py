@@ -1,6 +1,7 @@
 """OpenAI-compatible HTTP server."""
 
 import asyncio
+import base64
 import json
 import queue
 import threading
@@ -30,18 +31,19 @@ class Worker:
         try:
             while True:
                 while not self.scheduler.busy or not self.inbox.empty():
-                    action, request, sink = self.inbox.get()
+                    action, requests, sink = self.inbox.get()
                     if action == "stop":
                         return
-                    if action == "cancel":
-                        self.scheduler.cancel(request)
-                        self.sinks.pop(request, None)
-                        continue
-                    self.sinks[request] = sink
-                    try:
-                        self.scheduler.add(request)
-                    except ValueError as error:
-                        self._send(request, error)
+                    for request in requests:
+                        if action == "cancel":
+                            self.scheduler.cancel(request)
+                            self.sinks.pop(request, None)
+                            continue
+                        self.sinks[request] = sink
+                        try:
+                            self.scheduler.add(request)
+                        except ValueError as error:
+                            self._send(request, error)
                 for request, tokens in self.scheduler.step():
                     self._send(request, tokens)
         except Exception as error:  # noqa: BLE001 - the GPU state is unknown, so stop serving
@@ -62,14 +64,15 @@ class Worker:
         except RuntimeError:  # the event loop has closed
             pass
 
-    async def stream(self, request: Request):
-        """Yields (new tokens, finish reason) until the request ends."""
+    async def stream(self, *requests: Request):
+        """Yields (new tokens, finish reason) until every request has ended."""
         if self.error:
             raise RuntimeError(self.error)
         out: asyncio.Queue = asyncio.Queue()
-        self.inbox.put(("add", request, (asyncio.get_running_loop(), out)))
+        self.inbox.put(("add", requests, (asyncio.get_running_loop(), out)))
+        left = len(requests)
         try:
-            while True:
+            while left:
                 # The timeout covers a request that arrived as the worker failed.
                 try:
                     item, reason = await asyncio.wait_for(out.get(), 5)
@@ -79,12 +82,12 @@ class Worker:
                     continue
                 if isinstance(item, Exception):
                     raise item
+                left -= bool(reason)
                 yield item, reason
-                if reason:
-                    return
         finally:
-            if not request.finish_reason:
-                self.inbox.put(("cancel", request, None))
+            unfinished = [r for r in requests if not r.finish_reason]
+            if unfinished:
+                self.inbox.put(("cancel", unfinished, None))
 
     def stop(self):
         self.inbox.put(("stop", None, None))
@@ -116,6 +119,25 @@ def parse_request(body: dict, prompt: list[int], stop_ids, default_max: int) -> 
         seed=_number(body, "seed", None, -(2**63), 2**63, int),
         stop_ids=frozenset() if body.get("ignore_eos") else stop_ids,
     )
+
+
+def parse_input(value, encode, vocab: int) -> list[list[int]]:
+    """Reads one text or token list, or a list of them."""
+
+    def is_tokens(v):
+        return isinstance(v, list) and v and all(type(t) is int for t in v)
+
+    items = [value] if isinstance(value, str) or is_tokens(value) else value
+    if not isinstance(items, list) or not items:
+        raise ValueError("input must be a string, a list of token ids, or a list of those")
+    prompts = []
+    for item in items:
+        if not is_tokens(item) and not (isinstance(item, str) and item):
+            raise ValueError("each input must be a non-empty string or list of token ids")
+        prompts.append(encode(item) if isinstance(item, str) else item)
+    if any(not 0 <= t < vocab for p in prompts for t in p):
+        raise ValueError("input has a token id outside the vocabulary")
+    return prompts
 
 
 def _error(message: str, status: int):
@@ -251,6 +273,38 @@ def create_app(scheduler, text, name: str) -> Starlette:
     async def completions(http):
         return await complete(http, False)
 
+    async def embeddings(http):
+        config = scheduler.model.config
+        try:
+            body = await http.json()
+            if not isinstance(body, dict):
+                raise ValueError("the body must be a JSON object")
+            form = body.get("encoding_format") or "float"
+            if form not in ("float", "base64"):
+                raise ValueError("encoding_format must be float or base64")
+            size = _number(body, "dimensions", config.dim, 1, config.dim, int)
+            prompts = parse_input(body.get("input"), text.encode, config.vocab)
+            requests = [Request(p, embed=size) for p in prompts]
+            async for _ in worker.stream(*requests):
+                pass
+        except (ValueError, TypeError) as error:
+            return _error(str(error), 400)
+        except RuntimeError as error:
+            return _error(str(error), 500)
+
+        def encoded(vector):
+            if form == "float":
+                return vector.tolist()
+            return base64.b64encode(vector.astype("<f4").tobytes()).decode()
+
+        data = [
+            {"object": "embedding", "index": i, "embedding": encoded(r.vector)}
+            for i, r in enumerate(requests)
+        ]
+        count = sum(len(p) for p in prompts)
+        usage = {"prompt_tokens": count, "total_tokens": count}
+        return JSONResponse({"object": "list", "data": data, "model": name, "usage": usage})
+
     async def models(http):
         entry = {"id": name, "object": "model", "created": started, "owned_by": "ulmium"}
         return JSONResponse({"object": "list", "data": [entry]})
@@ -264,6 +318,7 @@ def create_app(scheduler, text, name: str) -> Starlette:
         routes=[
             Route("/v1/chat/completions", chat_completions, methods=["POST"]),
             Route("/v1/completions", completions, methods=["POST"]),
+            Route("/v1/embeddings", embeddings, methods=["POST"]),
             Route("/v1/models", models),
             Route("/health", health),
         ]

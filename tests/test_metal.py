@@ -29,15 +29,25 @@ class Checkpoint:
     """Writes a random checkpoint and keeps the dequantized weights."""
 
     def __init__(
-        self, path, bits, qk_norm, kind, tied, group=64, heads=4, kv_heads=2, sharpness=1.0
+        self,
+        path,
+        bits,
+        qk_norm,
+        kind,
+        tied,
+        group=64,
+        heads=4,
+        kv_heads=2,
+        sharpness=1.0,
+        vocab=VOCAB,
     ):
         self.rng = np.random.default_rng(bits)
         self.qk_norm, self.bits, self.group, self.kind = qk_norm, bits, group, kind
         self.heads, self.kv_heads = heads, kv_heads
         self.w, self.raw = {}, {}
-        self.linear("model.embed_tokens", VOCAB, DIM, 1.0)
+        self.linear("model.embed_tokens", vocab, DIM, 1.0)
         if not tied:
-            self.linear("lm_head", VOCAB, DIM, 1.0)
+            self.linear("lm_head", vocab, DIM, 1.0)
         self.vector("model.norm", DIM)
         for i in range(LAYERS):
             p = f"model.layers.{i}."
@@ -61,7 +71,7 @@ class Checkpoint:
             "num_attention_heads": heads,
             "num_key_value_heads": kv_heads,
             "head_dim": HEAD_DIM,
-            "vocab_size": VOCAB,
+            "vocab_size": vocab,
             "rms_norm_eps": 1e-6,
             "rope_theta": 10000.0,
             "max_position_embeddings": 1024,
@@ -112,6 +122,10 @@ class Checkpoint:
         path.write_bytes(len(text).to_bytes(8, "little") + text + data)
 
     def forward(self, tokens):
+        w = self.w
+        return self.hidden(tokens) @ w.get("lm_head", w["model.embed_tokens"]).T
+
+    def hidden(self, tokens):
         w, n, heads, kv_heads = self.w, len(tokens), self.heads, self.kv_heads
 
         def norm(x, weight):
@@ -145,7 +159,7 @@ class Checkpoint:
             x = norm(h, w[p + "post_attention_layernorm"])
             g, u = x @ w[p + "mlp.gate_proj"].T, x @ w[p + "mlp.up_proj"].T
             h = h + (g / (1 + np.exp(-g)) * u) @ w[p + "mlp.down_proj"].T
-        return norm(h, w["model.norm"]) @ w.get("lm_head", w["model.embed_tokens"]).T
+        return norm(h, w["model.norm"])
 
 
 CASES = {
@@ -231,6 +245,50 @@ def test_sequences_do_not_mix(loaded, lengths):
         close(model.logits(slot, i), checkpoint.forward(prompt)[-1])
 
 
+def unit(v):
+    return v / np.linalg.norm(v)
+
+
+def test_embeddings(loaded):
+    """Texts that share steps, or need several, and one that also generates."""
+    checkpoint, model = loaded
+    rng = np.random.default_rng(4)
+    prompts = [rng.integers(0, VOCAB, n).tolist() for n in (*range(1, 41), 100, 256)]
+    requests = [Request(p, embed=DIM) for p in prompts]
+    chat = Request(prompts[20], 5)
+    scheduler = Scheduler(model)
+    for r in [*requests[:20], chat, *requests[20:]]:
+        scheduler.add(r)
+    while scheduler.busy:
+        scheduler.step()
+    for r in requests:
+        close(r.vector, unit(checkpoint.hidden(np.array(r.prompt))[-1]))
+    alone = Request(prompts[20], 5)
+    scheduler.add(alone)
+    while scheduler.busy:
+        scheduler.step()
+    assert chat.output == alone.output
+    assert scheduler.pool.free == model.config.blocks
+
+
+def test_odd_vocabulary_can_only_embed(tmp_path, tensor):
+    """Qwen3-Embedding has 151669 tokens, which the output kernels cannot handle."""
+    checkpoint = Checkpoint(tmp_path, 4, True, "BF16", True, vocab=VOCAB + 5)
+    model = Model(tmp_path, max_context=64, max_seqs=8, max_tokens=64, kv_gb=0.05, tensor=tensor)
+    prompt = [VOCAB + 4, 3, 7]
+    scheduler = Scheduler(model)
+    with pytest.raises(ValueError, match="only makes embeddings"):
+        scheduler.add(Request(prompt))
+    with pytest.raises(RuntimeError, match="cannot generate"):
+        model.submit([3], [0], [0], table(model, 0), [0], [0], [0])
+    r = Request(prompt, embed=16)
+    scheduler.add(r)
+    while scheduler.busy:
+        scheduler.step()
+    close(r.vector, unit(checkpoint.hidden(np.array(prompt))[-1][:16]))
+    model.close()
+
+
 def test_scheduler_matches_single_step_runs(loaded):
     _, model = loaded
     rng = np.random.default_rng(3)
@@ -284,6 +342,8 @@ def test_bad_step_is_refused(loaded):
     for tokens, pos, blocks in [([VOCAB], [0], [0]), ([0], [100000], [0]), ([0], [0], [10**6])]:
         with pytest.raises(RuntimeError):
             model.submit(tokens, pos, [0], table(model, *blocks), [0], [0], [0])
+    with pytest.raises(RuntimeError):
+        model.submit([0], [0], [0], table(model, 0), [], [], [], hidden_rows=[1])
 
 
 def test_broken_accelerator_kernels_are_reported(tmp_path, monkeypatch, capfd):

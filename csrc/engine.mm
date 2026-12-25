@@ -54,8 +54,9 @@ struct Layer {
 struct Slot {
   id<MTLBuffer> tokens, pos, seq, tables, out_rows, samples, out, logits;
   id<MTLCommandBuffer> commands = nil;
+  id<MTLBuffer> hidden_rows, hidden;
   id<MTLBuffer> singles, runs;  // how attention splits the step
-  int n_out = 0, n_singles = 0, n_runs = 0;
+  int n_out = 0, n_hidden = 0, n_singles = 0, n_runs = 0;
 };
 
 // From this many tokens, tiling beats one matrix-vector product per token.
@@ -145,6 +146,7 @@ struct ulm_engine {
     if (!find(name + ".weight", l.weight) || !find(name + ".scales", l.scales) ||
         !find(name + ".biases", l.biases))
       return false;
+    if (out % 8) return true;  // the kernels cannot make it, so it only embeds tokens
     l.qmv = pipeline("qmv", in, out);
     if (!l.qmv) return false;
     if (out % 32 == 0 && tensor) {
@@ -242,6 +244,15 @@ void encode_norm(ulm_engine* m, Encoder e, const Span& weight, bool add, int n) 
   [e dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(8 * 32, 1, 1)];
 }
 
+// Copies rows of x.
+void encode_gather(ulm_engine* m, Encoder e, id<MTLBuffer> rows, id<MTLBuffer> out, int n) {
+  [e setComputePipelineState:m->gather];
+  bind(e, 0, m->x);
+  bind(e, 1, rows);
+  bind(e, 2, out);
+  [e dispatchThreads:MTLSizeMake(m->c.dim, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
 void encode_attention(ulm_engine* m, Encoder e, const Layer& l, const Slot& s) {
   const ulm_config& c = m->c;
   bind(e, 0, m->rotated);
@@ -336,15 +347,13 @@ void encode_step(ulm_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int 
     encode_linear(m, e, l.down, m->up, m->d, n);
     barrier(e);
   }
-  if (!s.n_out) return;
+  if (!s.n_out && !s.n_hidden) return;
 
   encode_norm(m, e, m->final_norm, true, n);
   barrier(e);
-  [e setComputePipelineState:m->gather];
-  bind(e, 0, m->x);
-  bind(e, 1, s.out_rows);
-  bind(e, 2, m->last);
-  [e dispatchThreads:MTLSizeMake(c.dim, s.n_out, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  if (s.n_hidden) encode_gather(m, e, s.hidden_rows, s.hidden, s.n_hidden);
+  if (!s.n_out) return;
+  encode_gather(m, e, s.out_rows, m->last, s.n_out);
   barrier(e);
   if (encode_sums(m, e, m->head, m->last, s.n_out)) barrier(e);
   encode_linear(m, e, m->head, m->last, s.logits, s.n_out);
@@ -438,7 +447,7 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const float
     m->tensor = tensor;
     m->has_accelerators = has_accelerators;
     m->share = share;
-    const uint64_t n = padded(c.max_tokens), seqs = padded(c.max_seqs), two = 2;
+    const uint64_t n = padded(c.max_tokens), outputs = padded(c.max_outputs), two = 2;
     m->inv_freq = m->allocate(c.head_dim / 2 * sizeof(float));
     m->h = m->allocate(n * c.dim * two);
     m->x = m->allocate(n * c.dim * two);
@@ -451,20 +460,22 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const float
     m->v = m->allocate(n * c.kv_heads * c.head_dim * two);
     m->gate = m->allocate(n * c.hidden * two);
     m->up = m->allocate(n * c.hidden * two);
-    m->last = m->allocate(seqs * c.dim * two);
+    m->last = m->allocate(outputs * c.dim * two);
     const uint64_t widest = MAX(MAX(c.dim, c.hidden), c.heads * c.head_dim);
-    m->sums = m->allocate(MAX(n, seqs) * (widest / c.group) * sizeof(float));
+    m->sums = m->allocate(MAX(n, outputs) * (widest / c.group) * sizeof(float));
     for (Slot& s : m->slots) {
       s.tokens = m->allocate(n * 4);
       s.pos = m->allocate(n * 4);
       s.seq = m->allocate(n * 4);
       s.singles = m->allocate(n * 4);
       s.runs = m->allocate(n * 8);
-      s.tables = m->allocate((uint64_t)c.max_seqs * c.max_blocks * 4);
-      s.out_rows = m->allocate(c.max_seqs * 4);
-      s.samples = m->allocate(c.max_seqs * sizeof(ulm_sample));
-      s.out = m->allocate(c.max_seqs * 4);
-      s.logits = m->allocate(seqs * c.vocab * two);
+      s.tables = m->allocate((uint64_t)c.max_tokens * c.max_blocks * 4);
+      s.out_rows = m->allocate(c.max_outputs * 4);
+      s.hidden_rows = m->allocate(n * 4);
+      s.hidden = m->allocate(n * c.dim * two);
+      s.samples = m->allocate(c.max_outputs * sizeof(ulm_sample));
+      s.out = m->allocate(c.max_outputs * 4);
+      s.logits = m->allocate(c.vocab % 8 ? 0 : outputs * c.vocab * two);
     }
     const uint64_t kv_bytes =
         (uint64_t)c.blocks * c.kv_heads * c.block_tokens * c.head_dim * two;
@@ -621,15 +632,16 @@ int ulm_finalize(ulm_engine* m) {
 
 int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, const int32_t* seq,
               int n_seqs, const int32_t* tables, int n_out, const int32_t* out_rows,
-              const ulm_sample* samples) {
+              const ulm_sample* samples, int n_hidden, const int32_t* hidden_rows) {
   @autoreleasepool {
     const ulm_config& c = m->c;
-    if (n < 1 || n > c.max_tokens || n_seqs < 1 || n_seqs > c.max_seqs || n_out < 0 ||
-        n_out > c.max_seqs)
+    if (n < 1 || n > c.max_tokens || n_seqs < 1 || n_seqs > c.max_tokens || n_out < 0 ||
+        n_out > c.max_outputs || n_hidden < 0 || n_hidden > c.max_tokens)
       return fail("step is empty or too large");
+    if (n_out && !m->head.qmv) return fail("this model cannot generate text");
     // An index outside its table would make the GPU write to arbitrary memory.
     for (int i = 0; i < n; i++) {
-      if (tokens[i] >= c.vocab || tokens[i] < -c.max_seqs) return fail("token id out of range");
+      if (tokens[i] >= c.vocab || tokens[i] < -c.max_outputs) return fail("token id out of range");
       if (seq[i] < 0 || seq[i] >= n_seqs) return fail("sequence index out of range");
       if (pos[i] < 0 || pos[i] >= c.max_blocks * c.block_tokens)
         return fail("position out of range");
@@ -638,6 +650,8 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
       if (tables[i] < 0 || tables[i] >= c.blocks) return fail("block index out of range");
     for (int i = 0; i < n_out; i++)
       if (out_rows[i] < 0 || out_rows[i] >= n) return fail("output row out of range");
+    for (int i = 0; i < n_hidden; i++)
+      if (hidden_rows[i] < 0 || hidden_rows[i] >= n) return fail("hidden row out of range");
 
     const int index = m->next_slot;
     Slot& s = m->slots[index];
@@ -648,7 +662,9 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
     memcpy(s.tables.contents, tables, (size_t)n_seqs * c.max_blocks * 4);
     memcpy(s.out_rows.contents, out_rows, n_out * 4);
     memcpy(s.samples.contents, samples, n_out * sizeof(ulm_sample));
+    memcpy(s.hidden_rows.contents, hidden_rows, n_hidden * 4);
     s.n_out = n_out;
+    s.n_hidden = n_hidden;
     // Stretches of consecutive tokens go to the prompt kernel, the rest one by one.
     int* singles = (int*)s.singles.contents;
     int* runs = (int*)s.runs.contents;
@@ -693,4 +709,8 @@ int ulm_wait(ulm_engine* m, int slot, int32_t* out, double* gpu_seconds) {
 
 const uint16_t* ulm_logits(ulm_engine* m, int slot) {
   return (const uint16_t*)m->slots[slot].logits.contents;
+}
+
+const uint16_t* ulm_hidden(ulm_engine* m, int slot) {
+  return (const uint16_t*)m->slots[slot].hidden.contents;
 }

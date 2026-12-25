@@ -15,7 +15,7 @@ import pytest
 from ulmium.blocks import BlockPool
 from ulmium.scheduler import Request, Scheduler, sample_cpu
 
-VOCAB = 1000
+VOCAB, DIM = 1000, 8
 
 
 def next_token(tokens):
@@ -32,37 +32,51 @@ def expected(prompt, count):
     return tokens[len(prompt) :]
 
 
+def expected_vector(prompt, size=DIM):
+    v = np.random.default_rng(next_token(prompt)).normal(size=DIM)[:size]
+    return v / np.linalg.norm(v)
+
+
 class FakeModel:
-    def __init__(self, blocks=64, max_blocks=16, max_tokens=64, max_seqs=8, block_tokens=4):
+    can_generate = can_embed = True
+
+    def __init__(self, blocks=64, max_blocks=16, max_tokens=64, max_outputs=8, block_tokens=4):
         self.config = SimpleNamespace(
             blocks=blocks,
             max_blocks=max_blocks,
             max_tokens=max_tokens,
-            max_seqs=max_seqs,
+            max_outputs=max_outputs,
             block_tokens=block_tokens,
             vocab=VOCAB,
+            dim=DIM,
         )
         self.kv = np.full((blocks, block_tokens), -1)
         self.flight = deque()
         self.previous = []
+        self.kept = {}
+        self.steps = []  # texts turned into vectors by each step
         self.fed = 0
         self.slot = 0
 
-    def submit(self, tokens, pos, seq, tables, rows, temperatures, seeds):
+    def submit(self, tokens, pos, seq, tables, rows, temperatures, seeds, hidden_rows=()):
         c = self.config
         assert 0 < len(tokens) <= c.max_tokens
-        assert len(tables) <= c.max_seqs and len(rows) <= c.max_seqs
+        assert len(tables) <= c.max_tokens and len(rows) <= c.max_outputs
         assert len(self.flight) < 3
         self.fed += len(tokens)
         tokens = [self.previous[-1 - t] if t < 0 else int(t) for t in tokens]
         for t, p, s in zip(tokens, pos, seq):
             self.kv[tables[s][p // c.block_tokens], p % c.block_tokens] = t
-        out = []
-        for row in rows:
+
+        def read(row):
             p, table = pos[row], tables[seq[row]]
-            read = [self.kv[table[i // c.block_tokens], i % c.block_tokens] for i in range(p + 1)]
-            assert -1 not in read
-            out.append(next_token([int(t) for t in read]))
+            found = [self.kv[table[i // c.block_tokens], i % c.block_tokens] for i in range(p + 1)]
+            assert -1 not in found
+            return next_token([int(t) for t in found])
+
+        out = [read(row) for row in rows]
+        self.kept[self.slot] = [read(row) for row in hidden_rows]
+        self.steps.append(len(hidden_rows))
         self.previous = out
         self.flight.append((self.slot, out))
         self.slot += 1
@@ -72,6 +86,11 @@ class FakeModel:
         expected_slot, out = self.flight.popleft()
         assert slot == expected_slot and n_out == len(out)
         return list(out), 0.0
+
+    def hidden(self, slot, rows):
+        kept = self.kept.pop(slot)
+        assert len(kept) == rows
+        return np.array([np.random.default_rng(k).normal(size=DIM) for k in kept])
 
 
 def run(scheduler, requests):
@@ -167,6 +186,74 @@ def test_prompt_does_not_stall_decoding():
         before = len(a.output)
         scheduler.step()
         assert len(a.output) == before + 1
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_embeddings_mix_with_generation(seed):
+    """Few blocks and small steps, so texts are split, wait and get preempted."""
+    rng = random.Random(seed)
+    model = FakeModel(blocks=17, max_tokens=rng.choice([3, 8, 64]), max_outputs=3)
+    scheduler = Scheduler(model, rng.choice([1, 2, 3]))
+    prefix = [rng.randrange(VOCAB) for _ in range(12)]
+    requests = []
+    for _ in range(30):
+        prompt = prefix[: rng.randint(0, 12)] + [rng.randrange(VOCAB)]
+        if rng.random() < 0.6:
+            requests.append(Request(prompt, embed=rng.randint(1, DIM)))
+        else:
+            requests.append(Request(prompt, rng.randint(1, 30)))
+    run(scheduler, requests)
+    for r in requests:
+        if r.embed:
+            np.testing.assert_allclose(r.vector, expected_vector(r.prompt, r.embed))
+            assert r.output == [] and r.finish_reason == "stop"
+        else:
+            assert r.output == expected(r.prompt, r.max_tokens)
+    assert_no_leak(scheduler)
+
+
+def test_short_texts_share_a_step_and_free_their_blocks():
+    model = FakeModel()
+    scheduler = Scheduler(model, in_flight=1)
+    requests = [Request([i, i + 1], embed=DIM) for i in range(40)]
+    for r in requests:
+        scheduler.add(r)
+    assert scheduler._submit()
+    assert_no_leak(scheduler)  # before the step has even finished
+    run(scheduler, [])
+    assert model.steps == [32, 8]  # 64 tokens a step, more texts than max_outputs
+    for r in requests:
+        np.testing.assert_allclose(r.vector, expected_vector(r.prompt))
+
+
+def test_embedding_limits():
+    scheduler = Scheduler(FakeModel())
+    for bad in (Request([], embed=1), Request([1] * 65, embed=1), Request([1], embed=DIM + 1)):
+        with pytest.raises(ValueError):
+            scheduler.add(bad)
+    whole = Request([1] * 64, embed=DIM)  # fills the context
+    run(scheduler, [whole])
+    np.testing.assert_allclose(whole.vector, expected_vector(whole.prompt))
+    scheduler.model.can_generate = False
+    with pytest.raises(ValueError, match="only makes embeddings"):
+        scheduler.add(Request([1]))
+    scheduler.model.can_embed = False
+    with pytest.raises(ValueError):
+        scheduler.add(Request([1], embed=DIM))
+
+
+def test_cancel_embedding():
+    scheduler = Scheduler(FakeModel())
+    a, b, c = (Request([i, 2, 3], embed=DIM) for i in range(3))
+    scheduler.add(a)
+    scheduler._submit()
+    scheduler.add(b)
+    scheduler.add(c)
+    scheduler.cancel(a)  # on the GPU
+    scheduler.cancel(b)  # still waiting
+    run(scheduler, [])
+    assert a.vector is None and b.vector is None and c.vector is not None
+    assert_no_leak(scheduler)
 
 
 def test_limits():

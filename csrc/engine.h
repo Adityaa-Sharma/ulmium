@@ -13,7 +13,7 @@ typedef struct {
   int32_t blocks;        // KV blocks in the pool
   int32_t max_blocks;    // block table entries per sequence
   int32_t max_tokens;    // tokens per step
-  int32_t max_seqs;      // sequences per step, and outputs per step
+  int32_t max_outputs;   // sampled outputs per step
   int32_t tensor;        // use the neural accelerators when the GPU has them
   float eps;
 } ulm_config;
@@ -42,17 +42,20 @@ int ulm_finalize(ulm_engine* e);
 
 // Submits a step without waiting for it. tokens[i] < 0 means output -1-tokens[i]
 // of the step submitted just before. tables is [n_seqs][max_blocks]. out_rows
-// lists the tokens to sample after. At most ULM_SLOTS steps can be in flight.
+// lists the tokens to sample after, and hidden_rows the tokens whose hidden state
+// to keep. At most ULM_SLOTS steps can be in flight.
 // Returns a slot for ulm_wait, or -1.
 #define ULM_SLOTS 3
 int ulm_submit(ulm_engine* e, int n, const int32_t* tokens, const int32_t* pos, const int32_t* seq,
               int n_seqs, const int32_t* tables, int n_out, const int32_t* out_rows,
-              const ulm_sample* samples);
+              const ulm_sample* samples, int n_hidden, const int32_t* hidden_rows);
 // Waits for a step and copies its sampled tokens. gpu_seconds may be null.
 int ulm_wait(ulm_engine* e, int slot, int32_t* out, double* gpu_seconds);
 // Raw logits of a finished step, [n_out][vocab] in the model's type. Valid until
 // the slot is used again.
 const uint16_t* ulm_logits(ulm_engine* e, int slot);
+// The hidden states a finished step kept, after the final norm: [n_hidden][dim].
+const uint16_t* ulm_hidden(ulm_engine* e, int slot);
 
 // Whether the kernels for the neural accelerators are in use.
 int ulm_uses_tensor(ulm_engine* e);

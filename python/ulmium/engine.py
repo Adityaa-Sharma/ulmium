@@ -17,7 +17,7 @@ class Config(C.Structure):
         (name, C.c_int32)
         for name in (
             "vocab dim hidden layers heads kv_heads head_dim bits group qk_norm bfloat "
-            "block_tokens blocks max_blocks max_tokens max_seqs tensor"
+            "block_tokens blocks max_blocks max_tokens max_outputs tensor"
         ).split()
     ] + [("eps", C.c_float)]
 
@@ -39,9 +39,10 @@ def _library():
         ("ulm_add_file", i, [p, s, C.c_uint64]),
         ("ulm_set_tensor", i, [p, s, i, C.c_uint64]),
         ("ulm_finalize", i, [p]),
-        ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p]),
+        ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p, i, p]),
         ("ulm_wait", i, [p, i, p, C.POINTER(C.c_double)]),
         ("ulm_logits", p, [p, i]),
+        ("ulm_hidden", p, [p, i]),
         ("ulm_uses_tensor", i, [p]),
         ("ulm_has_accelerators", i, [p]),
         ("ulm_device_name", s, [p]),
@@ -120,10 +121,16 @@ class Model:
             ("hidden_size", dim, 64),
             ("intermediate_size", hidden, 64),
             ("head_dim", head_dim, 32),
-            ("vocab_size", vocab, 8),
         ]:
             if size % by:
                 raise EngineError(f"{name}={size} is not supported, it must be a multiple of {by}")
+        # Some embedding models have a vocabulary our output kernels cannot handle.
+        # They have no use for the output layer, so they load without it.
+        self.can_generate = vocab % 8 == 0
+        pooling = path / "1_Pooling" / "config.json"  # from sentence-transformers
+        self.can_embed = not pooling.exists() or bool(
+            json.loads(pooling.read_text()).get("pooling_mode_lasttoken")
+        )
 
         files = sorted(path.glob("model*.safetensors"))
         if not files:
@@ -170,7 +177,7 @@ class Model:
             blocks=blocks,
             max_blocks=max_blocks,
             max_tokens=max_tokens,
-            max_seqs=max_seqs,
+            max_outputs=max_seqs,
             tensor=tensor,
             eps=cfg["rms_norm_eps"],
         )
@@ -220,10 +227,13 @@ class Model:
             raise EngineError(self._lib.ulm_error().decode())
         return code
 
-    def submit(self, tokens, pos, seq, tables, out_rows, temperatures, seeds) -> int:
+    def submit(
+        self, tokens, pos, seq, tables, out_rows, temperatures, seeds, hidden_rows=()
+    ) -> int:
         """Submits a step and returns its slot. See ulm_submit for the arguments."""
         arrays = [np.ascontiguousarray(a, dtype=np.int32) for a in (tokens, pos, seq, tables)]
         rows = np.asarray(out_rows, dtype=np.int32)
+        hidden = np.asarray(hidden_rows, dtype=np.int32)
         samples = np.empty(len(rows), dtype=[("temperature", "f4"), ("seed", "u4")])
         samples["temperature"], samples["seed"] = temperatures, seeds
         tokens, pos, seq, tables = arrays
@@ -241,6 +251,8 @@ class Model:
                 len(rows),
                 rows.ctypes.data,
                 samples.ctypes.data,
+                len(hidden),
+                hidden.ctypes.data,
             )
         )
 
@@ -253,9 +265,15 @@ class Model:
 
     def logits(self, slot: int, row: int) -> np.ndarray:
         """Copies one row of a finished step's logits as float32."""
-        vocab = self.config.vocab
-        address = self._lib.ulm_logits(self._handle, slot) + row * vocab * 2
-        raw = np.ctypeslib.as_array((C.c_uint16 * vocab).from_address(address))
+        return self._read(self._lib.ulm_logits(self._handle, slot), row, 1, self.config.vocab)[0]
+
+    def hidden(self, slot: int, rows: int) -> np.ndarray:
+        """Copies the hidden states that a finished step kept, as float32."""
+        return self._read(self._lib.ulm_hidden(self._handle, slot), 0, rows, self.config.dim)
+
+    def _read(self, address: int, first: int, rows: int, width: int) -> np.ndarray:
+        raw = (C.c_uint16 * (rows * width)).from_address(address + first * width * 2)
+        raw = np.ctypeslib.as_array(raw).reshape(rows, width)
         if self.bfloat:
             return (raw.astype(np.uint32) << 16).view(np.float32)
         return raw.view(np.float16).astype(np.float32)
