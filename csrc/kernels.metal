@@ -1,4 +1,4 @@
-// Metal kernels for metal-vllm.
+// Metal kernels for ulmium.
 //
 // This file is compiled at model load, after a prelude (mv_create) that fixes the
 // model's shapes and types, so the compiler sees every size below as a constant:

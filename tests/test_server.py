@@ -4,10 +4,10 @@ import pytest
 from starlette.testclient import TestClient
 from tokenizers import Tokenizer, decoders, models
 
-from metal_vllm.scheduler import Scheduler
-from metal_vllm.server import create_app
-from metal_vllm.text import Detokenizer, StopStrings
 from test_scheduler import FakeModel, expected
+from ulmium.scheduler import Scheduler
+from ulmium.server import create_app
+from ulmium.text import Detokenizer, StopStrings
 
 
 class FakeText:

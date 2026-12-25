@@ -6,8 +6,8 @@ import sys
 import numpy as np
 import pytest
 
-from metal_vllm.engine import Model, inverse_frequencies
-from metal_vllm.scheduler import Request, Scheduler
+from ulmium.engine import Model, inverse_frequencies
+from ulmium.scheduler import Request, Scheduler
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="needs Metal")
 

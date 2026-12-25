@@ -9,7 +9,7 @@ from setuptools import Distribution, setup
 from setuptools.command.build_py import build_py
 
 ROOT = Path(__file__).parent
-PACKAGE = ROOT / "python" / "metal_vllm"
+PACKAGE = ROOT / "python" / "ulmium"
 
 
 class Build(build_py):
