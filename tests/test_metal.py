@@ -344,6 +344,19 @@ def test_int8_extremes(tmp_path, value):
     model.close()
 
 
+def test_narrow_keys(tmp_path, monkeypatch):
+    """Keys and values of 32 numbers per token do not fit the 8-bit product. They share
+    their input with the queries, which would."""
+    monkeypatch.setattr(sys.modules[__name__], "HEAD_DIM", 32)
+    checkpoint = Checkpoint(tmp_path, 4, True, "BF16", True, kv_heads=1)
+    model = Model(tmp_path, max_context=64, max_seqs=8, max_tokens=64, kv_gb=0.05)
+    tokens = np.random.default_rng(6).integers(0, VOCAB, 64)
+    slot = model.submit(tokens, np.arange(64), np.zeros(64), table(model, 0, 1), [63], [0], [0])
+    model.wait(slot, 1)
+    close(model.logits(slot, 0), checkpoint.forward(tokens)[-1])
+    model.close()
+
+
 def unit(v):
     return v / np.linalg.norm(v)
 

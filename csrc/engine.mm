@@ -171,7 +171,7 @@ struct ulm_engine {
       l.tile[2] = pipeline("qmm_tensor32", in, out, false, 1, 1, kParts[2]);
       if (!l.group_sums || !l.tile[0] || !l.tile[1] || !l.tile[2]) return false;
       if (out % 64 == 0 && !(l.block = pipeline("qmm_tensor32", in, out, false, 2, 2))) return false;
-      if (rounded && int8 && out % 64 == 0) {
+      if (rounded && int8) {
         l.round_input = pipeline("round_input", in, out);
         l.int8 = pipeline("qmm_int8", in, out);
         l.int8_table = allocate((uint64_t)out * (in / c.group) * 4);
@@ -623,7 +623,10 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const float
     m->last = m->allocate(outputs * c.dim * two);
     const uint64_t widest = MAX(MAX(c.dim, c.hidden), c.heads * c.head_dim);
     m->sums = m->allocate(MAX(n, outputs) * (widest / c.group) * sizeof(float));
-    if (tensor && c.int8 && c.bits == 4 && c.group == 64 && slots_match(m)) {
+    // q, k and v share one rounded input, so k and v must also have whole tiles of 64
+    // outputs. The other matrices always do.
+    const bool fits = c.bits == 4 && c.group == 64 && c.kv_heads * c.head_dim % 64 == 0;
+    if (tensor && c.int8 && fits && slots_match(m)) {
       m->rounded = m->allocate(n * widest);
       m->steps = m->allocate(n * (widest / c.group) * 2 * sizeof(float));
     }
