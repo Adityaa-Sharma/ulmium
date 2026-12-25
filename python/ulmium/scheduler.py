@@ -132,17 +132,21 @@ class Scheduler:
     # ------------------------------------------------------------ submitting
 
     def _submit(self) -> bool:
-        budget = self.max_tokens
         batch: list[tuple[Request, int]] = []
         # Requests that are generating go first, so that prompts do not stall them.
         ready = [(r, self._remaining(r)) for r in self.running]
         ready = [(r, n) for r, n in ready if n > 0]
         ready.sort(key=lambda item: item[1] > 1)
+        room = self.max_tokens
+        prompt = self._prompt_budget([n for _, n in ready])
         for request, n in ready:
-            n = min(n, budget)
+            one = n == 1
+            n = min(n, room if one else min(room, prompt))
             if n and request in self.running and self._reserve(request, n, batch):
                 batch.append((request, n))
-                budget -= n
+                room -= n
+                prompt -= 0 if one else n
+        budget = min(room, prompt)
         generating = sum(not r.embed for r in self.running)
         while budget and self.waiting:
             request = self.waiting[0]
@@ -166,6 +170,22 @@ class Scheduler:
             return False
         self._launch(batch)
         return True
+
+    def _prompt_budget(self, ready: list[int]) -> int:
+        """Prompt tokens for the next step, given what each running request can feed."""
+        # A long step delays the requests that are generating.
+        generating = any(r.output or r.pending for r in self.running)
+        limit = self.max_tokens // 2 if generating else self.max_tokens
+        ones = ready.count(1)
+        left = sum(ready) - ones
+        for request in self.waiting:
+            if left > limit:
+                break
+            left += len(request.tokens)
+        # The kernels are fastest when a step fills whole tiles, so generated tokens
+        # count too. But a few of them must not push the end of a prompt into a step
+        # of its own.
+        return limit if left <= limit else max(limit - ones, 0)
 
     def _remaining(self, r: Request) -> int:
         """Tokens this request can feed now."""

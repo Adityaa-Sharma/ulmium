@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <map>
 #include <string>
 #include <vector>
@@ -67,6 +68,12 @@ constexpr int kRun = 32, kMinRun = 8;
 
 // Simdgroups that share one tile of 8, 16 or 32 tokens.
 constexpr int kParts[3] = {8, 8, 4};
+// Large products go through their outputs in strips of this many threadgroups.
+constexpr int kStrip = 8;
+
+// macOS lets go of idle memory within seconds, and the next step then waits about
+// 50 ms for it. So the request for it is repeated until this long after the last step.
+constexpr uint64_t kRefresh = NSEC_PER_SEC / 2, kKeepWarm = 180 * NSEC_PER_SEC;
 
 // Tiles may touch rows past the last token, so per-token buffers are padded.
 constexpr uint64_t padded(uint64_t rows) { return (rows + 31) / 32 * 32; }
@@ -79,6 +86,10 @@ struct ulm_engine {
   id<MTLCommandQueue> queue;
   id<MTLLibrary> library;
   id residency = nil;
+  dispatch_queue_t refresh_queue = nil;
+  dispatch_source_t refresh = nil;
+  std::atomic<uint64_t> last_step{0};
+  std::atomic<bool> resting{false};  // the refresh timer has stopped
   std::vector<id<MTLBuffer>> resident;
   std::vector<File> files;
   std::map<std::string, Span> tensors;
@@ -174,6 +185,28 @@ void bind(Encoder e, int index, const Span& s) {
 
 void bind(Encoder e, int index, id<MTLBuffer> b) { [e setBuffer:b offset:0 atIndex:index]; }
 
+uint64_t now() { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+void set_refresh(ulm_engine* m) {
+  dispatch_source_set_timer(m->refresh, DISPATCH_TIME_NOW, kRefresh, kRefresh / 5);
+}
+
+void start_refresh(ulm_engine* m) API_AVAILABLE(macos(15.0)) {
+  m->last_step = now();
+  m->refresh_queue = dispatch_queue_create("ulmium.refresh", DISPATCH_QUEUE_SERIAL);
+  m->refresh = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, m->refresh_queue);
+  dispatch_source_set_event_handler(m->refresh, ^{
+    if (now() - m->last_step < kKeepWarm) {
+      [(id<MTLResidencySet>)m->residency requestResidency];
+    } else {
+      dispatch_source_set_timer(m->refresh, DISPATCH_TIME_FOREVER, 0, 0);
+      m->resting = true;
+    }
+  });
+  set_refresh(m);
+  dispatch_resume(m->refresh);
+}
+
 // The encoder is concurrent, so this is where one stage waits for the last.
 void barrier(Encoder e) { [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
 
@@ -206,7 +239,10 @@ void encode_tiles(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, i
     [e setBuffer:m->sums offset:(uint64_t)done * (l.in / m->c.group) * 4 atIndex:5];
     const int sgs = block ? 4 : kParts[size];
     [e setThreadgroupMemoryLength:(block ? 32 : rows) * 32 * 4 * sgs atIndex:0];
-    [e dispatchThreadgroups:MTLSizeMake(l.out / (block ? 64 : 32), count, 1)
+    const int cols = l.out / (block ? 64 : 32);
+    const int strip[2] = {cols % kStrip ? cols : kStrip, count};
+    [e setBytes:strip length:sizeof strip atIndex:6];
+    [e dispatchThreadgroups:MTLSizeMake(cols * count, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(32 * sgs, 1, 1)];
     done += rows * count;
   }
@@ -498,6 +534,10 @@ void ulm_destroy(ulm_engine* m) {
   if (!m) return;
   @autoreleasepool {
     for (Slot& s : m->slots) [s.commands waitUntilCompleted];
+    if (m->refresh) {
+      dispatch_source_cancel(m->refresh);
+      dispatch_sync(m->refresh_queue, ^{});  // wait for a refresh that is running
+    }
     std::vector<File> files = m->files;
     for (File& f : m->files) f.buffer = nil;
     delete m;
@@ -624,6 +664,7 @@ int ulm_finalize(ulm_engine* m) {
         [set requestResidency];
         [m->queue addResidencySet:set];
         m->residency = set;
+        start_refresh(m);
       }
     }
     return 0;
@@ -638,6 +679,8 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
     if (n < 1 || n > c.max_tokens || n_seqs < 1 || n_seqs > c.max_tokens || n_out < 0 ||
         n_out > c.max_outputs || n_hidden < 0 || n_hidden > c.max_tokens)
       return fail("step is empty or too large");
+    m->last_step = now();
+    if (m->resting.exchange(false)) set_refresh(m);
     if (n_out && !m->head.qmv) return fail("this model cannot generate text");
     // An index outside its table would make the GPU write to arbitrary memory.
     for (int i = 0; i < n; i++) {

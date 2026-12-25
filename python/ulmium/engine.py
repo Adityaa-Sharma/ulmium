@@ -88,7 +88,7 @@ class Model:
         path: str | Path,
         max_context: int = 8192,
         max_seqs: int = 32,
-        max_tokens: int = 512,
+        max_tokens: int = 1024,
         kv_gb: float | None = None,
         tensor: bool = True,
     ):
