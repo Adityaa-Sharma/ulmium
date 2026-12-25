@@ -234,7 +234,8 @@ void encode_norm(mv_engine* m, Encoder e, const Span& weight, bool add, int n) {
   bind(e, 1, m->d);
   bind(e, 2, weight);
   bind(e, 3, m->x);
-  [e dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+  [e setThreadgroupMemoryLength:8 * 4 atIndex:0];
+  [e dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(8 * 32, 1, 1)];
 }
 
 void encode_attention(mv_engine* m, Encoder e, const Layer& l, const Slot& s) {

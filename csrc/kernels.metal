@@ -259,18 +259,23 @@ template [[host_name("qmm_tensor32")]] kernel decltype(qmm_tensor<32>) qmm_tenso
 // ---------------------------------------------------------------- norms, MLP
 
 // Optionally h += d, then out = rms_norm(h) * weight. ADD is function constant 2.
+// One threadgroup per token. Every other stage waits for this one, so it is spread
+// over several simdgroups.
 constant bool ADD [[function_constant(2)]];
+constant constexpr int NORM_SGS = 8;
 kernel void add_norm(device T* h [[buffer(0)]],
                      device const T* d [[buffer(1)]],
                      device const T* weight [[buffer(2)]],
                      device T* out [[buffer(3)]],
                      uint tok [[threadgroup_position_in_grid]],
-                     uint lane [[thread_index_in_simdgroup]]) {
+                     uint tid [[thread_index_in_threadgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]],
+                     threadgroup float* sums [[threadgroup(0)]]) {
   h += tok * DIM;
   d += tok * DIM;
   out += tok * DIM;
   float ss = 0;
-  for (int i = lane; i < DIM; i += 32) {
+  for (int i = tid; i < DIM; i += NORM_SGS * 32) {
     float v = h[i];
     if (ADD) {
       v += float(d[i]);
@@ -279,8 +284,13 @@ kernel void add_norm(device T* h [[buffer(0)]],
     }
     ss += v * v;
   }
-  const float inv = rsqrt(simd_sum(ss) / DIM + EPS);
-  for (int i = lane; i < DIM; i += 32) out[i] = T(float(h[i]) * inv * float(weight[i]));
+  sums[sg] = simd_sum(ss);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  ss = 0;
+  for (int i = 0; i < NORM_SGS; i++) ss += sums[i];
+  const float inv = rsqrt(ss / DIM + EPS);
+  for (int i = tid; i < DIM; i += NORM_SGS * 32)
+    out[i] = T(float(h[i]) * inv * float(weight[i]));
 }
 
 kernel void swiglu(device const T* gate [[buffer(0)]],
