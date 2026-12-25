@@ -59,10 +59,13 @@ struct Slot {
 };
 
 // From this many tokens, tiling beats one matrix-vector product per token.
-constexpr int kTensorThreshold = 5;
+constexpr int kTensorThreshold = 4;
 constexpr int kMatrixThreshold = 15;
 // Attention takes this many consecutive tokens of a sequence as one tile.
 constexpr int kRun = 32, kMinRun = 8;
+
+// Simdgroups that share one tile of 8, 16 or 32 tokens.
+constexpr int kParts[3] = {8, 8, 4};
 
 // Tiles may touch rows past the last token, so per-token buffers are padded.
 constexpr uint64_t padded(uint64_t rows) { return (rows + 31) / 32 * 32; }
@@ -100,11 +103,11 @@ struct mv_engine {
     return b;
   }
 
-  // in, out, add, sg_rows and sg_cols become function constants 0 to 4.
+  // The arguments after the name become function constants 0 to 5.
   id<MTLComputePipelineState> pipeline(const char* name, int in = 0, int out = 0, bool add = false,
-                                       int sg_rows = 1, int sg_cols = 1) {
+                                       int sg_rows = 1, int sg_cols = 1, int parts = 1) {
     std::string key = std::string(name) + ":" + std::to_string(in) + ":" + std::to_string(out) +
-                      ":" + std::to_string(add) + ":" + std::to_string(sg_rows * 8 + sg_cols);
+                      ":" + std::to_string(add) + ":" + std::to_string((sg_rows * 8 + sg_cols) * 32 + parts);
     auto it = pipelines.find(key);
     if (it != pipelines.end()) return it->second;
     MTLFunctionConstantValues* values = [MTLFunctionConstantValues new];
@@ -113,6 +116,7 @@ struct mv_engine {
     [values setConstantValue:&add type:MTLDataTypeBool atIndex:2];
     [values setConstantValue:&sg_rows type:MTLDataTypeInt atIndex:3];
     [values setConstantValue:&sg_cols type:MTLDataTypeInt atIndex:4];
+    [values setConstantValue:&parts type:MTLDataTypeInt atIndex:5];
     NSError* error = nil;
     id<MTLFunction> f = [library newFunctionWithName:@(name) constantValues:values error:&error];
     id<MTLComputePipelineState> p =
@@ -145,9 +149,9 @@ struct mv_engine {
     if (!l.qmv) return false;
     if (out % 32 == 0 && tensor) {
       l.group_sums = pipeline("group_sums", in, out);
-      l.tile[0] = pipeline("qmm_tensor8", in, out);
-      l.tile[1] = pipeline("qmm_tensor16", in, out);
-      l.tile[2] = pipeline("qmm_tensor32", in, out);
+      l.tile[0] = pipeline("qmm_tensor8", in, out, false, 1, 1, kParts[0]);
+      l.tile[1] = pipeline("qmm_tensor16", in, out, false, 1, 1, kParts[1]);
+      l.tile[2] = pipeline("qmm_tensor32", in, out, false, 1, 1, kParts[2]);
       if (!l.group_sums || !l.tile[0] || !l.tile[1] || !l.tile[2]) return false;
       if (out % 64 == 0 && !(l.block = pipeline("qmm_tensor32", in, out, false, 2, 2))) return false;
     } else if (out % 32 == 0) {
@@ -198,7 +202,7 @@ void encode_tiles(mv_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, id
     [e setBuffer:in offset:(uint64_t)done * l.in * 2 atIndex:3];
     [e setBuffer:out offset:(uint64_t)done * l.out * 2 atIndex:4];
     [e setBuffer:m->sums offset:(uint64_t)done * (l.in / m->c.group) * 4 atIndex:5];
-    const int sgs = block ? 4 : 1;
+    const int sgs = block ? 4 : kParts[size];
     [e setThreadgroupMemoryLength:(block ? 32 : rows) * 32 * 4 * sgs atIndex:0];
     [e dispatchThreadgroups:MTLSizeMake(l.out / (block ? 64 : 32), count, 1)
         threadsPerThreadgroup:MTLSizeMake(32 * sgs, 1, 1)];
