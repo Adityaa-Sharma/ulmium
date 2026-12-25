@@ -257,6 +257,19 @@ def test_step_sizes():
     assert_no_leak(scheduler)
 
 
+def test_prompts_keep_moving_beside_many_requests():
+    model = FakeModel(blocks=400, max_blocks=100, max_tokens=16)
+    scheduler = Scheduler(model, in_flight=1)
+    for i in range(7):
+        scheduler.add(Request([i + 1], 60))
+    scheduler.step()
+    late = Request(list(range(100, 140)), 1)
+    scheduler.add(late)
+    for _ in range(10):
+        scheduler.step()
+    assert late.output == expected(late.prompt, 1)
+
+
 def test_embedding_limits():
     scheduler = Scheduler(FakeModel())
     for bad in (Request([], embed=1), Request([1] * 65, embed=1), Request([1], embed=DIM + 1)):

@@ -184,8 +184,8 @@ class Scheduler:
             left += len(request.tokens)
         # The kernels are fastest when a step fills whole tiles, so generated tokens
         # count too. But a few of them must not push the end of a prompt into a step
-        # of its own.
-        return limit if left <= limit else max(limit - ones, 0)
+        # of its own, and many of them must not stop prompts.
+        return limit if left <= limit else max(limit - ones, limit // 2)
 
     def _remaining(self, r: Request) -> int:
         """Tokens this request can feed now."""
