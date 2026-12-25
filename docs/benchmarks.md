@@ -38,8 +38,8 @@ Each cell lists **Ulmium / mlx-lm / llama.cpp**.
 
 Ulmium has the lowest total in every row, but for the 4B model its lead over mlx-lm is only
 1 to 3% at batch 1 and at batch 8 with short prompts. mlx-lm reads prompts faster in six
-rows, by 2 to 12%. A likely reason is that it reads up
-to 2048 prompt tokens in one pass, while Ulmium's default is 512.
+rows, by 2 to 12%. A likely reason is that it reads up to 2048 prompt tokens in one pass,
+while Ulmium's default is 512.
 
 ## Embeddings
 
@@ -55,17 +55,18 @@ sentences and passages from *Pride and Prejudice*. Numbers are tokens per second
 **The weights are not the same.** TEI has no 4-bit version of this model, so it runs the
 original 16-bit weights, which are more than three times the size. Compare it with the
 16-bit llama.cpp column, which runs the same weights. 4-bit vectors also differ slightly
-from the original ones: the average
-cosine similarity to TEI's vectors was 0.96 for Ulmium's 4-bit file and 0.92 to 0.94 for
-llama.cpp's Q4_0 file. llama.cpp's 16-bit vectors matched TEI's.
+from the original ones: the average cosine similarity to TEI's vectors was 0.96 for
+Ulmium's 4-bit file and 0.92 to 0.94 for llama.cpp's Q4_0 file. llama.cpp's 16-bit vectors
+matched TEI's.
 
 TEI is built mainly for NVIDIA GPUs and CPUs. On this Mac it was fastest with one text per
 batch, because larger batches made it slower.
 
 ## Settings
 
-Each engine got the fastest settings found in a separate sweep, on texts that were not
-used for the results.
+For text generation, Ulmium and mlx-lm ran at their default settings and llama.cpp at the
+fastest `-ub` value. For embeddings, every server got the fastest settings found in a
+separate sweep, on texts that were not used for the results.
 
 - **Models.** Ulmium and mlx-lm used the same files, `mlx-community/Qwen3-0.6B-4bit` and
   `Qwen3-4B-4bit`. llama.cpp used Q4_0 files from `unsloth/Qwen3-0.6B-GGUF` and
@@ -101,8 +102,8 @@ text-embeddings-router --model-id Qwen/Qwen3-Embedding-0.6B --dtype float16 \
 - **Heat.** This chip slowed by about 20% after a few minutes of steady work. Before each
   engine's turn, the test waited until a short reference run was back at full speed. For
   the 4B model, batch 8 with 1024-token prompts and both batch 16 rows were measured with
-  that wait before every single run, because mlx-lm's extra warm-up had been heating the
-  chip. Long jobs will run slower than these numbers on every engine.
+  that wait before every single run, and with `--delay 60` for mlx-lm, because its extra
+  warm-up had been heating the chip. Long jobs will run slower than these numbers on every engine.
 - **Caches.** Ulmium reuses work for texts that start the same way. Every embedding
   measurement used a fresh server and new texts, so this did not help it here.
 - **Prompts** for text generation are random tokens, and each engine's own benchmark tool
