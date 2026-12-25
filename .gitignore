@@ -5,4 +5,4 @@ build/
 dist/
 .venv/
 .DS_Store
-python/metal_vllm/kernels.metal
+python/ulmium/kernels.metal

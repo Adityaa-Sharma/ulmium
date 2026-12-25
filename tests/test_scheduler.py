@@ -12,8 +12,8 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from metal_vllm.blocks import BlockPool
-from metal_vllm.scheduler import Request, Scheduler, sample_cpu
+from ulmium.blocks import BlockPool
+from ulmium.scheduler import Request, Scheduler, sample_cpu
 
 VOCAB = 1000
 

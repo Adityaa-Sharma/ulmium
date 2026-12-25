@@ -1,4 +1,4 @@
-"""Command line: metal-vllm serve | generate | bench."""
+"""Command line: ulmium serve | generate | bench."""
 
 import argparse
 import json
@@ -103,7 +103,7 @@ def bench(args, llm):
 
 
 def main():
-    parser = argparse.ArgumentParser(prog="metal-vllm")
+    parser = argparse.ArgumentParser(prog="ulmium")
     commands = parser.add_subparsers(required=True)
 
     def command(name, run, help):

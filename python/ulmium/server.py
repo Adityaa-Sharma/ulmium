@@ -252,7 +252,7 @@ def create_app(scheduler, text, name: str) -> Starlette:
         return await complete(http, False)
 
     async def models(http):
-        entry = {"id": name, "object": "model", "created": started, "owned_by": "metal-vllm"}
+        entry = {"id": name, "object": "model", "created": started, "owned_by": "ulmium"}
         return JSONResponse({"object": "list", "data": [entry]})
 
     async def health(http):

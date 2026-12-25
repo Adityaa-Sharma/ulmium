@@ -408,7 +408,7 @@ mv_engine* mv_create(const mv_config* config, const char* source, const float* i
                            error:&error];
         tensor = library != nil;
         if (!tensor)  // the older kernels still work, but nobody should miss this
-          fprintf(stderr, "metal-vllm: the neural accelerator kernels do not compile, "
+          fprintf(stderr, "ulmium: the neural accelerator kernels do not compile, "
                           "using the slower ones: %s\n", describe(error).c_str());
       }
     }

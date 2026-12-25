@@ -1,6 +1,8 @@
-# metal-vllm
+# Ulmium
 
-An LLM inference engine for Apple silicon, with its own Metal kernels. It serves
+Unified-memory Language Model Inference Using Metal.
+
+Ulmium is an LLM inference engine for Apple silicon, with its own Metal kernels. It serves
 many requests at once like vLLM and SGLang, and it does not use MLX, PyTorch or
 llama.cpp.
 
@@ -19,7 +21,7 @@ Version 0.1 is an early build. It runs Llama and Qwen3 text models from 4-bit an
   next step, which is already queued.
 - **No copying of weights.** The GPU reads the safetensors file from mapped memory.
 
-`csrc/` holds the kernels and the Objective-C++ core. `python/metal_vllm/` holds
+`csrc/` holds the kernels and the Objective-C++ core. `python/ulmium/` holds
 the scheduler, the block pool, the tokenizer and the server.
 
 ## Install
@@ -37,15 +39,15 @@ Run the install again after changing anything in `csrc/`.
 ## Use
 
 ```sh
-metal-vllm generate mlx-community/Qwen3-0.6B-4bit "Why is the sky blue?"
-metal-vllm serve mlx-community/Qwen3-0.6B-4bit --port 8000
+ulmium generate mlx-community/Qwen3-0.6B-4bit "Why is the sky blue?"
+ulmium serve mlx-community/Qwen3-0.6B-4bit --port 8000
 ```
 
 The server speaks the OpenAI API at `/v1/chat/completions` and `/v1/completions`,
 with streaming. From Python:
 
 ```python
-from metal_vllm import LLM
+from ulmium import LLM
 
 llm = LLM("mlx-community/Qwen3-0.6B-4bit")
 print(llm.generate(["The capital of France is"], max_tokens=16))
@@ -55,7 +57,7 @@ print(llm.generate(["The capital of France is"], max_tokens=16))
 
 ```sh
 pytest                                              # Metal tests run only on a Mac
-metal-vllm bench mlx-community/Qwen3-0.6B-4bit      # speed at batch 1, 8 and 16
+ulmium bench mlx-community/Qwen3-0.6B-4bit      # speed at batch 1, 8 and 16
 ```
 
 The Metal tests compare logits with a plain NumPy version of the model.
