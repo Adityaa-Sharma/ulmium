@@ -240,9 +240,11 @@ void encode_tiles(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, i
     const int sgs = block ? 4 : kParts[size];
     [e setThreadgroupMemoryLength:(block ? 32 : rows) * 32 * 4 * sgs atIndex:0];
     const int cols = l.out / (block ? 64 : 32);
-    const int strip[2] = {cols % kStrip ? cols : kStrip, count};
-    [e setBytes:strip length:sizeof strip atIndex:6];
-    [e dispatchThreadgroups:MTLSizeMake(cols * count, 1, 1)
+    if (block) {
+      const int strip[2] = {cols % kStrip ? cols : kStrip, count};
+      [e setBytes:strip length:sizeof strip atIndex:6];
+    }
+    [e dispatchThreadgroups:block ? MTLSizeMake(cols * count, 1, 1) : MTLSizeMake(cols, count, 1)
         threadsPerThreadgroup:MTLSizeMake(32 * sgs, 1, 1)];
     done += rows * count;
   }

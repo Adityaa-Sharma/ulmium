@@ -200,9 +200,10 @@ constant int SG_ROWS [[function_constant(3)]];
 constant int SG_COLS [[function_constant(4)]];
 constant int PARTS [[function_constant(5)]];
 
-// Threadgroups go through the tiles in strips of strip.x across the outputs and
+// Large steps go through the tiles in strips of strip.x across the outputs and
 // strip.y along the tokens, so that weights are still cached for the next tokens.
-// The grid has one dimension because the GPU walks others in an order of its own.
+// Their grid has one dimension because the GPU walks others in an order of its own.
+constant bool STRIPS = SG_ROWS > 1;
 template <int ROWS>
 kernel void qmm_tensor(device uchar* w [[buffer(0)]],
                        device const T* scales [[buffer(1)]],
@@ -210,15 +211,17 @@ kernel void qmm_tensor(device uchar* w [[buffer(0)]],
                        device T* x [[buffer(3)]],
                        device T* y [[buffer(4)]],
                        device float* sums [[buffer(5)]],
-                       constant uint2& strip [[buffer(6)]],
-                       uint index [[threadgroup_position_in_grid]],
+                       constant uint2& strip [[buffer(6), function_constant(STRIPS)]],
+                       uint2 tg [[threadgroup_position_in_grid]],
                        uint sg [[simdgroup_index_in_threadgroup]],
                        uint tid [[thread_index_in_threadgroup]],
                        threadgroup float* shared [[threadgroup(0)]]) {
   using namespace mpp::tensor_ops;
   constexpr int COLS = 32;
-  const uint before = index / (strip.x * strip.y), i = index % (strip.x * strip.y);
-  const uint2 tg(before * strip.x + i % strip.x, i / strip.x);
+  if (STRIPS) {
+    const uint before = tg.x / (strip.x * strip.y), i = tg.x % (strip.x * strip.y);
+    tg = uint2(before * strip.x + i % strip.x, i / strip.x);
+  }
   const int groups = IN / GROUP;
   const int part = sg / (SG_ROWS * SG_COLS), tile = sg % (SG_ROWS * SG_COLS);
   const int out0 = (tg.x * SG_COLS + tile % SG_COLS) * COLS;
