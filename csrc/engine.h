@@ -14,6 +14,7 @@ typedef struct {
   int32_t max_blocks;    // block table entries per sequence
   int32_t max_tokens;    // tokens per step
   int32_t max_seqs;      // sequences per step, and outputs per step
+  int32_t tensor;        // use the neural accelerators when the GPU has them
   float eps;
 } mv_config;
 
@@ -53,6 +54,8 @@ int mv_wait(mv_engine* e, int slot, int32_t* out, double* gpu_seconds);
 // the slot is used again.
 const uint16_t* mv_logits(mv_engine* e, int slot);
 
+// Whether the kernels for the neural accelerators are in use.
+int mv_uses_tensor(mv_engine* e);
 const char* mv_device_name(mv_engine* e);
 uint64_t mv_memory_budget(void);
 

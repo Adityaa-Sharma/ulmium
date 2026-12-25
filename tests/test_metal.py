@@ -150,11 +150,20 @@ CASES = {
 }
 
 
+@pytest.fixture(params=[True, False], ids=["tensor", "simd"])
+def tensor(request):
+    """Runs a test on the neural accelerators and on the path for older GPUs."""
+    return request.param
+
+
 @pytest.fixture(params=CASES.values(), ids=CASES.keys())
-def loaded(request, tmp_path):
+def loaded(request, tmp_path, tensor):
     bits, qk_norm, kind, tied, group = request.param
     checkpoint = Checkpoint(tmp_path, bits, qk_norm, kind, tied, group)
-    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05)
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05, tensor=tensor)
+    if tensor and not model.uses_tensor:
+        model.close()
+        pytest.skip("this GPU has no neural accelerators")
     yield checkpoint, model
     model.close()
 
@@ -170,7 +179,7 @@ def table(model, *blocks):
     return t
 
 
-@pytest.mark.parametrize("chunk", [1, 7, 8, 45, 100])
+@pytest.mark.parametrize("chunk", [1, 4, 5, 8, 14, 15, 33, 45, 100])
 def test_logits(loaded, chunk):
     """Every way of splitting a prompt into steps gives the reference logits."""
     checkpoint, model = loaded
