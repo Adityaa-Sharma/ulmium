@@ -9,7 +9,7 @@ import numpy as np
 
 HERE = Path(__file__).parent
 BLOCK_TOKENS = 32
-MAX_IN_FLIGHT = 3  # MV_SLOTS
+MAX_IN_FLIGHT = 3  # ULM_SLOTS
 
 
 class Config(C.Structure):
@@ -33,19 +33,19 @@ def _library():
     lib = C.CDLL(str(path))
     p, i, s = C.c_void_p, C.c_int, C.c_char_p
     for name, result, args in [
-        ("mv_error", s, []),
-        ("mv_create", p, [C.POINTER(Config), s, p]),
-        ("mv_destroy", None, [p]),
-        ("mv_add_file", i, [p, s, C.c_uint64]),
-        ("mv_set_tensor", i, [p, s, i, C.c_uint64]),
-        ("mv_finalize", i, [p]),
-        ("mv_submit", i, [p, i, p, p, p, i, p, i, p, p]),
-        ("mv_wait", i, [p, i, p, C.POINTER(C.c_double)]),
-        ("mv_logits", p, [p, i]),
-        ("mv_uses_tensor", i, [p]),
-        ("mv_has_accelerators", i, [p]),
-        ("mv_device_name", s, [p]),
-        ("mv_memory_budget", C.c_uint64, []),
+        ("ulm_error", s, []),
+        ("ulm_create", p, [C.POINTER(Config), s, p]),
+        ("ulm_destroy", None, [p]),
+        ("ulm_add_file", i, [p, s, C.c_uint64]),
+        ("ulm_set_tensor", i, [p, s, i, C.c_uint64]),
+        ("ulm_finalize", i, [p]),
+        ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p]),
+        ("ulm_wait", i, [p, i, p, C.POINTER(C.c_double)]),
+        ("ulm_logits", p, [p, i]),
+        ("ulm_uses_tensor", i, [p]),
+        ("ulm_has_accelerators", i, [p]),
+        ("ulm_device_name", s, [p]),
+        ("ulm_memory_budget", C.c_uint64, []),
     ]:
         f = getattr(lib, name)
         f.restype, f.argtypes = result, args
@@ -143,7 +143,7 @@ class Model:
         if kv_gb is None:
             # Weights, KV and scratch must share the GPU budget with everything else.
             weights = sum(f.stat().st_size for f in files)
-            kv_bytes = max(0, lib.mv_memory_budget() * 0.6 - weights)
+            kv_bytes = max(0, lib.ulm_memory_budget() * 0.6 - weights)
             kv_bytes = min(kv_bytes, 4 * 2**30, block_bytes * max_blocks * max_seqs)
         else:
             kv_bytes = kv_gb * 2**30
@@ -176,20 +176,20 @@ class Model:
         )
         source = (HERE / "kernels.metal").read_bytes()
         freq = inverse_frequencies(cfg, head_dim)
-        self._handle = lib.mv_create(C.byref(self.config), source, freq.ctypes.data)
+        self._handle = lib.ulm_create(C.byref(self.config), source, freq.ctypes.data)
         if not self._handle:
-            raise EngineError(lib.mv_error().decode())
+            raise EngineError(lib.ulm_error().decode())
         for file, (header, start) in zip(files, headers):
-            index = self._check(lib.mv_add_file(self._handle, str(file).encode(), start))
+            index = self._check(lib.ulm_add_file(self._handle, str(file).encode(), start))
             for name, info in header.items():
                 offset = info["data_offsets"][0]
                 if offset % 4:
                     raise EngineError(f"tensor {name} is not aligned to 4 bytes")
-                self._check(lib.mv_set_tensor(self._handle, name.encode(), index, offset))
-        self._check(lib.mv_finalize(self._handle))
-        self.device = lib.mv_device_name(self._handle).decode()
-        self.uses_tensor = bool(lib.mv_uses_tensor(self._handle))
-        self.has_accelerators = bool(lib.mv_has_accelerators(self._handle))
+                self._check(lib.ulm_set_tensor(self._handle, name.encode(), index, offset))
+        self._check(lib.ulm_finalize(self._handle))
+        self.device = lib.ulm_device_name(self._handle).decode()
+        self.uses_tensor = bool(lib.ulm_uses_tensor(self._handle))
+        self.has_accelerators = bool(lib.ulm_has_accelerators(self._handle))
 
     @staticmethod
     def _check_shapes(tensors, dim, hidden, vocab, heads, kv_heads, head_dim, bits, group):
@@ -217,11 +217,11 @@ class Model:
 
     def _check(self, code: int) -> int:
         if code < 0:
-            raise EngineError(self._lib.mv_error().decode())
+            raise EngineError(self._lib.ulm_error().decode())
         return code
 
     def submit(self, tokens, pos, seq, tables, out_rows, temperatures, seeds) -> int:
-        """Submits a step and returns its slot. See mv_submit for the arguments."""
+        """Submits a step and returns its slot. See ulm_submit for the arguments."""
         arrays = [np.ascontiguousarray(a, dtype=np.int32) for a in (tokens, pos, seq, tables)]
         rows = np.asarray(out_rows, dtype=np.int32)
         samples = np.empty(len(rows), dtype=[("temperature", "f4"), ("seed", "u4")])
@@ -230,7 +230,7 @@ class Model:
         if not len(tokens) == len(pos) == len(seq) or tables.shape[1:] != (self.config.max_blocks,):
             raise ValueError("step arrays do not match")
         return self._check(
-            self._lib.mv_submit(
+            self._lib.ulm_submit(
                 self._handle,
                 len(tokens),
                 tokens.ctypes.data,
@@ -248,13 +248,13 @@ class Model:
         """Returns a step's sampled tokens and its GPU time in seconds."""
         out = np.empty(max(n_out, 1), dtype=np.int32)
         seconds = C.c_double()
-        self._check(self._lib.mv_wait(self._handle, slot, out.ctypes.data, C.byref(seconds)))
+        self._check(self._lib.ulm_wait(self._handle, slot, out.ctypes.data, C.byref(seconds)))
         return out[:n_out].tolist(), seconds.value
 
     def logits(self, slot: int, row: int) -> np.ndarray:
         """Copies one row of a finished step's logits as float32."""
         vocab = self.config.vocab
-        address = self._lib.mv_logits(self._handle, slot) + row * vocab * 2
+        address = self._lib.ulm_logits(self._handle, slot) + row * vocab * 2
         raw = np.ctypeslib.as_array((C.c_uint16 * vocab).from_address(address))
         if self.bfloat:
             return (raw.astype(np.uint32) << 16).view(np.float32)
@@ -262,7 +262,7 @@ class Model:
 
     def close(self):
         if self._handle:
-            self._lib.mv_destroy(self._handle)
+            self._lib.ulm_destroy(self._handle)
             self._handle = None
 
     def __del__(self):
