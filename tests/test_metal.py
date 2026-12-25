@@ -241,6 +241,20 @@ def test_gpu_sampling_follows_the_softmax(loaded):
     assert np.all(np.abs(counts / total - p) < 5 * np.sqrt(p * (1 - p) / total) + 2 / total)
 
 
+def test_gpu_sampling_noise_is_finite(loaded):
+    """These seeds give one token the largest random number there is.
+
+    Rounded to 1, it would make the noise infinite and that token would always win.
+    """
+    _, model = loaded
+    seeds = [41295, 79618, 114227, 131032, 184542, 212073, 440000, 466968]
+    temperature = 1e-4
+    slot = model.submit([3], [0], [0], table(model, 0), [0] * 8, [temperature] * 8, seeds)
+    out, _ = model.wait(slot, 8)
+    logits = model.logits(slot, 0)
+    assert np.all(logits[out] >= logits.max() - 20 * temperature)
+
+
 def test_bad_step_is_refused(loaded):
     _, model = loaded
     for tokens, pos, blocks in [([VOCAB], [0], [0]), ([0], [100000], [0]), ([0], [0], [10**6])]:

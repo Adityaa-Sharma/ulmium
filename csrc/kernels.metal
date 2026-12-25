@@ -352,8 +352,10 @@ kernel void sample(device const T* logits [[buffer(0)]],
   for (int i = tid; i < VOCAB; i += threads) {
     float v = logits[i];
     if (s.temperature > 0) {
-      float u = (float(hash(hash(s.seed) + uint(i)) >> 8) + 0.5f) * 0x1p-24f;
-      v = v / s.temperature - log(-log(u));
+      // 23 bits, so that adding a half is exact and u stays below 1. The fast log
+      // is too coarse near 1, where the largest noise comes from.
+      float u = (float(hash(hash(s.seed) + uint(i)) >> 9) + 0.5f) * 0x1p-23f;
+      v = v / s.temperature - precise::log(-precise::log(u));
     }
     if (v > best) { best = v; index = i; }
   }
