@@ -56,6 +56,8 @@ const uint16_t* mv_logits(mv_engine* e, int slot);
 
 // Whether the kernels for the neural accelerators are in use.
 int mv_uses_tensor(mv_engine* e);
+// Whether this GPU and macOS version can run them.
+int mv_has_accelerators(mv_engine* e);
 const char* mv_device_name(mv_engine* e);
 uint64_t mv_memory_budget(void);
 

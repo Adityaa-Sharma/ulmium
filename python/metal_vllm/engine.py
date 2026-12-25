@@ -43,6 +43,7 @@ def _library():
         ("mv_wait", i, [p, i, p, C.POINTER(C.c_double)]),
         ("mv_logits", p, [p, i]),
         ("mv_uses_tensor", i, [p]),
+        ("mv_has_accelerators", i, [p]),
         ("mv_device_name", s, [p]),
         ("mv_memory_budget", C.c_uint64, []),
     ]:
@@ -188,6 +189,7 @@ class Model:
         self._check(lib.mv_finalize(self._handle))
         self.device = lib.mv_device_name(self._handle).decode()
         self.uses_tensor = bool(lib.mv_uses_tensor(self._handle))
+        self.has_accelerators = bool(lib.mv_has_accelerators(self._handle))
 
     @staticmethod
     def _check_shapes(tensors, dim, hidden, vocab, heads, kv_heads, head_dim, bits, group):
