@@ -1,0 +1,369 @@
+// Metal kernels for metal-vllm.
+//
+// This file is compiled at model load, after a prelude (mv_create) that fixes the
+// model's shapes and types, so the compiler sees every size below as a constant:
+//   T        activation, KV and scale type (half or bfloat, as in the checkpoint)
+//   BITS     weight bits (4 or 8)
+//   GROUP    weights per quantization group
+//   DIM, HEADS, KV_HEADS, HEAD_DIM, VOCAB, QK_NORM, EPS
+//   BLOCK    tokens per KV block
+//   MAX_BLOCKS  entries per sequence in the block table
+//
+// A step works on a flat list of N tokens. Each token knows its sequence and its
+// position, so prompt and decode tokens from different requests share a step
+// without padding.
+#include <metal_stdlib>
+using namespace metal;
+
+// A finite stand-in for -infinity, which fast math does not promise to respect.
+constant constexpr float LOWEST = -1e30f;
+
+constant int IN [[function_constant(0)]];
+constant int OUT [[function_constant(1)]];
+
+// ---------------------------------------------------------------- embedding
+
+inline uint unpack(device const uchar* row, uint i) {
+#if BITS == 4
+  uchar b = row[i >> 1];
+  return (i & 1) ? (b >> 4) : (b & 15);
+#else
+  return row[i];
+#endif
+}
+
+// A negative token id means "output -1-id of the previous step", which lets the
+// CPU submit a step before it has seen the tokens the last one sampled.
+kernel void embed(device const uchar* w [[buffer(0)]],
+                  device const T* scales [[buffer(1)]],
+                  device const T* biases [[buffer(2)]],
+                  device const int* tokens [[buffer(3)]],
+                  device const int* previous [[buffer(4)]],
+                  device T* h [[buffer(5)]],
+                  uint2 p [[thread_position_in_grid]]) {
+  int id = tokens[p.y];
+  if (id < 0) id = previous[-1 - id];
+  ulong g = ulong(id) * (DIM / GROUP) + p.x / GROUP;
+  device const uchar* row = w + ulong(id) * (DIM * BITS / 8);
+  h[p.y * DIM + p.x] = T(float(scales[g]) * float(unpack(row, p.x)) + float(biases[g]));
+}
+
+// ---------------------------------------------------------------- linear
+
+// Quantized matrix-vector product, one per token. Used for small N, where the
+// cost is reading the weights. A threadgroup is 2 simdgroups of 4 output rows.
+kernel void qmv(device const uchar* w [[buffer(0)]],
+                device const T* scales [[buffer(1)]],
+                device const T* biases [[buffer(2)]],
+                device const T* x [[buffer(3)]],
+                device T* y [[buffer(4)]],
+                uint2 tg [[threadgroup_position_in_grid]],
+                uint sg [[simdgroup_index_in_threadgroup]],
+                uint lane [[thread_index_in_simdgroup]]) {
+  const int row0 = (tg.x * 2 + sg) * 4;
+  const int row_bytes = IN * BITS / 8;
+  const int row_groups = IN / GROUP;
+  x += tg.y * IN;
+  float4 acc = 0;
+#if BITS == 4
+  constexpr int PER = 16;
+  // Masked nibbles are left in place and x is scaled down instead of shifting.
+  const float4 place = float4(1.0f, 1.0f / 16, 1.0f / 256, 1.0f / 4096);
+  for (int j = lane * PER; j < IN; j += 32 * PER) {
+    float4 v[4];
+    float sum = 0;
+    for (int i = 0; i < 4; i++) {
+      float4 e = float4(x[j + 4 * i], x[j + 4 * i + 1], x[j + 4 * i + 2], x[j + 4 * i + 3]);
+      sum += e.x + e.y + e.z + e.w;
+      v[i] = e * place;
+    }
+    for (int r = 0; r < 4; r++) {
+      device const ushort* p = (device const ushort*)(w + ulong(row0 + r) * row_bytes + j / 2);
+      float a = 0;
+      for (int i = 0; i < 4; i++)
+        a += dot(v[i], float4(uint4(p[i]) & uint4(0x000f, 0x00f0, 0x0f00, 0xf000)));
+      ulong g = ulong(row0 + r) * row_groups + j / GROUP;
+      acc[r] += float(scales[g]) * a + float(biases[g]) * sum;
+    }
+  }
+#else
+  constexpr int PER = 8;
+  for (int j = lane * PER; j < IN; j += 32 * PER) {
+    float4 lo = float4(x[j], x[j + 1], x[j + 2], x[j + 3]);
+    float4 hi = float4(x[j + 4], x[j + 5], x[j + 6], x[j + 7]);
+    float sum = dot(lo + hi, float4(1));
+    for (int r = 0; r < 4; r++) {
+      device const uchar* p = w + ulong(row0 + r) * row_bytes + j;
+      float a = dot(lo, float4(p[0], p[1], p[2], p[3])) + dot(hi, float4(p[4], p[5], p[6], p[7]));
+      ulong g = ulong(row0 + r) * row_groups + j / GROUP;
+      acc[r] += float(scales[g]) * a + float(biases[g]) * sum;
+    }
+  }
+#endif
+  acc = simd_sum(acc);
+  device T* o = y + tg.y * OUT + row0;
+  for (int r = 0; r < 4; r++) o[r] = T(acc[r]);
+}
+
+// Quantized matrix-matrix product for prompt batches. A threadgroup of 4
+// simdgroups makes a 32x32 output tile (tokens x outputs), dequantizing each
+// 32x32 weight tile once for all 32 tokens.
+kernel void qmm(device const uchar* w [[buffer(0)]],
+                device const T* scales [[buffer(1)]],
+                device const T* biases [[buffer(2)]],
+                device const T* x [[buffer(3)]],
+                device T* y [[buffer(4)]],
+                constant int& n [[buffer(5)]],
+                uint2 tg [[threadgroup_position_in_grid]],
+                uint tid [[thread_index_in_threadgroup]],
+                uint sg [[simdgroup_index_in_threadgroup]],
+                threadgroup float* xt [[threadgroup(0)]],
+                threadgroup float* wt [[threadgroup(1)]]) {
+  const int out0 = tg.x * 32, tok0 = tg.y * 32;
+  const int r = tid / 4, c = (tid % 4) * 8;
+  const int si = (sg / 2) * 16, sj = (sg % 2) * 16;
+  const bool live = tok0 + r < n;
+  device const T* xr = x + (tok0 + r) * IN + c;
+  device const uchar* wr = w + ulong(out0 + r) * (IN * BITS / 8) + c * BITS / 8;
+  device const T* sr = scales + ulong(out0 + r) * (IN / GROUP);
+  device const T* br = biases + ulong(out0 + r) * (IN / GROUP);
+  threadgroup float* xd = xt + r * 32 + c;
+  threadgroup float* wd = wt + r * 32 + c;
+
+  simdgroup_float8x8 c00(0), c01(0), c10(0), c11(0);
+  for (int k = 0; k < IN; k += 32) {
+    for (int i = 0; i < 8; i++) xd[i] = live ? float(xr[k + i]) : 0.0f;
+    const int g = (k + c) / GROUP;
+    const float s = sr[g], b = br[g];
+    device const uchar* p = wr + k * BITS / 8;
+#if BITS == 4
+    for (int i = 0; i < 4; i++) {
+      wd[2 * i] = s * float(p[i] & 15) + b;
+      wd[2 * i + 1] = s * float(p[i] >> 4) + b;
+    }
+#else
+    for (int i = 0; i < 8; i++) wd[i] = s * float(p[i]) + b;
+#endif
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int q = 0; q < 32; q += 8) {
+      simdgroup_float8x8 a0, a1, b0, b1;
+      simdgroup_load(a0, xt + si * 32 + q, 32);
+      simdgroup_load(a1, xt + (si + 8) * 32 + q, 32);
+      simdgroup_load(b0, wt + sj * 32 + q, 32, ulong2(0), true);
+      simdgroup_load(b1, wt + (sj + 8) * 32 + q, 32, ulong2(0), true);
+      simdgroup_multiply_accumulate(c00, a0, b0, c00);
+      simdgroup_multiply_accumulate(c01, a0, b1, c01);
+      simdgroup_multiply_accumulate(c10, a1, b0, c10);
+      simdgroup_multiply_accumulate(c11, a1, b1, c11);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  simdgroup_store(c00, xt + si * 32 + sj, 32);
+  simdgroup_store(c01, xt + si * 32 + sj + 8, 32);
+  simdgroup_store(c10, xt + (si + 8) * 32 + sj, 32);
+  simdgroup_store(c11, xt + (si + 8) * 32 + sj + 8, 32);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (live) {
+    device T* o = y + (tok0 + r) * OUT + out0 + c;
+    for (int i = 0; i < 8; i++) o[i] = T(xd[i]);
+  }
+}
+
+// ---------------------------------------------------------------- norms, MLP
+
+// Optionally h += d, then out = rms_norm(h) * weight. ADD is function constant 2.
+constant bool ADD [[function_constant(2)]];
+kernel void add_norm(device T* h [[buffer(0)]],
+                     device const T* d [[buffer(1)]],
+                     device const T* weight [[buffer(2)]],
+                     device T* out [[buffer(3)]],
+                     uint tok [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+  h += tok * DIM;
+  d += tok * DIM;
+  out += tok * DIM;
+  float ss = 0;
+  for (int i = lane; i < DIM; i += 32) {
+    float v = h[i];
+    if (ADD) {
+      v += float(d[i]);
+      h[i] = T(v);
+      v = float(T(v));
+    }
+    ss += v * v;
+  }
+  const float inv = rsqrt(simd_sum(ss) / DIM + EPS);
+  for (int i = lane; i < DIM; i += 32) out[i] = T(float(h[i]) * inv * float(weight[i]));
+}
+
+kernel void swiglu(device const T* gate [[buffer(0)]],
+                   device T* up [[buffer(1)]],
+                   uint i [[thread_position_in_grid]]) {
+  float g = gate[i];
+  up[i] = T(g / (1.0f + exp(-g)) * float(up[i]));
+}
+
+// ---------------------------------------------------------------- attention
+
+constant constexpr int PER = HEAD_DIM / 32;  // head elements per simd lane
+
+// One lane's share of a head vector after optional RMS norm and rotary embedding.
+inline void head_vector(device const T* v, device const T* norm, device const float* inv_freq,
+                        float pos, uint lane, thread float* out) {
+  float inv = 1.0f;
+#if QK_NORM
+  float ss = 0;
+  for (int i = 0; i < PER; i++) ss += float(v[lane * PER + i]) * float(v[lane * PER + i]);
+  inv = rsqrt(simd_sum(ss) / HEAD_DIM + EPS);
+#endif
+  for (int i = 0; i < PER; i++) {
+    const int e = lane * PER + i, half_dim = HEAD_DIM / 2;
+    const bool low = e < half_dim;
+    const int o = low ? e + half_dim : e - half_dim;
+    float a = float(v[e]) * inv, b = float(v[o]) * inv;
+#if QK_NORM
+    a *= float(norm[e]);
+    b *= float(norm[o]);
+#endif
+    float cs, sn = sincos(pos * inv_freq[low ? e : o], cs);
+    out[i] = low ? a * cs - b * sn : a * cs + b * sn;
+  }
+}
+
+// KV storage is [block][kv_head][BLOCK][HEAD_DIM].
+inline ulong kv_offset(device const int* table, int pos, int head) {
+  return ((ulong(table[pos / BLOCK]) * KV_HEADS + head) * BLOCK + pos % BLOCK) * HEAD_DIM;
+}
+
+kernel void kv_write(device const T* k [[buffer(0)]],
+                     device const T* v [[buffer(1)]],
+                     device const T* norm [[buffer(2)]],
+                     device const float* inv_freq [[buffer(3)]],
+                     device const int* pos [[buffer(4)]],
+                     device const int* seq [[buffer(5)]],
+                     device const int* tables [[buffer(6)]],
+                     device T* kc [[buffer(7)]],
+                     device T* vc [[buffer(8)]],
+                     uint2 tg [[threadgroup_position_in_grid]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+  const int src = (tg.y * KV_HEADS + tg.x) * HEAD_DIM;
+  const int p = pos[tg.y];
+  const ulong dst = kv_offset(tables + seq[tg.y] * MAX_BLOCKS, p, tg.x) + lane * PER;
+  float r[PER];
+  head_vector(k + src, norm, inv_freq, float(p), lane, r);
+  for (int i = 0; i < PER; i++) {
+    kc[dst + i] = T(r[i]);
+    vc[dst + i] = v[src + lane * PER + i];
+  }
+}
+
+// One threadgroup per (token, head). Each of the 16 simdgroups takes every 16th
+// key and keeps a running softmax, and the partial results are merged at the end.
+// A token attends to positions 0..pos of its own sequence, so no mask is needed.
+constant constexpr int SGS = 16;
+kernel void attention(device const T* q [[buffer(0)]],
+                      device const T* norm [[buffer(1)]],
+                      device const float* inv_freq [[buffer(2)]],
+                      device const int* pos [[buffer(3)]],
+                      device const int* seq [[buffer(4)]],
+                      device const int* tables [[buffer(5)]],
+                      device const T* kc [[buffer(6)]],
+                      device const T* vc [[buffer(7)]],
+                      device T* out [[buffer(8)]],
+                      uint2 tg [[threadgroup_position_in_grid]],
+                      uint tid [[thread_index_in_threadgroup]],
+                      uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]],
+                      threadgroup float* outs [[threadgroup(0)]],
+                      threadgroup float2* stats [[threadgroup(1)]]) {
+  const int src = (tg.y * HEADS + tg.x) * HEAD_DIM;
+  const int p = pos[tg.y];
+  const int kv_head = tg.x / (HEADS / KV_HEADS);
+  device const int* table = tables + seq[tg.y] * MAX_BLOCKS;
+  float qv[PER], acc[PER];
+  head_vector(q + src, norm, inv_freq, float(p), lane, qv);
+  const float scale = rsqrt(float(HEAD_DIM));
+  for (int i = 0; i < PER; i++) {
+    qv[i] *= scale;
+    acc[i] = 0;
+  }
+  float best = LOWEST, total = 0;
+  for (int j = sg; j <= p; j += SGS) {
+    const ulong at = kv_offset(table, j, kv_head) + lane * PER;
+    float s = 0;
+    for (int i = 0; i < PER; i++) s += qv[i] * float(kc[at + i]);
+    s = simd_sum(s);
+    const float top = max(best, s);
+    const float keep = exp(best - top), add = exp(s - top);
+    best = top;
+    total = total * keep + add;
+    for (int i = 0; i < PER; i++) acc[i] = acc[i] * keep + add * float(vc[at + i]);
+  }
+  for (int i = 0; i < PER; i++) outs[sg * HEAD_DIM + lane * PER + i] = acc[i];
+  if (lane == 0) stats[sg] = float2(best, total);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < HEAD_DIM) {
+    float top = LOWEST;
+    for (int s = 0; s < SGS; s++) top = max(top, stats[s].x);
+    float sum = 0, v = 0;
+    for (int s = 0; s < SGS; s++) {
+      const float f = exp(stats[s].x - top);
+      sum += f * stats[s].y;
+      v += f * outs[s * HEAD_DIM + tid];
+    }
+    out[src + tid] = T(v / sum);
+  }
+}
+
+// ---------------------------------------------------------------- output
+
+kernel void gather(device const T* x [[buffer(0)]],
+                   device const int* rows [[buffer(1)]],
+                   device T* out [[buffer(2)]],
+                   uint2 p [[thread_position_in_grid]]) {
+  out[p.y * DIM + p.x] = x[rows[p.y] * DIM + p.x];
+}
+
+inline uint hash(uint x) {
+  x ^= x >> 16; x *= 0x7feb352dU;
+  x ^= x >> 15; x *= 0x846ca68bU;
+  return x ^ (x >> 16);
+}
+
+struct Sample { float temperature; uint seed; };
+
+// Greedy when temperature is 0. Otherwise the Gumbel-max trick: the argmax of
+// logits / temperature + Gumbel noise is an exact draw from the softmax.
+kernel void sample(device const T* logits [[buffer(0)]],
+                   device const Sample* params [[buffer(1)]],
+                   device int* out [[buffer(2)]],
+                   uint row [[threadgroup_position_in_grid]],
+                   uint tid [[thread_index_in_threadgroup]],
+                   uint threads [[threads_per_threadgroup]],
+                   uint sg [[simdgroup_index_in_threadgroup]],
+                   uint sgs [[simdgroups_per_threadgroup]],
+                   uint lane [[thread_index_in_simdgroup]],
+                   threadgroup float* bv [[threadgroup(0)]],
+                   threadgroup int* bi [[threadgroup(1)]]) {
+  logits += ulong(row) * VOCAB;
+  const Sample s = params[row];
+  float best = LOWEST;
+  int index = VOCAB;
+  for (int i = tid; i < VOCAB; i += threads) {
+    float v = logits[i];
+    if (s.temperature > 0) {
+      float u = (float(hash(hash(s.seed) + uint(i)) >> 8) + 0.5f) * 0x1p-24f;
+      v = v / s.temperature - log(-log(u));
+    }
+    if (v > best) { best = v; index = i; }
+  }
+  const float top = simd_max(best);
+  const int at = simd_min(best == top ? index : VOCAB);
+  if (lane == 0) { bv[sg] = top; bi[sg] = at; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0) {
+    for (uint i = 1; i < sgs; i++)
+      if (bv[i] > bv[0] || (bv[i] == bv[0] && bi[i] < bi[0])) { bv[0] = bv[i]; bi[0] = bi[i]; }
+    out[row] = bi[0] < VOCAB ? bi[0] : 0;
+  }
+}

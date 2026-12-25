@@ -1,0 +1,281 @@
+"""Continuous batching over a paged KV cache.
+
+Each step takes the next token of every running request, then fills what is left
+of the token budget with prompt tokens. Steps are submitted before the previous
+one has finished: the GPU feeds sampled tokens to the next step by itself, so it
+does not idle while Python catches up.
+"""
+
+import random
+from collections import deque
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from .blocks import BlockPool
+
+
+@dataclass(eq=False)
+class Request:
+    prompt: list[int]
+    max_tokens: int = 256
+    temperature: float = 0.0
+    top_p: float = 1.0
+    top_k: int = 0
+    seed: int | None = None
+    stop_ids: frozenset[int] = frozenset()
+
+    output: list[int] = field(default_factory=list, init=False)
+    finish_reason: str | None = field(default=None, init=False)
+    cached_tokens: int = field(default=0, init=False)
+
+    # Scheduler state.
+    pos: int = field(default=0, init=False)  # tokens whose KV has been submitted
+    pending: int = field(default=0, init=False)  # samples submitted but not yet read
+    blocks: list[int] = field(default_factory=list, init=False)
+    published: int = field(default=0, init=False)
+    prefix: int = field(default=0, init=False)  # pool id of the published blocks
+    source: tuple = field(default=(-1, 0), init=False)  # step and row of the last sample
+
+    def __post_init__(self):
+        self.tokens = list(self.prompt)
+        self.rng = random.Random(self.seed)
+        self.numpy_rng = np.random.default_rng(self.seed)
+
+    @property
+    def on_cpu(self) -> bool:
+        """Whether sampling needs the logits on the CPU."""
+        return self.temperature > 0 and (self.top_p < 1 or self.top_k > 0)
+
+
+def sample_cpu(logits: np.ndarray, request: Request) -> int:
+    logits = logits / request.temperature
+    k = request.top_k if 0 < request.top_k < len(logits) else len(logits)
+    if k < len(logits):
+        index = np.argpartition(logits, -k)[-k:]
+        index = index[np.argsort(-logits[index], kind="stable")]
+    else:
+        index = np.argsort(-logits, kind="stable")
+    p = np.exp(logits[index] - logits[index[0]], dtype=np.float64)
+    p /= p.sum()
+    if request.top_p < 1:
+        keep = int(np.searchsorted(np.cumsum(p), request.top_p)) + 1
+        index, p = index[:keep], p[:keep] / p[:keep].sum()
+    return int(request.numpy_rng.choice(index, p=p))
+
+
+@dataclass
+class Step:
+    slot: int
+    outputs: list[Request]
+    tokens: int
+
+
+class Scheduler:
+    def __init__(self, model, in_flight: int = 2):
+        c = model.config
+        self.model = model
+        self.block_tokens = c.block_tokens
+        self.max_blocks = c.max_blocks
+        self.max_tokens = c.max_tokens
+        self.max_seqs = c.max_seqs
+        self.in_flight = in_flight
+        self.pool = BlockPool(c.blocks)
+        self.waiting: deque[Request] = deque()
+        self.running: list[Request] = []
+        self.steps: deque[Step] = deque()
+        self.step_id = 0
+        self.gpu_seconds = 0.0
+
+    def add(self, request: Request):
+        limit = self.max_blocks * self.block_tokens
+        if not request.prompt:
+            raise ValueError("the prompt is empty")
+        if request.max_tokens < 1:
+            raise ValueError("max_tokens must be at least 1")
+        if len(request.prompt) >= limit:
+            raise ValueError(
+                f"the prompt has {len(request.prompt)} tokens, the limit is {limit - 1}"
+            )
+        request.max_tokens = min(request.max_tokens, limit - len(request.prompt))
+        self.waiting.append(request)
+
+    def cancel(self, request: Request):
+        if request.finish_reason is None:
+            self._finish(request, "cancelled")
+
+    @property
+    def busy(self) -> bool:
+        return bool(self.waiting or self.running or self.steps)
+
+    def step(self) -> list[tuple[Request, list[int]]]:
+        """Submits what it can, then waits for the oldest step.
+
+        Returns the requests that got tokens or finished, with their new tokens.
+        """
+        while len(self.steps) < self.in_flight and self._submit():
+            pass
+        return self._collect() if self.steps else []
+
+    # ------------------------------------------------------------ submitting
+
+    def _submit(self) -> bool:
+        budget = self.max_tokens
+        batch: list[tuple[Request, int]] = []
+        # Requests that are generating go first, so that prompts do not stall them.
+        ready = [(r, self._remaining(r)) for r in self.running]
+        ready = [(r, n) for r, n in ready if n > 0]
+        ready.sort(key=lambda item: item[1] > 1)
+        for request, n in ready:
+            n = min(n, budget)
+            if n and request in self.running and self._reserve(request, n, batch):
+                batch.append((request, n))
+                budget -= n
+        while budget and self.waiting and len(self.running) < self.max_seqs:
+            request = self.waiting[0]
+            if request.pending:
+                break
+            self._reuse_prefix(request)
+            n = min(self._remaining(request), budget)
+            needed = self._blocks_for(len(request.tokens)) - len(request.blocks)
+            # Leave each running request room to grow, or it would be preempted.
+            if needed > self.pool.free - len(self.running) and self.running:
+                self._drop_kv(request)
+                break
+            self.waiting.popleft()
+            self.running.append(request)
+            if not self._reserve(request, n, batch):
+                break
+            batch.append((request, n))
+            budget -= n
+        if not batch:
+            return False
+        self._launch(batch)
+        return True
+
+    def _remaining(self, r: Request) -> int:
+        """Tokens this request can feed now."""
+        if len(r.output) + r.pending >= r.max_tokens:
+            return 0
+        if r.pos < len(r.tokens):
+            return len(r.tokens) - r.pos
+        # The next token is still on the GPU. Only the step right after the one
+        # that sampled it can read it there.
+        return int(r.pending > 0 and not r.on_cpu and r.source[0] == self.step_id - 1)
+
+    def _blocks_for(self, tokens: int) -> int:
+        return -(-tokens // self.block_tokens)
+
+    def _reserve(self, request: Request, n: int, batch) -> bool:
+        while len(request.blocks) < self._blocks_for(request.pos + n):
+            block = self.pool.allocate()
+            if block is not None:
+                request.blocks.append(block)
+                continue
+            taken = {id(r) for r, _ in batch}
+            victims = [r for r in self.running if id(r) not in taken]
+            victim = victims[-1]
+            self._preempt(victim)
+            if victim is request:
+                return False
+        return True
+
+    def _preempt(self, request: Request):
+        self.running.remove(request)
+        self._drop_kv(request)
+        self.waiting.appendleft(request)
+
+    def _drop_kv(self, request: Request):
+        self.pool.release(request.blocks)
+        request.blocks = []
+        request.pos = request.published = 0
+        request.prefix = 0
+
+    def _reuse_prefix(self, request: Request):
+        size = self.block_tokens
+        # At least one token must run to produce logits.
+        while request.pos + size < len(request.tokens):
+            tokens = tuple(request.tokens[request.pos : request.pos + size])
+            found = self.pool.lookup(request.prefix, tokens)
+            if found is None:
+                break
+            block, request.prefix = found
+            request.blocks.append(block)
+            request.pos += size
+            request.published += 1
+        if not request.output:
+            request.cached_tokens = request.pos
+
+    def _publish(self, request: Request):
+        size = self.block_tokens
+        while (request.published + 1) * size <= min(request.pos, len(request.tokens)):
+            i = request.published
+            tokens = tuple(request.tokens[i * size : (i + 1) * size])
+            request.prefix = self.pool.publish(request.blocks[i], request.prefix, tokens)
+            request.published += 1
+
+    def _launch(self, batch):
+        total = sum(n for _, n in batch)
+        tokens = np.empty(total, np.int32)
+        pos = np.empty(total, np.int32)
+        seq = np.empty(total, np.int32)
+        tables = np.zeros((len(batch), self.max_blocks), np.int32)
+        rows, temperatures, seeds, outputs = [], [], [], []
+        at = 0
+        for i, (r, n) in enumerate(batch):
+            end = at + n
+            tokens[at:end] = (
+                r.tokens[r.pos : r.pos + n] if r.pos < len(r.tokens) else -1 - r.source[1]
+            )
+            pos[at:end] = np.arange(r.pos, r.pos + n)
+            seq[at:end] = i
+            tables[i, : len(r.blocks)] = r.blocks
+            r.pos += n
+            if r.pos >= len(r.tokens):
+                r.source = (self.step_id, len(rows))
+                r.pending += 1
+                rows.append(end - 1)
+                temperatures.append(0.0 if r.on_cpu else r.temperature)
+                seeds.append(r.rng.getrandbits(32))
+                outputs.append(r)
+            at = end
+        slot = self.model.submit(tokens, pos, seq, tables, rows, temperatures, seeds)
+        self.steps.append(Step(slot, outputs, total))
+        self.step_id += 1
+        for r, _ in batch:
+            self._publish(r)
+
+    # ------------------------------------------------------------ collecting
+
+    def _collect(self) -> list[tuple[Request, list[int]]]:
+        step = self.steps.popleft()
+        sampled, seconds = self.model.wait(step.slot, len(step.outputs))
+        self.gpu_seconds += seconds
+        changed = []
+        for row, (r, token) in enumerate(zip(step.outputs, sampled)):
+            r.pending -= 1
+            if r.finish_reason:  # submitted before the end was known
+                continue
+            if r.on_cpu:
+                token = sample_cpu(self.model.logits(step.slot, row), r)
+            if token in r.stop_ids:
+                self._finish(r, "stop")
+                changed.append((r, []))
+                continue
+            r.tokens.append(token)
+            r.output.append(token)
+            if r in self.running:
+                self._publish(r)
+            if len(r.output) >= r.max_tokens:
+                self._finish(r, "length")
+            changed.append((r, [token]))
+        return changed
+
+    def _finish(self, request: Request, reason: str):
+        request.finish_reason = reason
+        if request in self.running:
+            self.running.remove(request)
+        elif request in self.waiting:
+            self.waiting.remove(request)
+        self.pool.release(request.blocks)
+        request.blocks = []

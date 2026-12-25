@@ -1,0 +1,272 @@
+"""OpenAI-compatible HTTP server."""
+
+import asyncio
+import json
+import queue
+import threading
+import time
+import uuid
+
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse, StreamingResponse
+from starlette.routing import Route
+
+from .scheduler import Request
+from .text import Detokenizer, StopStrings
+
+
+class Worker:
+    """Runs the scheduler on its own thread and passes tokens to asyncio."""
+
+    def __init__(self, scheduler):
+        self.scheduler = scheduler
+        self.inbox: queue.Queue = queue.Queue()
+        self.sinks: dict[Request, tuple] = {}
+        self.error: str | None = None
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def _run(self):
+        try:
+            while True:
+                while not self.scheduler.busy or not self.inbox.empty():
+                    action, request, sink = self.inbox.get()
+                    if action == "stop":
+                        return
+                    if action == "cancel":
+                        self.scheduler.cancel(request)
+                        self.sinks.pop(request, None)
+                        continue
+                    self.sinks[request] = sink
+                    try:
+                        self.scheduler.add(request)
+                    except ValueError as error:
+                        self._send(request, error)
+                for request, tokens in self.scheduler.step():
+                    self._send(request, tokens)
+        except Exception as error:  # noqa: BLE001 - the GPU state is unknown, so stop serving
+            self.error = str(error)
+            for request in list(self.sinks):
+                self._send(request, RuntimeError(self.error))
+
+    def _send(self, request, item):
+        sink = self.sinks.get(request)
+        if sink is None:
+            return
+        loop, out = sink
+        done = isinstance(item, Exception) or request.finish_reason
+        if done:
+            del self.sinks[request]
+        try:
+            loop.call_soon_threadsafe(out.put_nowait, (item, request.finish_reason))
+        except RuntimeError:  # the event loop has closed
+            pass
+
+    async def stream(self, request: Request):
+        """Yields (new tokens, finish reason) until the request ends."""
+        if self.error:
+            raise RuntimeError(self.error)
+        out: asyncio.Queue = asyncio.Queue()
+        self.inbox.put(("add", request, (asyncio.get_running_loop(), out)))
+        try:
+            while True:
+                # The timeout covers a request that arrived as the worker failed.
+                try:
+                    item, reason = await asyncio.wait_for(out.get(), 5)
+                except TimeoutError:
+                    if self.error:
+                        raise RuntimeError(self.error) from None
+                    continue
+                if isinstance(item, Exception):
+                    raise item
+                yield item, reason
+                if reason:
+                    return
+        finally:
+            if not request.finish_reason:
+                self.inbox.put(("cancel", request, None))
+
+    def stop(self):
+        self.inbox.put(("stop", None, None))
+        self.thread.join()
+
+
+def _number(body, name, default, low, high, kind=float):
+    value = body.get(name)
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+        raise ValueError(f"{name} must be a number from {low} to {high}")
+    if kind is int and value != int(value):
+        raise ValueError(f"{name} must be a whole number")
+    return kind(value)
+
+
+def parse_request(body: dict, prompt: list[int], stop_ids, default_max: int) -> Request:
+    if body.get("n") not in (None, 1):
+        raise ValueError("n must be 1")
+    limit = 2**31 - 1
+    max_tokens = _number(body, "max_tokens", default_max, 1, limit, int)
+    return Request(
+        prompt,
+        max_tokens=_number(body, "max_completion_tokens", max_tokens, 1, limit, int),
+        temperature=_number(body, "temperature", 1.0, 0, 100),
+        top_p=_number(body, "top_p", 1.0, 0, 1),
+        top_k=max(_number(body, "top_k", 0, -1, limit, int), 0),
+        seed=_number(body, "seed", None, -(2**63), 2**63, int),
+        stop_ids=frozenset() if body.get("ignore_eos") else stop_ids,
+    )
+
+
+def _error(message: str, status: int):
+    kind = "invalid_request_error" if status < 500 else "server_error"
+    return JSONResponse({"error": {"message": message, "type": kind}}, status_code=status)
+
+
+def create_app(scheduler, text, name: str) -> Starlette:
+    worker = Worker(scheduler)
+    started = int(time.time())
+
+    async def pieces(request: Request, stops: list[str]):
+        """Yields (text, finish reason)."""
+        detokenizer, stop = Detokenizer(text), StopStrings(stops)
+        tokens = worker.stream(request)
+        try:
+            async for new, reason in tokens:
+                piece = stop.add(detokenizer.add(new, bool(reason)), bool(reason))
+                if stop.hit:
+                    reason = "stop"
+                if piece or reason:
+                    yield piece, reason
+                if stop.hit:
+                    return
+        finally:
+            await tokens.aclose()
+
+    async def complete(http, chat: bool):
+        try:
+            body = await http.json()
+            if not isinstance(body, dict):
+                raise ValueError("the body must be a JSON object")
+            if chat:
+                messages = body.get("messages")
+                if not isinstance(messages, list) or not messages:
+                    raise ValueError("messages must be a non-empty list")
+                extra = body.get("chat_template_kwargs") or {}
+                if body.get("tools"):
+                    extra = {**extra, "tools": body["tools"]}
+                prompt = text.encode_chat(messages, **extra)
+            else:
+                prompt = body.get("prompt")
+                if isinstance(prompt, str):
+                    prompt = text.encode(prompt)
+                elif not (isinstance(prompt, list) and all(type(t) is int for t in prompt)):
+                    raise ValueError("prompt must be a string or a list of token ids")
+                if any(not 0 <= t < scheduler.model.config.vocab for t in prompt):
+                    raise ValueError("prompt has a token id outside the vocabulary")
+            stops = body.get("stop") or []
+            stops = [stops] if isinstance(stops, str) else stops
+            if not isinstance(stops, list) or not all(isinstance(s, str) for s in stops):
+                raise ValueError("stop must be a string or a list of strings")
+            request = parse_request(body, prompt, text.stop_ids, 2**31 - 1 if chat else 16)
+        except (ValueError, TypeError) as error:
+            return _error(str(error), 400)
+
+        base = {
+            "id": ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex,
+            "created": int(time.time()),
+            "model": name,
+        }
+
+        def usage():
+            return {
+                "prompt_tokens": len(request.prompt),
+                "completion_tokens": len(request.output),
+                "total_tokens": len(request.prompt) + len(request.output),
+                "prompt_tokens_details": {"cached_tokens": request.cached_tokens},
+            }
+
+        stream = pieces(request, stops)
+        # The first piece comes before the response so that errors get a status.
+        try:
+            first = await anext(stream)
+        except ValueError as error:
+            return _error(str(error), 400)
+        except RuntimeError as error:
+            return _error(str(error), 500)
+
+        async def everything():
+            yield first
+            async for item in stream:
+                yield item
+
+        if not body.get("stream"):
+            parts, reason = [], None
+            try:
+                async for piece, reason in everything():
+                    parts.append(piece)
+            except RuntimeError as error:
+                return _error(str(error), 500)
+            content = "".join(parts)
+            choice = {"index": 0, "finish_reason": reason, "logprobs": None}
+            if chat:
+                choice["message"] = {"role": "assistant", "content": content}
+            else:
+                choice["text"] = content
+            kind = "chat.completion" if chat else "text_completion"
+            return JSONResponse({**base, "object": kind, "choices": [choice], "usage": usage()})
+
+        async def events():
+            kind = "chat.completion.chunk" if chat else "text_completion"
+
+            def event(choices, **more):
+                data = {**base, "object": kind, "choices": choices, **more}
+                return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+            opened = False
+            try:
+                async for piece, reason in everything():
+                    choice = {"index": 0, "finish_reason": reason}
+                    if chat:
+                        choice["delta"] = {"content": piece}
+                        if not opened:
+                            choice["delta"]["role"] = "assistant"
+                    else:
+                        choice["text"] = piece
+                    opened = True
+                    yield event([choice])
+                if (body.get("stream_options") or {}).get("include_usage"):
+                    yield event([], usage=usage())
+                yield "data: [DONE]\n\n"
+            except RuntimeError as error:
+                yield f"data: {json.dumps({'error': {'message': str(error)}})}\n\n"
+            finally:
+                await stream.aclose()
+
+        return StreamingResponse(events(), media_type="text/event-stream")
+
+    async def chat_completions(http):
+        return await complete(http, True)
+
+    async def completions(http):
+        return await complete(http, False)
+
+    async def models(http):
+        entry = {"id": name, "object": "model", "created": started, "owned_by": "metal-vllm"}
+        return JSONResponse({"object": "list", "data": [entry]})
+
+    async def health(http):
+        if worker.error:
+            return _error(worker.error, 500)
+        return JSONResponse({"status": "ok"})
+
+    app = Starlette(
+        routes=[
+            Route("/v1/chat/completions", chat_completions, methods=["POST"]),
+            Route("/v1/completions", completions, methods=["POST"]),
+            Route("/v1/models", models),
+            Route("/health", health),
+        ]
+    )
+    app.state.worker = worker
+    return app

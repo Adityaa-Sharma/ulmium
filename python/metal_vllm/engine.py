@@ -1,0 +1,262 @@
+"""Loads a checkpoint and drives the Metal engine through its C interface."""
+
+import ctypes as C
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).parent
+BLOCK_TOKENS = 32
+MAX_IN_FLIGHT = 3  # MV_SLOTS
+
+
+class Config(C.Structure):
+    _fields_ = [
+        (name, C.c_int32)
+        for name in (
+            "vocab dim hidden layers heads kv_heads head_dim bits group qk_norm bfloat "
+            "block_tokens blocks max_blocks max_tokens max_seqs"
+        ).split()
+    ] + [("eps", C.c_float)]
+
+
+class EngineError(RuntimeError):
+    pass
+
+
+def _library():
+    path = HERE / "libengine.dylib"
+    if not path.exists():
+        raise EngineError("the Metal engine is not built: run `pip install -e .` on a Mac")
+    lib = C.CDLL(str(path))
+    p, i, s = C.c_void_p, C.c_int, C.c_char_p
+    for name, result, args in [
+        ("mv_error", s, []),
+        ("mv_create", p, [C.POINTER(Config), s, p]),
+        ("mv_destroy", None, [p]),
+        ("mv_add_file", i, [p, s, C.c_uint64]),
+        ("mv_set_tensor", i, [p, s, i, C.c_uint64]),
+        ("mv_finalize", i, [p]),
+        ("mv_submit", i, [p, i, p, p, p, i, p, i, p, p]),
+        ("mv_wait", i, [p, i, p, C.POINTER(C.c_double)]),
+        ("mv_logits", p, [p, i]),
+        ("mv_device_name", s, [p]),
+        ("mv_memory_budget", C.c_uint64, []),
+    ]:
+        f = getattr(lib, name)
+        f.restype, f.argtypes = result, args
+    return lib
+
+
+def inverse_frequencies(cfg: dict, head_dim: int) -> np.ndarray:
+    rope = cfg.get("rope_scaling") or cfg.get("rope_parameters") or {}
+    theta = cfg.get("rope_theta") or rope.get("rope_theta") or 10000.0
+    freq = 1.0 / theta ** (np.arange(0, head_dim, 2, dtype=np.float64) / head_dim)
+    kind = rope.get("rope_type") or rope.get("type") or "default"
+    if kind == "llama3":
+        old = rope["original_max_position_embeddings"]
+        low, high = rope["low_freq_factor"], rope["high_freq_factor"]
+        wavelength = 2 * math.pi / freq
+        blend = np.clip((old / wavelength - low) / (high - low), 0, 1)
+        freq = (1 - blend) * freq / rope["factor"] + blend * freq
+    elif kind == "linear":
+        freq = freq / rope["factor"]
+    elif kind != "default":
+        raise EngineError(f"unsupported rope scaling: {kind}")
+    return freq.astype(np.float32)
+
+
+def read_header(path: Path) -> tuple[dict, int]:
+    """Returns a safetensors header and the offset of its tensor data."""
+    with open(path, "rb") as f:
+        size = int.from_bytes(f.read(8), "little")
+        header = json.loads(f.read(size))
+    header.pop("__metadata__", None)
+    return header, 8 + size
+
+
+class Model:
+    """A quantized Llama or Qwen3 checkpoint in the MLX safetensors format."""
+
+    def __init__(
+        self,
+        path: str | Path,
+        max_context: int = 8192,
+        max_seqs: int = 32,
+        max_tokens: int = 512,
+        kv_gb: float | None = None,
+    ):
+        self._handle = None
+        path = Path(path)
+        cfg = json.loads((path / "config.json").read_text())
+        kind = cfg.get("model_type")
+        if kind not in ("llama", "qwen3"):
+            raise EngineError(f"unsupported model type {kind!r}: this version runs llama and qwen3")
+        if cfg.get("attention_bias") or cfg.get("mlp_bias"):
+            raise EngineError("models with bias terms are not supported yet")
+        if cfg.get("use_sliding_window"):
+            raise EngineError("sliding window attention is not supported yet")
+        quant = cfg.get("quantization") or cfg.get("quantization_config") or {}
+        bits, group = quant.get("bits"), quant.get("group_size")
+        if bits not in (4, 8) or group not in (32, 64) or quant.get("mode", "affine") != "affine":
+            raise EngineError(
+                "the checkpoint must be 4-bit or 8-bit MLX affine quantized, for example "
+                "mlx-community/Qwen3-0.6B-4bit"
+            )
+        if any(isinstance(v, dict) for v in quant.values()):
+            raise EngineError("mixed quantization is not supported yet")
+
+        heads = cfg["num_attention_heads"]
+        kv_heads = cfg.get("num_key_value_heads") or heads
+        head_dim = cfg.get("head_dim") or cfg["hidden_size"] // heads
+        dim, hidden, vocab = cfg["hidden_size"], cfg["intermediate_size"], cfg["vocab_size"]
+        for name, size, by in [
+            ("hidden_size", dim, 64),
+            ("intermediate_size", hidden, 64),
+            ("head_dim", head_dim, 32),
+            ("vocab_size", vocab, 8),
+        ]:
+            if size % by:
+                raise EngineError(f"{name}={size} is not supported, it must be a multiple of {by}")
+
+        files = sorted(path.glob("model*.safetensors"))
+        if not files:
+            raise EngineError(f"no safetensors files in {path}")
+        headers = [read_header(f) for f in files]
+        tensors = {k: v for h, _ in headers for k, v in h.items()}
+        types = {v["dtype"] for k, v in tensors.items() if k.endswith(".scales")}
+        types |= {v["dtype"] for k, v in tensors.items() if "norm" in k}
+        if types not in ({"BF16"}, {"F16"}):
+            raise EngineError(f"unsupported scale types {sorted(types)}")
+        self._check_shapes(tensors, dim, hidden, vocab, heads, kv_heads, head_dim, bits, group)
+
+        lib = self._lib = _library()
+        self.max_context = min(max_context, cfg.get("max_position_embeddings") or max_context)
+        max_blocks = math.ceil(self.max_context / BLOCK_TOKENS)
+        block_bytes = 4 * cfg["num_hidden_layers"] * kv_heads * head_dim * BLOCK_TOKENS
+        if kv_gb is None:
+            # Weights, KV and scratch must share the GPU budget with everything else.
+            weights = sum(f.stat().st_size for f in files)
+            kv_bytes = max(0, lib.mv_memory_budget() * 0.6 - weights)
+            kv_bytes = min(kv_bytes, 4 * 2**30, block_bytes * max_blocks * max_seqs)
+        else:
+            kv_bytes = kv_gb * 2**30
+        blocks = int(kv_bytes // block_bytes)
+        if blocks < max_blocks:
+            raise EngineError(
+                f"the KV cache fits {blocks * BLOCK_TOKENS} tokens but the context is "
+                f"{self.max_context}: lower the context or raise the KV size"
+            )
+        self.bfloat = types == {"BF16"}
+        self.config = Config(
+            vocab=vocab,
+            dim=dim,
+            hidden=hidden,
+            layers=cfg["num_hidden_layers"],
+            heads=heads,
+            kv_heads=kv_heads,
+            head_dim=head_dim,
+            bits=bits,
+            group=group,
+            qk_norm=kind == "qwen3",
+            bfloat=self.bfloat,
+            block_tokens=BLOCK_TOKENS,
+            blocks=blocks,
+            max_blocks=max_blocks,
+            max_tokens=max_tokens,
+            max_seqs=max_seqs,
+            eps=cfg["rms_norm_eps"],
+        )
+        source = (HERE / "kernels.metal").read_bytes()
+        freq = inverse_frequencies(cfg, head_dim)
+        self._handle = lib.mv_create(C.byref(self.config), source, freq.ctypes.data)
+        if not self._handle:
+            raise EngineError(lib.mv_error().decode())
+        for file, (header, start) in zip(files, headers):
+            index = self._check(lib.mv_add_file(self._handle, str(file).encode(), start))
+            for name, info in header.items():
+                offset = info["data_offsets"][0]
+                if offset % 4:
+                    raise EngineError(f"tensor {name} is not aligned to 4 bytes")
+                self._check(lib.mv_set_tensor(self._handle, name.encode(), index, offset))
+        self._check(lib.mv_finalize(self._handle))
+        self.device = lib.mv_device_name(self._handle).decode()
+
+    @staticmethod
+    def _check_shapes(tensors, dim, hidden, vocab, heads, kv_heads, head_dim, bits, group):
+        # The GPU does not check bounds, so a wrong shape must be caught here.
+        sizes = {
+            "embed_tokens": (vocab, dim),
+            "lm_head": (vocab, dim),
+            "q_proj": (heads * head_dim, dim),
+            "k_proj": (kv_heads * head_dim, dim),
+            "v_proj": (kv_heads * head_dim, dim),
+            "o_proj": (dim, heads * head_dim),
+            "gate_proj": (hidden, dim),
+            "up_proj": (hidden, dim),
+            "down_proj": (dim, hidden),
+        }
+        for name, info in tensors.items():
+            parts = name.split(".")
+            if len(parts) < 2 or parts[-2] not in sizes:
+                continue
+            out, width = sizes[parts[-2]]
+            packed = parts[-1] == "weight"
+            want = [out, width * bits // 32] if packed else [out, width // group]
+            if info["shape"] != want or (packed and info["dtype"] != "U32"):
+                raise EngineError(f"{name} is {info['dtype']}{info['shape']}, expected {want}")
+
+    def _check(self, code: int) -> int:
+        if code < 0:
+            raise EngineError(self._lib.mv_error().decode())
+        return code
+
+    def submit(self, tokens, pos, seq, tables, out_rows, temperatures, seeds) -> int:
+        """Submits a step and returns its slot. See mv_submit for the arguments."""
+        arrays = [np.ascontiguousarray(a, dtype=np.int32) for a in (tokens, pos, seq, tables)]
+        rows = np.asarray(out_rows, dtype=np.int32)
+        samples = np.empty(len(rows), dtype=[("temperature", "f4"), ("seed", "u4")])
+        samples["temperature"], samples["seed"] = temperatures, seeds
+        tokens, pos, seq, tables = arrays
+        if not len(tokens) == len(pos) == len(seq) or tables.shape[1:] != (self.config.max_blocks,):
+            raise ValueError("step arrays do not match")
+        return self._check(
+            self._lib.mv_submit(
+                self._handle,
+                len(tokens),
+                tokens.ctypes.data,
+                pos.ctypes.data,
+                seq.ctypes.data,
+                len(tables),
+                tables.ctypes.data,
+                len(rows),
+                rows.ctypes.data,
+                samples.ctypes.data,
+            )
+        )
+
+    def wait(self, slot: int, n_out: int) -> tuple[list[int], float]:
+        """Returns a step's sampled tokens and its GPU time in seconds."""
+        out = np.empty(max(n_out, 1), dtype=np.int32)
+        seconds = C.c_double()
+        self._check(self._lib.mv_wait(self._handle, slot, out.ctypes.data, C.byref(seconds)))
+        return out[:n_out].tolist(), seconds.value
+
+    def logits(self, slot: int, row: int) -> np.ndarray:
+        """Copies one row of a finished step's logits as float32."""
+        vocab = self.config.vocab
+        address = self._lib.mv_logits(self._handle, slot) + row * vocab * 2
+        raw = np.ctypeslib.as_array((C.c_uint16 * vocab).from_address(address))
+        if self.bfloat:
+            return (raw.astype(np.uint32) << 16).view(np.float32)
+        return raw.view(np.float16).astype(np.float32)
+
+    def close(self):
+        if self._handle:
+            self._lib.mv_destroy(self._handle)
+            self._handle = None
+
+    def __del__(self):
+        self.close()

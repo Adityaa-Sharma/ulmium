@@ -1,0 +1,155 @@
+"""Command line: metal-vllm serve | generate | bench."""
+
+import argparse
+import json
+import sys
+import time
+
+from .engine import EngineError
+from .llm import LLM
+from .scheduler import Request
+from .text import Detokenizer
+
+
+def serve(args, llm):
+    import uvicorn
+
+    from .server import create_app
+
+    app = create_app(llm.scheduler, llm.text, args.name or args.model)
+    print(f"serving {args.model} on {llm.model.device}: http://{args.host}:{args.port}/v1")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    app.state.worker.stop()
+
+
+def generate(args, llm):
+    messages = [{"role": "user", "content": args.prompt}]
+    prompt = llm.text.encode(args.prompt) if args.raw else llm.text.encode_chat(messages)
+    request = Request(
+        prompt,
+        max_tokens=args.max_tokens,
+        temperature=args.temperature,
+        stop_ids=llm.text.stop_ids,
+    )
+    llm.scheduler.add(request)
+    detokenizer = Detokenizer(llm.text)
+    while llm.scheduler.busy:
+        for r, tokens in llm.scheduler.step():
+            print(detokenizer.add(tokens, bool(r.finish_reason)), end="", flush=True)
+    print()
+
+
+def measure(llm, prompt_tokens: int, output_tokens: int, concurrency: int, salt: int) -> dict:
+    """Times a batch of equal requests with distinct random prompts."""
+    import numpy as np
+
+    rng = np.random.default_rng([salt, prompt_tokens, concurrency])
+    high = min(llm.model.config.vocab, 50000)
+    prompts = rng.integers(0, high, (concurrency, prompt_tokens)).tolist()
+    requests = [Request(p, max_tokens=output_tokens) for p in prompts]
+    scheduler = llm.scheduler
+    gpu = scheduler.gpu_seconds
+    start = time.perf_counter()
+    for r in requests:
+        scheduler.add(r)
+    first = {}
+    ready = None  # when every request has its first token
+    late = 0  # tokens made after that
+    while scheduler.busy:
+        changed = scheduler.step()
+        now = time.perf_counter()
+        for r, tokens in changed:
+            first.setdefault(id(r), now - start)
+            if ready is not None:
+                late += len(tokens)
+        if ready is None and len(first) == concurrency:
+            ready = now
+    end = time.perf_counter()
+    return {
+        "prompt_tokens": prompt_tokens,
+        "output_tokens": output_tokens,
+        "concurrency": concurrency,
+        "prefill_tok_s": concurrency * prompt_tokens / (ready - start),
+        "decode_tok_s": late / (end - ready) if late else 0.0,
+        "ttft_ms": 1000 * sum(first.values()) / concurrency,
+        "total_s": end - start,
+        "gpu_busy": (scheduler.gpu_seconds - gpu) / (end - start),
+    }
+
+
+def bench(args, llm):
+    measure(llm, 64, 8, 1, 0)  # warm up
+    rows = []
+    for concurrency in args.concurrency:
+        for prompt in args.prompt_tokens:
+            runs = [
+                measure(llm, prompt, args.output_tokens, concurrency, 1 + i)
+                for i in range(args.repeat)
+            ]
+            runs.sort(key=lambda r: r["total_s"])
+            rows.append(runs[len(runs) // 2])
+    if args.json:
+        print(json.dumps({"device": llm.model.device, "model": args.model, "rows": rows}, indent=2))
+        return
+    print(f"{args.model} on {llm.model.device}, median of {args.repeat}")
+    print(
+        f"{'batch':>5} {'prompt':>7} {'prefill tok/s':>14} {'decode tok/s':>13} {'TTFT ms':>8} {'GPU busy':>9}"
+    )
+    for r in rows:
+        print(
+            f"{r['concurrency']:>5} {r['prompt_tokens']:>7} {r['prefill_tok_s']:>14.0f} "
+            f"{r['decode_tok_s']:>13.1f} {r['ttft_ms']:>8.1f} {r['gpu_busy']:>9.0%}"
+        )
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="metal-vllm")
+    commands = parser.add_subparsers(required=True)
+
+    def command(name, run, help):
+        p = commands.add_parser(name, help=help)
+        p.set_defaults(run=run)
+        p.add_argument("model", help="checkpoint folder or Hugging Face id")
+        p.add_argument("--max-context", type=int, default=8192, help="tokens per request")
+        p.add_argument("--max-seqs", type=int, default=32, help="requests per step")
+        p.add_argument("--max-tokens-per-step", type=int, default=512)
+        p.add_argument("--kv-gb", type=float, help="KV cache size (default: chosen from memory)")
+        return p
+
+    p = command("serve", serve, "start an OpenAI-compatible server")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--name", help="model name to report")
+
+    p = command("generate", generate, "answer one prompt")
+    p.add_argument("prompt")
+    p.add_argument("--raw", action="store_true", help="skip the chat template")
+    p.add_argument("--max-tokens", type=int, default=512)
+    p.add_argument("--temperature", type=float, default=0.0)
+
+    p = command("bench", bench, "measure speed")
+    p.add_argument("--prompt-tokens", type=int, nargs="+", default=[128, 1024])
+    p.add_argument("--output-tokens", type=int, default=128)
+    p.add_argument("--concurrency", type=int, nargs="+", default=[1, 8, 16])
+    p.add_argument("--repeat", type=int, default=3)
+    p.add_argument("--json", action="store_true")
+
+    args = parser.parse_args()
+    try:
+        llm = LLM(
+            args.model,
+            max_context=args.max_context,
+            max_seqs=args.max_seqs,
+            max_tokens=args.max_tokens_per_step,
+            kv_gb=args.kv_gb,
+        )
+    except EngineError as error:
+        sys.exit(f"error: {error}")
+    try:
+        args.run(args, llm)
+    finally:
+        llm.close()
+
+
+if __name__ == "__main__":
+    main()
