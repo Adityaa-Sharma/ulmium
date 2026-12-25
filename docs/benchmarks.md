@@ -1,17 +1,17 @@
 # Benchmarks
 
-Measured on 25 December 2026 on one machine: a Mac with an Apple M6 (12 GPU cores), 32 GB
+Measured on 25 and 26 December 2026 on one machine: a Mac with an Apple M6 (12 GPU cores), 32 GB
 of memory and macOS 27.3. It was on AC power with low power mode off.
 
 | Engine | Version |
 |---|---|
-| Ulmium | commit `137b501` |
+| Ulmium | text: commit `d686614`, embeddings: commit `137b501` |
 | mlx-lm | 0.32.2, with MLX 0.33.0 |
 | llama.cpp | b13712, the official macOS arm64 release |
 | text-embeddings-inference (TEI) | 1.10.0, the Homebrew build |
 
 Every number is the median of three rounds. The order of the engines changed from round
-to round. **Bold** marks the best in a row.
+to round, except that the llama.cpp text numbers come from an earlier session, with the same settings and heat control. **Bold** marks the best in a row.
 
 ## Text generation
 
@@ -23,23 +23,25 @@ Each cell lists **Ulmium / mlx-lm / llama.cpp**.
 
 | Model | Batch | Prompt | Prefill, tok/s | Decode, tok/s | Total, s (lower is better) |
 |---|---|---|---|---|---|
-| 0.6B | 1 | 128 | **13891** / 8487 / 7991 | **345** / 328 / 277 | **0.38** / 0.41 / 0.48 |
-| 0.6B | 1 | 1024 | **14703** / 13946 / 9631 | **297** / 270 / 227 | **0.50** / 0.55 / 0.67 |
-| 0.6B | 8 | 128 | 15731 / **16243** / 11462 | **1843** / 1627 / 1464 | **0.61** / 0.70 / 0.79 |
-| 0.6B | 8 | 1024 | **13322** / 13132 / 9739 | **791** / 771 / 705 | **1.83** / 1.96 / 2.29 |
-| 0.6B | 16 | 128 | 15460 / **15985** / 11415 | **2871** / 2260 / 1445 | **0.83** / 1.03 / 1.60 |
-| 0.6B | 16 | 1024 | 12290 / **12961** / 9590 | **948** / 862 / 611 | **3.22** / 3.63 / 5.14 |
-| 4B | 1 | 128 | **2231** / 1575 / 1620 | **61.8** / 61.3 / 55.9 | **2.11** / 2.18 / 2.37 |
-| 4B | 1 | 1024 | 2221 / **2268** / 1656 | **58.0** / 57.3 / 52.7 | **2.65** / 2.70 / 3.05 |
-| 4B | 8 | 128 | 2215 / **2484** / 1761 | **365** / 364 / 321 | **3.22** / 3.24 / 3.77 |
-| 4B | 8 | 1024 | **2162** / 1921 / 1639 | **282** / 271 / 246 | **7.20** / 8.05 / 9.16 |
-| 4B | 16 | 128 | 2250 / **2320** / 1776 | **729** / 640 / 392 | **3.66** / 4.08 / 6.38 |
-| 4B | 16 | 1024 | **2114** / 1863 / 1644 | **424** / 366 / 265 | **11.96** / 14.39 / 17.69 |
+| 0.6B | 1 | 128 | **14074** / 8488 / 7991 | **346** / 331 / 277 | **0.38** / 0.40 / 0.48 |
+| 0.6B | 1 | 1024 | **14793** / 14025 / 9631 | **299** / 272 / 227 | **0.49** / 0.55 / 0.67 |
+| 0.6B | 8 | 128 | **17496** / 16333 / 11462 | **1880** / 1641 / 1464 | **0.60** / 0.69 / 0.79 |
+| 0.6B | 8 | 1024 | **13335** / 13043 / 9739 | **798** / 772 / 705 | **1.82** / 1.96 / 2.29 |
+| 0.6B | 16 | 128 | 15792 / **16090** / 11415 | **2899** / 2276 / 1445 | **0.82** / 1.03 / 1.60 |
+| 0.6B | 16 | 1024 | 12279 / **13147** / 9590 | **958** / 863 / 611 | **3.21** / 3.62 / 5.14 |
+| 4B | 1 | 128 | **2229** / 1587 / 1620 | **62.6** / 62.2 / 55.9 | **2.08** / 2.15 / 2.37 |
+| 4B | 1 | 1024 | 2192 / **2263** / 1656 | **58.7** / 58.5 / 52.7 | **2.63** / 2.65 / 3.05 |
+| 4B | 8 | 128 | 2323 / **2487** / 1761 | **384** / 383 / 321 | **3.09** / 3.09 / 3.77 |
+| 4B | 8 | 1024 | **2157** / 1896 / 1639 | **280** / 268 / 246 | **7.22** / 8.15 / 9.16 |
+| 4B | 16 | 128 | 2248 / **2313** / 1776 | **720** / 628 / 392 | **3.69** / 4.14 / 6.38 |
+| 4B | 16 | 1024 | **2108** / 1900 / 1644 | **417** / 363 / 265 | **12.06** / 14.26 / 17.69 |
 
 Ulmium has the lowest total in every row, but for the 4B model its lead over mlx-lm is only
-1 to 3% at batch 1 and at batch 8 with short prompts. mlx-lm reads prompts faster in six
-rows, by 2 to 12%. A likely reason is that it reads up to 2048 prompt tokens in one pass,
-while Ulmium's default is 512.
+0 to 3% at batch 1 and at batch 8 with short prompts, and two of those three rows are close
+enough to call a tie. mlx-lm reads prompts faster in five rows, by 2 to 7%.
+
+MLX 0.33.0 also has an 8-bit path for prompts, which is off unless
+`MLX_ENABLE_INT8_QMM=1` is set. It was off here.
 
 ## Embeddings
 
