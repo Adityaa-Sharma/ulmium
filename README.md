@@ -17,6 +17,9 @@ embedding models from 4-bit and 8-bit MLX checkpoints.
   Prompt and decode tokens run together without padding.
 - **Paged KV cache.** KV memory is split into 32-token blocks. Requests that start
   with the same text share blocks, so a repeated system prompt is computed once.
+- **8-bit prompt math.** On chips with neural accelerators, prompts to 4-bit models are
+  read with activations rounded to 8 bits. The weights stay exact. In our tests this made
+  perplexity 0.1% worse. `--no-int8` turns it off.
 - **No waiting between steps.** The GPU passes each sampled token straight to the
   next step, which is already queued.
 - **No copying of weights.** The GPU reads the safetensors file from mapped memory.

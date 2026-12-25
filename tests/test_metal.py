@@ -25,6 +25,13 @@ def from_bfloat(a):
     return (a.astype(np.uint32) << 16).view(np.float32)
 
 
+def to_int8(x):
+    """Rounds every group of 64 values to 127 steps either side of zero."""
+    groups = x.reshape(len(x), -1, 64)
+    step = np.abs(groups).max(-1, keepdims=True) / 127
+    return (np.rint(groups / np.where(step > 0, step, 1)) * step).reshape(x.shape)
+
+
 class Checkpoint:
     """Writes a random checkpoint and keeps the dequantized weights."""
 
@@ -121,11 +128,12 @@ class Checkpoint:
         text = json.dumps(header).encode()
         path.write_bytes(len(text).to_bytes(8, "little") + text + data)
 
-    def forward(self, tokens):
+    def forward(self, tokens, rounded=None):
         w = self.w
-        return self.hidden(tokens) @ w.get("lm_head", w["model.embed_tokens"]).T
+        return self.hidden(tokens, rounded) @ w.get("lm_head", w["model.embed_tokens"]).T
 
-    def hidden(self, tokens):
+    def hidden(self, tokens, rounded=None):
+        """rounded marks the tokens whose activations the engine rounds to 8 bits."""
         w, n, heads, kv_heads = self.w, len(tokens), self.heads, self.kv_heads
 
         def norm(x, weight):
@@ -138,13 +146,18 @@ class Checkpoint:
             a, b = x[..., : HEAD_DIM // 2], x[..., HEAD_DIM // 2 :]
             return np.concatenate([a * cos - b * sin, a * sin + b * cos], -1)
 
+        def linear(x, name):
+            if rounded is not None:
+                x = np.where(np.asarray(rounded)[:, None], to_int8(x), x)
+            return x @ w[name].T
+
         h = w["model.embed_tokens"][tokens]
         for i in range(LAYERS):
             p = f"model.layers.{i}."
             x = norm(h, w[p + "input_layernorm"])
-            q = (x @ w[p + "self_attn.q_proj"].T).reshape(n, heads, HEAD_DIM)
-            k = (x @ w[p + "self_attn.k_proj"].T).reshape(n, kv_heads, HEAD_DIM)
-            v = (x @ w[p + "self_attn.v_proj"].T).reshape(n, kv_heads, HEAD_DIM)
+            q = linear(x, p + "self_attn.q_proj").reshape(n, heads, HEAD_DIM)
+            k = linear(x, p + "self_attn.k_proj").reshape(n, kv_heads, HEAD_DIM)
+            v = linear(x, p + "self_attn.v_proj").reshape(n, kv_heads, HEAD_DIM)
             if self.qk_norm:
                 q = norm(q, w[p + "self_attn.q_norm"])
                 k = norm(k, w[p + "self_attn.k_norm"])
@@ -155,10 +168,10 @@ class Checkpoint:
             score = np.exp(score - score.max(-1, keepdims=True))
             score /= score.sum(-1, keepdims=True)
             a = np.einsum("hij,jhd->ihd", score, v).reshape(n, -1)
-            h = h + a @ w[p + "self_attn.o_proj"].T
+            h = h + linear(a, p + "self_attn.o_proj")
             x = norm(h, w[p + "post_attention_layernorm"])
-            g, u = x @ w[p + "mlp.gate_proj"].T, x @ w[p + "mlp.up_proj"].T
-            h = h + (g / (1 + np.exp(-g)) * u) @ w[p + "mlp.down_proj"].T
+            g, u = linear(x, p + "mlp.gate_proj"), linear(x, p + "mlp.up_proj")
+            h = h + linear(g / (1 + np.exp(-g)) * u, p + "mlp.down_proj")
         return norm(h, w["model.norm"])
 
 
@@ -177,27 +190,82 @@ CASES = {
 }
 
 
-@pytest.fixture(params=[True, False], ids=["tensor", "simd"])
-def tensor(request):
-    """Runs a test on the neural accelerators and on the path for older GPUs."""
-    return request.param
+@pytest.fixture(params=["int8", "tensor", "simd"])
+def path(request):
+    """Runs a test on the neural accelerators, with activations rounded to 8 bits in
+    large steps and without, and on the path for older GPUs."""
+    return {"tensor": request.param != "simd", "int8": request.param == "int8"}
+
+
+def rounded(model, n):
+    """Which rows of a step with n tokens the engine rounds to 8 bits, if any."""
+    return np.arange(n) < n // 64 * 64 if model.uses_int8 else None
 
 
 @pytest.fixture(params=CASES.values(), ids=CASES.keys())
-def loaded(request, tmp_path, tensor):
+def loaded(request, tmp_path, path):
     checkpoint = Checkpoint(tmp_path, *request.param)
-    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05, tensor=tensor)
-    if tensor and not model.has_accelerators:
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05, **path)
+    if path["tensor"] and not model.has_accelerators:
         model.close()
         pytest.skip("this GPU or macOS version has no neural accelerators")
-    assert model.uses_tensor == tensor, "the neural accelerator kernels did not build"
+    assert model.uses_tensor == path["tensor"], "the neural accelerator kernels did not build"
+    fits = checkpoint.bits == 4 and checkpoint.group == 64
+    assert model.uses_int8 == (path["int8"] and fits), "the 8-bit kernels are off"
     yield checkpoint, model
     model.close()
 
 
-def close(got, want):
-    error = np.abs(got - want).max() / np.abs(want).max()
-    assert error < 0.03, f"relative error {error:.4f}"
+def distance(got, want):
+    return np.abs(got - want).max() / np.abs(want).max()
+
+
+def close(got, want, near=None):
+    """near is the reference with 8-bit activations. Values halfway between two integers
+    may round either way, so it cannot be matched closely. But the engine must not be much
+    further from the exact reference than it is. test_multiply compares the rounding itself.
+    """
+    allowed = 0.03 if near is None else 0.03 + 2 * distance(near, want)
+    error = distance(got, want)
+    assert error < allowed, f"relative error {error:.4f}, allowed {allowed:.4f}"
+
+
+MATRICES = {
+    **{a: f"self_attn.{a}_proj" for a in "qkvo"},
+    **{a: f"mlp.{a}_proj" for a in ("gate", "up", "down")},
+}
+
+
+@pytest.mark.parametrize("n", [1, 5, 16, 32, 63, 64, 65, 100, 128])
+def test_multiply(loaded, n):
+    """Every matrix on its own. The input is the same to the last bit, so 8-bit rounding
+    must match the reference, which keeps the sum of every group exact like the engine."""
+    checkpoint, model = loaded
+    rng = np.random.default_rng(n)
+    for name, full in MATRICES.items():
+        w = checkpoint.w[f"model.layers.0.{full}"]
+        x = rng.normal(size=(n, w.shape[1])) * rng.choice([0.01, 1, 30], (n, w.shape[1]))
+        x[0, :64] = 0
+        stored, x = checkpoint.small(x.astype(np.float32))
+        y = np.zeros((n, len(w)), np.uint16)
+        model._check(
+            model._lib.ulm_multiply(
+                model._handle, name.encode(), stored.tobytes(), n, y.ctypes.data
+            )
+        )
+        got = from_bfloat(y) if checkpoint.kind == "BF16" else y.view(np.float16)
+        want = x @ w.T
+        rows = rounded(model, n)
+        if rows is not None and rows.any():
+            # The rounding error only meets the part of a weight above the 8th level.
+            raw = checkpoint.raw[f"model.layers.0.{full}.scales"][1]
+            scales = from_bfloat(raw) if checkpoint.kind == "BF16" else raw.astype(np.float32)
+            biases = checkpoint.raw[f"model.layers.0.{full}.biases"][1]
+            biases = from_bfloat(biases) if checkpoint.kind == "BF16" else biases.astype(float)
+            middle = np.repeat(biases + 8 * scales, 64, axis=1)
+            want = want + ((to_int8(x) - x) * rows[:, None]) @ (w - middle).T
+        error = np.abs(got - want).max(1) / np.abs(want).max(1)
+        assert error.max() < 0.01, f"{name}: relative error {error.max():.4f}"
 
 
 def table(model, *blocks):
@@ -212,6 +280,8 @@ def test_logits(loaded, chunk):
     checkpoint, model = loaded
     tokens = np.random.default_rng(1).integers(0, VOCAB, 100)
     want = checkpoint.forward(tokens)
+    masks = [rounded(model, len(tokens[i : i + chunk])) for i in range(0, 100, chunk)]
+    near = None if masks[0] is None else checkpoint.forward(tokens, np.concatenate(masks))
     blocks = table(model, 5, 2, 9, 0)  # out of order on purpose
     for start in range(0, 100, chunk):
         part = tokens[start : start + chunk]
@@ -219,7 +289,7 @@ def test_logits(loaded, chunk):
         slot = model.submit(part, pos, np.zeros(len(part)), blocks, [len(part) - 1], [0], [0])
         out, _ = model.wait(slot, 1)
         got = model.logits(slot, 0)
-        close(got, want[pos[-1]])
+        close(got, want[pos[-1]], None if near is None else near[pos[-1]])
         assert out[0] == got.argmax()
 
 
@@ -241,17 +311,66 @@ def test_sequences_do_not_mix(loaded, lengths):
         [0] * 3,
     )
     model.wait(slot, 3)
+    mask = rounded(model, ends[-1])
     for i, prompt in enumerate(prompts):
-        close(model.logits(slot, i), checkpoint.forward(prompt)[-1])
+        part = slice(ends[i] - len(prompt), ends[i])
+        near = None if mask is None else checkpoint.forward(prompt, mask[part])[-1]
+        close(model.logits(slot, i), checkpoint.forward(prompt)[-1], near)
+
+
+@pytest.mark.parametrize("value", [0.0, 1e-38, np.inf, np.nan])
+def test_int8_extremes(tmp_path, value):
+    """Rounding neither divides by zero nor hides a value that is not finite."""
+    checkpoint = Checkpoint(tmp_path, 4, True, "BF16", True)
+    name = "model.layers.1.input_layernorm.weight"
+    weight = checkpoint.w[name[:-7]].copy()
+    weight[:64] = value
+    checkpoint.raw[name] = ("BF16", bfloat(weight))
+    checkpoint.w[name[:-7]] = weight
+    checkpoint.save(tmp_path / "model.safetensors")
+    model = Model(tmp_path, max_context=64, max_seqs=8, max_tokens=64, kv_gb=0.05)
+    if not model.has_accelerators:
+        model.close()
+        pytest.skip("this GPU or macOS version has no neural accelerators")
+    tokens = np.random.default_rng(5).integers(0, VOCAB, 64)
+    slot = model.submit(tokens, np.arange(64), np.zeros(64), table(model, 0, 1), [63], [0], [0])
+    model.wait(slot, 1)
+    got = model.logits(slot, 0)
+    if np.isfinite(value):
+        near = checkpoint.forward(tokens, rounded(model, 64))[-1]
+        close(got, checkpoint.forward(tokens)[-1], near)
+    else:
+        assert not np.isfinite(got).any()
+    model.close()
 
 
 def unit(v):
     return v / np.linalg.norm(v)
 
 
-def test_embeddings(loaded):
+def record_rounding(model, monkeypatch):
+    """Returns a dict that fills with the rounded rows of every sequence, by its tokens."""
+    submit, running, seen = model.submit, {}, {}
+
+    def spy(tokens, pos, seq, tables, *rest, **options):
+        mask = rounded(model, len(tokens))
+        for i, (token, at, s) in enumerate(zip(tokens, pos, seq)):
+            first = int(tables[int(s)][0])
+            if at == 0:
+                running[first] = ([], [])
+            running[first][0].append(int(token))
+            running[first][1].append(mask is not None and mask[i])
+            seen[tuple(running[first][0])] = list(running[first][1])
+        return submit(tokens, pos, seq, tables, *rest, **options)
+
+    monkeypatch.setattr(model, "submit", spy)
+    return seen
+
+
+def test_embeddings(loaded, monkeypatch):
     """Texts that share steps, or need several, and one that also generates."""
     checkpoint, model = loaded
+    seen = record_rounding(model, monkeypatch)
     rng = np.random.default_rng(4)
     prompts = [rng.integers(0, VOCAB, n).tolist() for n in (*range(1, 41), 100, 256)]
     requests = [Request(p, embed=DIM) for p in prompts]
@@ -262,7 +381,10 @@ def test_embeddings(loaded):
     while scheduler.busy:
         scheduler.step()
     for r in requests:
-        close(r.vector, unit(checkpoint.hidden(np.array(r.prompt))[-1]))
+        prompt, near = np.array(r.prompt), None
+        if model.uses_int8:
+            near = unit(checkpoint.hidden(prompt, seen[tuple(r.prompt)])[-1])
+        close(r.vector, unit(checkpoint.hidden(prompt)[-1]), near)
     alone = Request(prompts[20], 5)
     scheduler.add(alone)
     while scheduler.busy:
@@ -271,10 +393,10 @@ def test_embeddings(loaded):
     assert scheduler.pool.free == model.config.blocks
 
 
-def test_odd_vocabulary_can_only_embed(tmp_path, tensor):
+def test_odd_vocabulary_can_only_embed(tmp_path, path):
     """Qwen3-Embedding has 151669 tokens, which the output kernels cannot handle."""
     checkpoint = Checkpoint(tmp_path, 4, True, "BF16", True, vocab=VOCAB + 5)
-    model = Model(tmp_path, max_context=64, max_seqs=8, max_tokens=64, kv_gb=0.05, tensor=tensor)
+    model = Model(tmp_path, max_context=64, max_seqs=8, max_tokens=64, kv_gb=0.05, **path)
     prompt = [VOCAB + 4, 3, 7]
     scheduler = Scheduler(model)
     with pytest.raises(ValueError, match="only makes embeddings"):

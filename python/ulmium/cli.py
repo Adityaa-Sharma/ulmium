@@ -119,6 +119,12 @@ def main():
             help="prompts get half of this while other requests generate",
         )
         p.add_argument("--kv-gb", type=float, help="KV cache size (default: chosen from memory)")
+        p.add_argument(
+            "--no-int8",
+            dest="int8",
+            action="store_false",
+            help="read prompts with 16-bit instead of 8-bit activations: slower, a little more exact",
+        )
         return p
 
     p = command("serve", serve, "start an OpenAI-compatible server")
@@ -147,6 +153,7 @@ def main():
             max_seqs=args.max_seqs,
             max_tokens=args.max_tokens_per_step,
             kv_gb=args.kv_gb,
+            int8=args.int8,
         )
     except EngineError as error:
         sys.exit(f"error: {error}")

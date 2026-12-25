@@ -17,7 +17,7 @@ class Config(C.Structure):
         (name, C.c_int32)
         for name in (
             "vocab dim hidden layers heads kv_heads head_dim bits group qk_norm bfloat "
-            "block_tokens blocks max_blocks max_tokens max_outputs tensor"
+            "block_tokens blocks max_blocks max_tokens max_outputs tensor int8"
         ).split()
     ] + [("eps", C.c_float)]
 
@@ -43,7 +43,9 @@ def _library():
         ("ulm_wait", i, [p, i, p, C.POINTER(C.c_double)]),
         ("ulm_logits", p, [p, i]),
         ("ulm_hidden", p, [p, i]),
+        ("ulm_multiply", i, [p, s, p, i, p]),
         ("ulm_uses_tensor", i, [p]),
+        ("ulm_uses_int8", i, [p]),
         ("ulm_has_accelerators", i, [p]),
         ("ulm_device_name", s, [p]),
         ("ulm_memory_budget", C.c_uint64, []),
@@ -91,8 +93,13 @@ class Model:
         max_tokens: int = 1024,
         kv_gb: float | None = None,
         tensor: bool = True,
+        int8: bool = True,
     ):
-        """tensor=False keeps to the kernels for GPUs without neural accelerators."""
+        """tensor=False keeps to the kernels for GPUs without neural accelerators.
+
+        int8 rounds activations to 8 bits in steps of 64 tokens or more, which only the
+        accelerators can do. Prompts are read faster, with slightly different results.
+        """
         self._handle = None
         path = Path(path)
         cfg = json.loads((path / "config.json").read_text())
@@ -150,6 +157,8 @@ class Model:
         if kv_gb is None:
             # Weights, KV and scratch must share the GPU budget with everything else.
             weights = sum(f.stat().st_size for f in files)
+            if tensor and int8 and bits == 4 and group == 64:
+                weights += weights // 8  # tables for the 8-bit product
             kv_bytes = max(0, lib.ulm_memory_budget() * 0.6 - weights)
             kv_bytes = min(kv_bytes, 4 * 2**30, block_bytes * max_blocks * max_seqs)
         else:
@@ -179,6 +188,7 @@ class Model:
             max_tokens=max_tokens,
             max_outputs=max_seqs,
             tensor=tensor,
+            int8=int8,
             eps=cfg["rms_norm_eps"],
         )
         source = (HERE / "kernels.metal").read_bytes()
@@ -196,6 +206,7 @@ class Model:
         self._check(lib.ulm_finalize(self._handle))
         self.device = lib.ulm_device_name(self._handle).decode()
         self.uses_tensor = bool(lib.ulm_uses_tensor(self._handle))
+        self.uses_int8 = bool(lib.ulm_uses_int8(self._handle))
         self.has_accelerators = bool(lib.ulm_has_accelerators(self._handle))
 
     @staticmethod
