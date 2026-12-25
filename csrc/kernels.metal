@@ -6,6 +6,7 @@
 //   BITS     weight bits (4 or 8)
 //   GROUP    weights per quantization group
 //   DIM, HEADS, KV_HEADS, HEAD_DIM, VOCAB, QK_NORM, EPS
+//   SHARE    query heads per attention threadgroup, which read one KV head
 //   BLOCK    tokens per KV block
 //   MAX_BLOCKS  entries per sequence in the block table
 //   TENSOR   whether to build the kernels that use the GPU's neural accelerators
@@ -343,63 +344,218 @@ kernel void kv_write(device const T* k [[buffer(0)]],
   }
 }
 
-// One threadgroup per (token, head). Each of the 16 simdgroups takes every 16th
-// key and keeps a running softmax, and the partial results are merged at the end.
-// A token attends to positions 0..pos of its own sequence, so no mask is needed.
-constant constexpr int SGS = 16;
+// Normalizes, rotates and scales the queries once, for either kernel below.
+kernel void rotate(device const T* q [[buffer(0)]],
+                   device const T* norm [[buffer(1)]],
+                   device const float* inv_freq [[buffer(2)]],
+                   device const int* pos [[buffer(3)]],
+                   device T* out [[buffer(4)]],
+                   uint2 tg [[threadgroup_position_in_grid]],
+                   uint lane [[thread_index_in_simdgroup]]) {
+  const int src = (tg.y * HEADS + tg.x) * HEAD_DIM;
+  float r[PER];
+  head_vector(q + src, norm, inv_freq, float(pos[tg.y]), lane, r);
+  for (int i = 0; i < PER; i++) out[src + lane * PER + i] = T(r[i] * rsqrt(float(HEAD_DIM)));
+}
+
+// Attention for single tokens. SHARE query heads that read the same KV head make
+// one threadgroup, so each key and value is read once for all of them. Simdgroup
+// i of n takes every n-th key and keeps a running softmax per query, and the
+// partial results are merged at the end. A token attends to positions 0..pos of
+// its own sequence, so no mask is needed.
 kernel void attention(device const T* q [[buffer(0)]],
-                      device const T* norm [[buffer(1)]],
-                      device const float* inv_freq [[buffer(2)]],
-                      device const int* pos [[buffer(3)]],
-                      device const int* seq [[buffer(4)]],
-                      device const int* tables [[buffer(5)]],
-                      device const T* kc [[buffer(6)]],
-                      device const T* vc [[buffer(7)]],
-                      device T* out [[buffer(8)]],
+                      device const int* tokens [[buffer(1)]],
+                      device const int* pos [[buffer(2)]],
+                      device const int* seq [[buffer(3)]],
+                      device const int* tables [[buffer(4)]],
+                      device const T* kc [[buffer(5)]],
+                      device const T* vc [[buffer(6)]],
+                      device T* out [[buffer(7)]],
                       uint2 tg [[threadgroup_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]],
                       uint sg [[simdgroup_index_in_threadgroup]],
+                      uint sgs [[simdgroups_per_threadgroup]],
                       uint lane [[thread_index_in_simdgroup]],
                       threadgroup float* outs [[threadgroup(0)]],
                       threadgroup float2* stats [[threadgroup(1)]]) {
-  const int src = (tg.y * HEADS + tg.x) * HEAD_DIM;
-  const int p = pos[tg.y];
-  const int kv_head = tg.x / (HEADS / KV_HEADS);
-  device const int* table = tables + seq[tg.y] * MAX_BLOCKS;
-  float qv[PER], acc[PER];
-  head_vector(q + src, norm, inv_freq, float(p), lane, qv);
-  const float scale = rsqrt(float(HEAD_DIM));
-  for (int i = 0; i < PER; i++) {
-    qv[i] *= scale;
-    acc[i] = 0;
-  }
-  float best = LOWEST, total = 0;
-  for (int j = sg; j <= p; j += SGS) {
-    const ulong at = kv_offset(table, j, kv_head) + lane * PER;
-    float s = 0;
-    for (int i = 0; i < PER; i++) s += qv[i] * float(kc[at + i]);
-    s = simd_sum(s);
-    const float top = max(best, s);
-    const float keep = exp(best - top), add = exp(s - top);
-    best = top;
-    total = total * keep + add;
-    for (int i = 0; i < PER; i++) acc[i] = acc[i] * keep + add * float(vc[at + i]);
-  }
-  for (int i = 0; i < PER; i++) outs[sg * HEAD_DIM + lane * PER + i] = acc[i];
-  if (lane == 0) stats[sg] = float2(best, total);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (tid < HEAD_DIM) {
-    float top = LOWEST;
-    for (int s = 0; s < SGS; s++) top = max(top, stats[s].x);
-    float sum = 0, v = 0;
-    for (int s = 0; s < SGS; s++) {
-      const float f = exp(stats[s].x - top);
-      sum += f * stats[s].y;
-      v += f * outs[s * HEAD_DIM + tid];
+  const int tok = tokens[tg.y];
+  const int src = (tok * HEADS + tg.x * SHARE) * HEAD_DIM;
+  const int kv_head = tg.x * SHARE / (HEADS / KV_HEADS);
+  const int p = pos[tok];
+  device const int* table = tables + seq[tok] * MAX_BLOCKS;
+  float qv[SHARE][PER], acc[SHARE][PER], best[SHARE], total[SHARE];
+  for (int r = 0; r < SHARE; r++) {
+    best[r] = LOWEST;
+    total[r] = 0;
+    for (int i = 0; i < PER; i++) {
+      qv[r][i] = q[src + r * HEAD_DIM + lane * PER + i];
+      acc[r][i] = 0;
     }
-    out[src + tid] = T(v / sum);
+  }
+  for (int j = sg; j <= p; j += sgs) {
+    const ulong at = kv_offset(table, j, kv_head) + lane * PER;
+    float k[PER], v[PER];
+    for (int i = 0; i < PER; i++) {
+      k[i] = kc[at + i];
+      v[i] = vc[at + i];
+    }
+#pragma clang loop unroll(full)
+    for (int r = 0; r < SHARE; r++) {
+      float s = 0;
+      for (int i = 0; i < PER; i++) s += qv[r][i] * k[i];
+      s = simd_sum(s);
+      const float top = max(best[r], s);
+      const float keep = exp(best[r] - top), add = exp(s - top);
+      best[r] = top;
+      total[r] = total[r] * keep + add;
+      for (int i = 0; i < PER; i++) acc[r][i] = acc[r][i] * keep + add * v[i];
+    }
+  }
+  for (int r = 0; r < SHARE; r++) {
+    for (int i = 0; i < PER; i++) outs[(sg * SHARE + r) * HEAD_DIM + lane * PER + i] = acc[r][i];
+    if (lane == 0) stats[sg * SHARE + r] = float2(best[r], total[r]);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (int e = tid; e < SHARE * HEAD_DIM; e += sgs * 32) {
+    const int r = e / HEAD_DIM;
+    float top = LOWEST;
+    for (uint s = 0; s < sgs; s++) top = max(top, stats[s * SHARE + r].x);
+    float sum = 0, v = 0;
+    for (uint s = 0; s < sgs; s++) {
+      const float f = exp(stats[s * SHARE + r].x - top);
+      sum += f * stats[s * SHARE + r].y;
+      v += f * outs[s * SHARE * HEAD_DIM + e];
+    }
+    out[src + e] = T(v / sum);
   }
 }
+
+#if TENSOR
+// Attention for a run of up to 32 consecutive tokens of one sequence, on the neural
+// accelerators. A threadgroup is one head and two simdgroups of 16 tokens. For each
+// KV block, scores = Q x K^T, softmax weights in registers, then acc += weights x V.
+//
+// Weights are relative to a reference score per token, the largest of the first
+// block. Rescaling what is already summed is slow, so the reference moves only when
+// a later score passes it by MARGIN, which keeps exp() well within half's range.
+constant constexpr float MARGIN = 8;
+kernel void prompt_attention(device T* q [[buffer(0)]],
+                             device const int2* runs [[buffer(1)]],  // first token, count
+                             device const int* pos [[buffer(2)]],
+                             device const int* seq [[buffer(3)]],
+                             device const int* tables [[buffer(4)]],
+                             device T* kc [[buffer(5)]],
+                             device T* vc [[buffer(6)]],
+                             device T* out [[buffer(7)]],
+                             uint2 tg [[threadgroup_position_in_grid]],
+                             uint sg [[simdgroup_index_in_threadgroup]],
+                             threadgroup float* row_shared [[threadgroup(0)]],
+                             threadgroup T* weight_shared [[threadgroup(1)]]) {
+  using namespace mpp::tensor_ops;
+  constexpr int ROWS = 16, STRIDE = HEADS * HEAD_DIM;
+  const int tok = runs[tg.y].x + sg * ROWS;
+  const int count = min(runs[tg.y].y - int(sg) * ROWS, ROWS);
+  if (count <= 0) return;
+  const int src = (tok * HEADS + tg.x) * HEAD_DIM;
+  const int kv_head = tg.x / (HEADS / KV_HEADS);
+  const int p0 = pos[tok];
+  const int blocks = (p0 + count - 1) / BLOCK + 1;
+  const int open = (p0 + 1) / BLOCK;  // blocks before this one are visible to every row
+  device const int* table = tables + seq[tok] * MAX_BLOCKS;
+  threadgroup float* rows = row_shared + sg * ROWS;
+  threadgroup T* spill = weight_shared + sg * ROWS * BLOCK;
+
+  using Q = tensor<device T, extents<int, HEAD_DIM, ROWS>, tensor_inline>;
+  using KV = tensor<device T, extents<int, HEAD_DIM, BLOCK>, tensor_inline>;
+  using W = tensor<threadgroup T, extents<int, BLOCK, ROWS>, tensor_inline>;
+  constexpr auto score_shape = matmul2d_descriptor(ROWS, BLOCK, HEAD_DIM, false, true);
+  constexpr auto value_shape =
+      matmul2d_descriptor(ROWS, HEAD_DIM, BLOCK, false, false, false,
+                          matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<score_shape, execution_simdgroup> score;
+  matmul2d<value_shape, execution_simdgroup> mix;
+  auto acc = mix.template get_destination_cooperative_tensor<W, KV, float>();
+  auto s = score.template get_destination_cooperative_tensor<Q, KV, float>();
+  auto total = s;
+  auto weights = score.template get_destination_cooperative_tensor<Q, KV, T>();
+  auto ref = score.template get_row_reduction_destination_cooperative_tensor<Q, KV, float>();
+#pragma clang loop unroll(full)
+  for (ushort i = 0; i < acc.get_capacity(); i++) acc[i] = 0;
+#pragma clang loop unroll(full)
+  for (ushort i = 0; i < total.get_capacity(); i++) total[i] = 0;
+  // Whether the weights can go straight from one product to the next in registers.
+  const bool direct = mix.template is_compatible_as_left_input<T, T, float>(weights);
+
+  // Queries are padded, so rows past the run are safe to read. They are not stored.
+  Q qs(q + src, extents<int, HEAD_DIM, ROWS>(), array<int, 2>{1, STRIDE});
+  for (int b = 0; b < blocks; b++) {
+    const ulong at = (ulong(table[b]) * KV_HEADS + kv_head) * BLOCK * HEAD_DIM;
+    KV ks(kc + at, extents<int, HEAD_DIM, BLOCK>(), array<int, 2>{1, HEAD_DIM});
+    KV vs(vc + at, extents<int, HEAD_DIM, BLOCK>(), array<int, 2>{1, HEAD_DIM});
+    score.run(qs, ks, s);
+    if (b >= open) {
+#pragma clang loop unroll(full)
+      for (ushort i = 0; i < s.get_capacity(); i++) {
+        auto at = s.get_multidimensional_index(i);
+        if (b * BLOCK + at[0] > p0 + at[1]) s[i] = LOWEST;
+      }
+    }
+    if (b == 0) {
+      reduce_rows(s, ref, reduction_operation::max, LOWEST);
+    } else {
+      float over = LOWEST;
+#pragma clang loop unroll(full)
+      for (auto it = s.begin(); it != s.end(); it++) over = max(over, *it - *ref.map_iterator(it));
+      if (simd_any(over > MARGIN)) {
+        auto top = ref;
+        reduce_rows(s, top, reduction_operation::max, LOWEST);
+#pragma clang loop unroll(full)
+        for (ushort i = 0; i < top.get_capacity(); i++) {
+          if (!top.is_valid_element(i)) continue;
+          top[i] = max(top[i], ref[i]);
+          rows[top.get_multidimensional_index(i)[0]] = exp(ref[i] - top[i]);
+        }
+        ref = top;
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+        for (ushort i = 0; i < acc.get_capacity(); i++)
+          acc[i] *= rows[acc.get_multidimensional_index(i)[1]];
+#pragma clang loop unroll(full)
+        for (ushort i = 0; i < total.get_capacity(); i++)
+          total[i] *= rows[total.get_multidimensional_index(i)[1]];
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+      }
+    }
+#pragma clang loop unroll(full)
+    for (auto it = s.begin(); it != s.end(); it++) *it = exp(*it - *ref.map_iterator(it));
+#pragma clang loop unroll(full)
+    for (ushort i = 0; i < s.get_capacity(); i++) {
+      weights[i] = T(s[i]);
+      total[i] += float(weights[i]);
+    }
+    if (direct) {
+      auto left = mix.template get_left_input_cooperative_tensor<T, T, float>(weights);
+      mix.run(left, vs, acc);
+    } else {
+      W left(spill, extents<int, BLOCK, ROWS>(), array<int, 2>{1, BLOCK});
+      weights.store(left);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      mix.run(left, vs, acc);
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  }
+  auto sum = ref;
+  reduce_rows(total, sum, reduction_operation::sum, 0.0f);
+  for (ushort i = 0; i < sum.get_capacity(); i++)
+    if (sum.is_valid_element(i)) rows[sum.get_multidimensional_index(i)[0]] = 1.0f / sum[i];
+  simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+  for (ushort i = 0; i < acc.get_capacity(); i++) {
+    auto at = acc.get_multidimensional_index(i);
+    if (at[1] < count) out[src + at[1] * STRIDE + at[0]] = T(acc[i] * rows[at[1]]);
+  }
+}
+#endif
 
 // ---------------------------------------------------------------- output
 

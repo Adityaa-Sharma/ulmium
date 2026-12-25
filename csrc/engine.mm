@@ -54,12 +54,15 @@ struct Layer {
 struct Slot {
   id<MTLBuffer> tokens, pos, seq, tables, out_rows, samples, out, logits;
   id<MTLCommandBuffer> commands = nil;
-  int n_out = 0;
+  id<MTLBuffer> singles, runs;  // how attention splits the step
+  int n_out = 0, n_singles = 0, n_runs = 0;
 };
 
 // From this many tokens, tiling beats one matrix-vector product per token.
 constexpr int kTensorThreshold = 5;
 constexpr int kMatrixThreshold = 15;
+// Attention takes this many consecutive tokens of a sequence as one tile.
+constexpr int kRun = 32, kMinRun = 8;
 
 // Tiles may touch rows past the last token, so per-token buffers are padded.
 constexpr uint64_t padded(uint64_t rows) { return (rows + 31) / 32 * 32; }
@@ -76,12 +79,15 @@ struct mv_engine {
   std::vector<File> files;
   std::map<std::string, Span> tensors;
   std::map<std::string, id<MTLComputePipelineState>> pipelines;
-  id<MTLComputePipelineState> embed, norm, add_norm, swiglu, kv_write, attention, gather, sample;
+  id<MTLComputePipelineState> embed, norm, add_norm, swiglu, kv_write, rotate, attention,
+      prompt_attention, gather, sample;
   std::vector<Layer> layers;
   Linear embedding, head;
   Span final_norm;
-  id<MTLBuffer> inv_freq, h, x, q, k, v, a, d, gate, up, last, sums;
-  bool tensor = false;
+  id<MTLBuffer> inv_freq, h, x, q, rotated, k, v, a, d, gate, up, last, sums;
+  bool tensor = false, has_accelerators = false;
+  int share = 1;           // query heads per attention threadgroup
+  int attention_sgs = 16;  // simdgroups per attention threadgroup
   Slot slots[MV_SLOTS];
   int next_slot = 0;
   int previous_slot = 0;
@@ -231,6 +237,34 @@ void encode_norm(mv_engine* m, Encoder e, const Span& weight, bool add, int n) {
   [e dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
 
+void encode_attention(mv_engine* m, Encoder e, const Layer& l, const Slot& s) {
+  const mv_config& c = m->c;
+  bind(e, 0, m->rotated);
+  bind(e, 2, s.pos);
+  bind(e, 3, s.seq);
+  bind(e, 4, s.tables);
+  bind(e, 5, l.keys);
+  bind(e, 6, l.values);
+  bind(e, 7, m->a);
+  if (s.n_runs) {
+    [e setComputePipelineState:m->prompt_attention];
+    bind(e, 1, s.runs);
+    [e setThreadgroupMemoryLength:kRun * 4 atIndex:0];
+    [e setThreadgroupMemoryLength:kRun * c.block_tokens * 2 atIndex:1];
+    [e dispatchThreadgroups:MTLSizeMake(c.heads, s.n_runs, 1)
+        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+  }
+  if (s.n_singles) {
+    const int sgs = m->attention_sgs;
+    [e setComputePipelineState:m->attention];
+    bind(e, 1, s.singles);
+    [e setThreadgroupMemoryLength:sgs * m->share * c.head_dim * 4 atIndex:0];
+    [e setThreadgroupMemoryLength:(sgs * m->share * 8 + 15) / 16 * 16 atIndex:1];
+    [e dispatchThreadgroups:MTLSizeMake(c.heads / m->share, s.n_singles, 1)
+        threadsPerThreadgroup:MTLSizeMake(sgs * 32, 1, 1)];
+  }
+}
+
 void encode_step(mv_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int n) {
   const mv_config& c = m->c;
   [e setComputePipelineState:m->embed];
@@ -266,22 +300,16 @@ void encode_step(mv_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int n
     bind(e, 8, l.values);
     [e dispatchThreadgroups:MTLSizeMake(c.kv_heads, n, 1)
         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-    barrier(e);
-
-    [e setComputePipelineState:m->attention];
+    [e setComputePipelineState:m->rotate];
     bind(e, 0, m->q);
     bind(e, 1, c.qk_norm ? l.q_norm : l.attention_norm);
     bind(e, 2, m->inv_freq);
     bind(e, 3, s.pos);
-    bind(e, 4, s.seq);
-    bind(e, 5, s.tables);
-    bind(e, 6, l.keys);
-    bind(e, 7, l.values);
-    bind(e, 8, m->a);
-    [e setThreadgroupMemoryLength:16 * c.head_dim * 4 atIndex:0];
-    [e setThreadgroupMemoryLength:16 * 8 atIndex:1];
+    bind(e, 4, m->rotated);
     [e dispatchThreadgroups:MTLSizeMake(c.heads, n, 1)
-        threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    barrier(e);
+    encode_attention(m, e, l, s);
     barrier(e);
 
     if (encode_sums(m, e, l.o, m->a, n)) barrier(e);
@@ -340,6 +368,8 @@ uint64_t mv_memory_budget(void) {
 
 int mv_uses_tensor(mv_engine* m) { return m->tensor; }
 
+int mv_has_accelerators(mv_engine* m) { return m->has_accelerators; }
+
 const char* mv_device_name(mv_engine* m) { return m->device_name.c_str(); }
 
 mv_engine* mv_create(const mv_config* config, const char* source, const float* inv_freq) {
@@ -350,21 +380,25 @@ mv_engine* mv_create(const mv_config* config, const char* source, const float* i
       fail("no Metal device");
       return nullptr;
     }
+    // Sharing more than 4 would only cost registers and threadgroup memory.
+    int share = MIN(4, c.heads / c.kv_heads);
+    while (c.heads / c.kv_heads % share) share--;
     NSString* defines = [NSString
         stringWithFormat:@"#define T %s\n#define BITS %d\n#define GROUP %d\n#define DIM %d\n"
                           "#define HEADS %d\n#define KV_HEADS %d\n#define HEAD_DIM %d\n"
                           "#define VOCAB %d\n#define QK_NORM %d\n#define EPS %.9ef\n"
-                          "#define BLOCK %d\n#define MAX_BLOCKS %d\n#line 1\n%s",
+                          "#define SHARE %d\n#define BLOCK %d\n#define MAX_BLOCKS %d\n#line 1\n%s",
                          c.bfloat ? "bfloat" : "half", c.bits, c.group, c.dim, c.heads, c.kv_heads,
-                         c.head_dim, c.vocab, c.qk_norm, c.eps, c.block_tokens, c.max_blocks, source];
+                         c.head_dim, c.vocab, c.qk_norm, c.eps, share, c.block_tokens, c.max_blocks, source];
     // Our short macro names would break Apple's headers, so those come first.
     MTLCompileOptions* options = [MTLCompileOptions new];
     id<MTLLibrary> library = nil;
     NSError* error = nil;
-    bool tensor = false;
+    bool tensor = false, has_accelerators = false;
     if (@available(macOS 26.4, *)) {  // the first version with 4-bit tensors
-      if (c.tensor && [device supportsFamily:MTLGPUFamilyMetal4] &&
-          [device supportsFamily:(MTLGPUFamily)1010 /* Apple10 */]) {
+      has_accelerators = [device supportsFamily:MTLGPUFamilyMetal4] &&
+                         [device supportsFamily:(MTLGPUFamily)1010 /* Apple10 */];
+      if (c.tensor && has_accelerators) {
         options.languageVersion = MTLLanguageVersion4_0;
         library = [device
             newLibraryWithSource:[@"#include <metal_stdlib>\n#include <metal_tensor>\n"
@@ -372,7 +406,10 @@ mv_engine* mv_create(const mv_config* config, const char* source, const float* i
                                    "#define TENSOR 1\n" stringByAppendingString:defines]
                          options:options
                            error:&error];
-        tensor = library != nil;  // if not, the kernels below still work
+        tensor = library != nil;
+        if (!tensor)  // the older kernels still work, but nobody should miss this
+          fprintf(stderr, "ulmium: the neural accelerator kernels do not compile, "
+                          "using the slower ones: %s\n", describe(error).c_str());
       }
     }
     if (!library) {
@@ -394,12 +431,16 @@ mv_engine* mv_create(const mv_config* config, const char* source, const float* i
     m->queue = [device newCommandQueue];
     m->library = library;
     m->tensor = tensor;
+    m->has_accelerators = has_accelerators;
+    m->share = share;
     const uint64_t n = padded(c.max_tokens), seqs = padded(c.max_seqs), two = 2;
     m->inv_freq = m->allocate(c.head_dim / 2 * sizeof(float));
     m->h = m->allocate(n * c.dim * two);
     m->x = m->allocate(n * c.dim * two);
     m->d = m->allocate(n * c.dim * two);
     m->q = m->allocate(n * c.heads * c.head_dim * two);
+    // A run can start at any token, and its tile reads 32 rows.
+    m->rotated = m->allocate((n + kRun) * c.heads * c.head_dim * two);
     m->a = m->allocate(n * c.heads * c.head_dim * two);
     m->k = m->allocate(n * c.kv_heads * c.head_dim * two);
     m->v = m->allocate(n * c.kv_heads * c.head_dim * two);
@@ -412,6 +453,8 @@ mv_engine* mv_create(const mv_config* config, const char* source, const float* i
       s.tokens = m->allocate(n * 4);
       s.pos = m->allocate(n * 4);
       s.seq = m->allocate(n * 4);
+      s.singles = m->allocate(n * 4);
+      s.runs = m->allocate(n * 8);
       s.tables = m->allocate((uint64_t)c.max_seqs * c.max_blocks * 4);
       s.out_rows = m->allocate(c.max_seqs * 4);
       s.samples = m->allocate(c.max_seqs * sizeof(mv_sample));
@@ -538,14 +581,20 @@ int mv_finalize(mv_engine* m) {
     m->add_norm = m->pipeline("add_norm", 0, 0, true);
     m->swiglu = m->pipeline("swiglu");
     m->kv_write = m->pipeline("kv_write");
+    m->rotate = m->pipeline("rotate");
     m->attention = m->pipeline("attention");
+    if (m->tensor && !(m->prompt_attention = m->pipeline("prompt_attention"))) return -1;
     m->gather = m->pipeline("gather");
     m->sample = m->pipeline("sample");
-    if (!m->embed || !m->norm || !m->add_norm || !m->swiglu || !m->kv_write || !m->attention ||
-        !m->gather || !m->sample)
+    if (!m->embed || !m->norm || !m->add_norm || !m->swiglu || !m->kv_write || !m->rotate ||
+        !m->attention || !m->gather || !m->sample)
       return -1;
-    if (m->attention.maxTotalThreadsPerThreadgroup < 512)
-      return fail("the attention kernel needs 512 threads per threadgroup");
+    // As many simdgroups as the threadgroup memory and the kernel's registers allow.
+    const int memory = m->device.maxThreadgroupMemoryLength - 16;
+    const int fits = memory / (m->share * (c.head_dim * 4 + 8));
+    m->attention_sgs =
+        MIN(MIN(16, fits), (int)m->attention.maxTotalThreadsPerThreadgroup / 32);
+    if (m->attention_sgs < 1) return fail("the attention heads are too large for this GPU");
 
     // Keep weights and KV wired so that steps do not pay for residency.
     if (@available(macOS 15.0, *)) {
@@ -595,6 +644,20 @@ int mv_submit(mv_engine* m, int n, const int32_t* tokens, const int32_t* pos, co
     memcpy(s.out_rows.contents, out_rows, n_out * 4);
     memcpy(s.samples.contents, samples, n_out * sizeof(mv_sample));
     s.n_out = n_out;
+    // Stretches of consecutive tokens go to the prompt kernel, the rest one by one.
+    int* singles = (int*)s.singles.contents;
+    int* runs = (int*)s.runs.contents;
+    s.n_singles = s.n_runs = 0;
+    for (int i = 0, end; i < n; i = end) {
+      for (end = i + 1; end < n && end < i + kRun && seq[end] == seq[i] && pos[end] == pos[end - 1] + 1;)
+        end++;
+      if (m->prompt_attention && end - i >= kMinRun) {
+        runs[2 * s.n_runs] = i;
+        runs[2 * s.n_runs++ + 1] = end - i;
+      } else {
+        for (int t = i; t < end; t++) singles[s.n_singles++] = t;
+      }
+    }
 
     id<MTLCommandBuffer> commands = [m->queue commandBufferWithUnretainedReferences];
     Encoder e = [commands computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];

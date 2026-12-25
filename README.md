@@ -64,7 +64,6 @@ The Metal tests compare logits with a plain NumPy version of the model.
 
 ## Not done yet
 
-- A matrix attention kernel for long prompts
 - Embedding and reranking models
 - Mixture-of-experts models, Gemma, and GGUF files
 - Structured output and tool call parsing

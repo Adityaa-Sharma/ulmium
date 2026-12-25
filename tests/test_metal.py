@@ -1,17 +1,19 @@
 """Compares the Metal engine with a plain NumPy implementation on tiny random models."""
 
 import json
+import shutil
 import sys
 
 import numpy as np
 import pytest
 
+from ulmium import engine
 from ulmium.engine import Model, inverse_frequencies
 from ulmium.scheduler import Request, Scheduler
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="needs Metal")
 
-VOCAB, DIM, HIDDEN, LAYERS, HEADS, KV_HEADS, HEAD_DIM = 256, 128, 320, 2, 4, 2, 64
+VOCAB, DIM, HIDDEN, LAYERS, HEAD_DIM = 256, 128, 320, 2, 64
 
 
 def bfloat(a):
@@ -26,9 +28,12 @@ def from_bfloat(a):
 class Checkpoint:
     """Writes a random checkpoint and keeps the dequantized weights."""
 
-    def __init__(self, path, bits, qk_norm, kind, tied, group=64):
+    def __init__(
+        self, path, bits, qk_norm, kind, tied, group=64, heads=4, kv_heads=2, sharpness=1.0
+    ):
         self.rng = np.random.default_rng(bits)
         self.qk_norm, self.bits, self.group, self.kind = qk_norm, bits, group, kind
+        self.heads, self.kv_heads = heads, kv_heads
         self.w, self.raw = {}, {}
         self.linear("model.embed_tokens", VOCAB, DIM, 1.0)
         if not tied:
@@ -38,23 +43,23 @@ class Checkpoint:
             p = f"model.layers.{i}."
             self.vector(p + "input_layernorm", DIM)
             self.vector(p + "post_attention_layernorm", DIM)
-            self.linear(p + "self_attn.q_proj", HEADS * HEAD_DIM, DIM)
-            self.linear(p + "self_attn.k_proj", KV_HEADS * HEAD_DIM, DIM)
-            self.linear(p + "self_attn.v_proj", KV_HEADS * HEAD_DIM, DIM)
-            self.linear(p + "self_attn.o_proj", DIM, HEADS * HEAD_DIM)
+            self.linear(p + "self_attn.q_proj", heads * HEAD_DIM, DIM)
+            self.linear(p + "self_attn.k_proj", kv_heads * HEAD_DIM, DIM)
+            self.linear(p + "self_attn.v_proj", kv_heads * HEAD_DIM, DIM)
+            self.linear(p + "self_attn.o_proj", DIM, heads * HEAD_DIM)
             self.linear(p + "mlp.gate_proj", HIDDEN, DIM)
             self.linear(p + "mlp.up_proj", HIDDEN, DIM)
             self.linear(p + "mlp.down_proj", DIM, HIDDEN)
             if qk_norm:
-                self.vector(p + "self_attn.q_norm", HEAD_DIM)
+                self.vector(p + "self_attn.q_norm", HEAD_DIM, sharpness)
                 self.vector(p + "self_attn.k_norm", HEAD_DIM)
         self.cfg = {
             "model_type": "qwen3" if qk_norm else "llama",
             "hidden_size": DIM,
             "intermediate_size": HIDDEN,
             "num_hidden_layers": LAYERS,
-            "num_attention_heads": HEADS,
-            "num_key_value_heads": KV_HEADS,
+            "num_attention_heads": heads,
+            "num_key_value_heads": kv_heads,
             "head_dim": HEAD_DIM,
             "vocab_size": VOCAB,
             "rms_norm_eps": 1e-6,
@@ -73,8 +78,9 @@ class Checkpoint:
         stored = a.astype(np.float16)
         return stored, stored.astype(np.float32)
 
-    def vector(self, name, size):
-        stored, value = self.small(self.rng.uniform(0.5, 1.5, size).astype(np.float32))
+    def vector(self, name, size, gain=1.0):
+        values = gain * self.rng.uniform(0.5, 1.5, size)
+        stored, value = self.small(values.astype(np.float32))
         self.raw[name + ".weight"] = (self.kind, stored)
         self.w[name] = value
 
@@ -106,7 +112,7 @@ class Checkpoint:
         path.write_bytes(len(text).to_bytes(8, "little") + text + data)
 
     def forward(self, tokens):
-        w, n = self.w, len(tokens)
+        w, n, heads, kv_heads = self.w, len(tokens), self.heads, self.kv_heads
 
         def norm(x, weight):
             return x / np.sqrt((x**2).mean(-1, keepdims=True) + 1e-6) * weight
@@ -122,14 +128,14 @@ class Checkpoint:
         for i in range(LAYERS):
             p = f"model.layers.{i}."
             x = norm(h, w[p + "input_layernorm"])
-            q = (x @ w[p + "self_attn.q_proj"].T).reshape(n, HEADS, HEAD_DIM)
-            k = (x @ w[p + "self_attn.k_proj"].T).reshape(n, KV_HEADS, HEAD_DIM)
-            v = (x @ w[p + "self_attn.v_proj"].T).reshape(n, KV_HEADS, HEAD_DIM)
+            q = (x @ w[p + "self_attn.q_proj"].T).reshape(n, heads, HEAD_DIM)
+            k = (x @ w[p + "self_attn.k_proj"].T).reshape(n, kv_heads, HEAD_DIM)
+            v = (x @ w[p + "self_attn.v_proj"].T).reshape(n, kv_heads, HEAD_DIM)
             if self.qk_norm:
                 q = norm(q, w[p + "self_attn.q_norm"])
                 k = norm(k, w[p + "self_attn.k_norm"])
             q, k = rope(q), rope(k)
-            k, v = (np.repeat(a, HEADS // KV_HEADS, axis=1) for a in (k, v))
+            k, v = (np.repeat(a, heads // kv_heads, axis=1) for a in (k, v))
             score = np.einsum("ihd,jhd->hij", q, k) / np.sqrt(HEAD_DIM)
             score[:, np.triu(np.ones((n, n), bool), 1)] = -np.inf
             score = np.exp(score - score.max(-1, keepdims=True))
@@ -147,6 +153,13 @@ CASES = {
     "qwen3-8bit": (8, True, "BF16", True, 64),
     "llama-4bit-f16": (4, False, "F16", False, 64),
     "llama-4bit-group32": (4, False, "BF16", False, 32),
+    # Query heads per KV head: 1, 3 and 6. The last take two threadgroups per KV head.
+    "qwen3-4-4-heads": (4, True, "BF16", True, 64, 4, 4),
+    "qwen3-6-2-heads": (4, True, "BF16", True, 64, 6, 2),
+    "qwen3-12-2-heads": (4, True, "BF16", True, 64, 12, 2),
+    # Attention scores that rise far above those of the first KV block. Not in bfloat,
+    # which is too coarse for scores this large.
+    "qwen3-sharp-f16": (4, True, "F16", True, 64, 4, 2, 8.0),
 }
 
 
@@ -158,12 +171,12 @@ def tensor(request):
 
 @pytest.fixture(params=CASES.values(), ids=CASES.keys())
 def loaded(request, tmp_path, tensor):
-    bits, qk_norm, kind, tied, group = request.param
-    checkpoint = Checkpoint(tmp_path, bits, qk_norm, kind, tied, group)
+    checkpoint = Checkpoint(tmp_path, *request.param)
     model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05, tensor=tensor)
-    if tensor and not model.uses_tensor:
+    if tensor and not model.has_accelerators:
         model.close()
-        pytest.skip("this GPU has no neural accelerators")
+        pytest.skip("this GPU or macOS version has no neural accelerators")
+    assert model.uses_tensor == tensor, "the neural accelerator kernels did not build"
     yield checkpoint, model
     model.close()
 
@@ -196,11 +209,13 @@ def test_logits(loaded, chunk):
         assert out[0] == got.argmax()
 
 
-def test_sequences_do_not_mix(loaded):
+@pytest.mark.parametrize("lengths", [(3, 40, 17), (3, 99, 26)], ids=["short", "full"])
+def test_sequences_do_not_mix(loaded, lengths):
     checkpoint, model = loaded
     rng = np.random.default_rng(2)
-    prompts = [rng.integers(0, VOCAB, n) for n in (3, 40, 17)]
-    tables = np.concatenate([table(model, 4, 1), table(model, 7, 3), table(model, 0, 6)])
+    prompts = [rng.integers(0, VOCAB, n) for n in lengths]
+    blocks = [(4, 1), (7, 3, 10, 2), (0, 6)]
+    tables = np.concatenate([table(model, *b) for b in blocks])
     ends = np.cumsum([len(p) for p in prompts])
     slot = model.submit(
         np.concatenate(prompts),
@@ -269,3 +284,21 @@ def test_bad_step_is_refused(loaded):
     for tokens, pos, blocks in [([VOCAB], [0], [0]), ([0], [100000], [0]), ([0], [0], [10**6])]:
         with pytest.raises(RuntimeError):
             model.submit(tokens, pos, [0], table(model, *blocks), [0], [0], [0])
+
+
+def test_broken_accelerator_kernels_are_reported(tmp_path, monkeypatch, capfd):
+    """The engine falls back to the older kernels, but says so."""
+    Checkpoint(tmp_path, *CASES["qwen3-4bit"])
+    package = tmp_path / "package"
+    package.mkdir()
+    shutil.copy(engine.HERE / "libengine.dylib", package)
+    source = (engine.HERE / "kernels.metal").read_text()
+    (package / "kernels.metal").write_text(source + "\n#if TENSOR\n#error broken\n#endif\n")
+    monkeypatch.setattr(engine, "HERE", package)
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05)
+    supported = model.has_accelerators
+    assert not model.uses_tensor
+    model.close()
+    if not supported:
+        pytest.skip("this GPU or macOS version has no neural accelerators")
+    assert "broken" in capfd.readouterr().err
