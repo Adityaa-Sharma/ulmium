@@ -3,7 +3,14 @@
 import numpy as np
 import pytest
 
-from ulmium.engine import EngineError, attention_kinds, inverse_frequencies, router_bits
+from ulmium.engine import (
+    Config,
+    EngineError,
+    attention_kinds,
+    inverse_frequencies,
+    router_bits,
+    state_bytes,
+)
 
 GEMMA = {  # the attention of Gemma 4 26B-A4B, with fewer layers
     "num_attention_heads": 16,
@@ -25,6 +32,19 @@ GEMMA = {  # the attention of Gemma 4 26B-A4B, with fewer layers
     },
 }
 QWEN = {"num_attention_heads": 32, "hidden_size": 4096, "num_hidden_layers": 3}
+HYBRID = {  # Qwen3.6-35B-A3B, also with fewer layers
+    "num_attention_heads": 16,
+    "num_key_value_heads": 2,
+    "head_dim": 256,
+    "hidden_size": 2048,
+    "num_hidden_layers": 4,
+    "layer_types": ["linear_attention"] * 3 + ["full_attention"],
+    "rope_parameters": {
+        "rope_type": "default",
+        "rope_theta": 10000000.0,
+        "partial_rotary_factor": 0.25,
+    },
+}
 
 
 def sizes(kinds):
@@ -40,12 +60,17 @@ def test_attention_kinds():
     names, kinds, layers = attention_kinds(QWEN | {"num_key_value_heads": 8})
     assert sizes(kinds) == [(8, 128, 0, 0)] and layers == [0, 0, 0]
 
+    names, kinds, layers = attention_kinds(HYBRID)
+    assert names == ["full_attention"] and sizes(kinds) == [(2, 256, 0, 0)]
+    assert layers == [-1, -1, -1, 0]  # linear attention has no sizes of this kind
+
 
 @pytest.mark.parametrize(
     "change",
     [
         {"layer_types": ["full_attention"]},
-        {"layer_types": ["linear_attention"] * 3},
+        {"layer_types": ["linear_attention"] * 3},  # nothing else is not supported
+        {"rope_parameters": {"partial_rotary_factor": 0.01}},
         {"layer_types": ["sliding_attention"] * 3},  # without a window
         {"num_key_value_heads": 5},
         {"head_dim": 100},
@@ -62,6 +87,18 @@ def test_rotary_frequencies():
     full = inverse_frequencies(GEMMA, 512, "full_attention")
     np.testing.assert_allclose(full[:64], 1000000.0 ** (-np.arange(64) / 256), rtol=1e-6)
     assert not full[64:].any()  # the other elements of a head are not rotated
+    # Here the ones that are rotated together lie next to each other, in the first quarter.
+    part = inverse_frequencies(HYBRID, 256, "full_attention")
+    np.testing.assert_allclose(part[:32], 10000000.0 ** (-np.arange(32) / 32), rtol=1e-6)
+    assert not part[32:].any()
+    assert [attention_kinds(c)[1][0].rotary for c in (HYBRID, QWEN)] == [64, 128]
+    assert [k.rotary for k in attention_kinds(GEMMA)[1]] == [256, 512]
+
+
+def test_state_bytes():
+    """The inputs of the last 4 tokens and 128 x 128 numbers per head, for every layer."""
+    c = Config(delta_keys=16, delta_values=32)
+    assert state_bytes(c, 30) == 30 * (2 * 4 * 64 * 128 + 4 * 32 * 128 * 128)
 
 
 def test_router_bits():
@@ -70,6 +107,8 @@ def test_router_bits():
     names = [f"model.layers.{i}.mlp.gate" for i in range(3)]
     assert router_bits(model) == 4
     assert router_bits(model | dict.fromkeys(names, router)) == 8
+    shared = [name.replace("gate", "shared_expert_gate") for name in names]
+    assert router_bits(model | dict.fromkeys(names + shared, router)) == 8
     for others in (
         {names[0]: router, "lm_head": router},
         {names[0]: router | {"bits": 6}},

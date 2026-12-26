@@ -2,7 +2,8 @@
 
 The fake stores tokens in paged "KV" memory and derives each output from every
 token it reads back through the block table, so a wrong block, position or
-stale token changes the output.
+stale token changes the output. With linear attention, a sequence's state has all of
+its tokens too, and both must agree.
 """
 
 import random
@@ -41,17 +42,21 @@ def expected_vector(prompt, size=DIM):
 class FakeModel:
     can_generate = can_embed = True
 
-    def __init__(self, blocks=64, max_blocks=16, max_tokens=64, max_outputs=8, block_tokens=4):
+    def __init__(
+        self, blocks=64, max_blocks=16, max_tokens=64, max_outputs=8, block_tokens=4, states=0
+    ):
         self.config = SimpleNamespace(
             blocks=blocks,
             max_blocks=max_blocks,
             max_tokens=max_tokens,
             max_outputs=max_outputs,
             block_tokens=block_tokens,
+            states=states,
             vocab=VOCAB,
             dim=DIM,
         )
         self.kv = np.full((blocks, block_tokens), -1)
+        self.states = [[-1]] * states
         self.flight = deque()
         self.previous = []
         self.kept = {}
@@ -60,8 +65,10 @@ class FakeModel:
         self.fed = 0
         self.slot = 0
 
-    def submit(self, tokens, pos, seq, tables, rows, temperatures, seeds, hidden_rows=()):
+    def submit(self, tokens, pos, seq, tables, rows, temperatures, seeds, hidden_rows, states):
         c = self.config
+        assert len(states) == len(tables)
+        assert not c.states or len(set(states)) == len(states)
         assert 0 < len(tokens) <= c.max_tokens
         assert len(tables) <= c.max_tokens and len(rows) <= c.max_outputs
         assert len(self.flight) < 3
@@ -69,11 +76,17 @@ class FakeModel:
         tokens = [self.previous[-1 - t] if t < 0 else int(t) for t in tokens]
         for t, p, s in zip(tokens, pos, seq):
             self.kv[tables[s][p // c.block_tokens], p % c.block_tokens] = t
+            if c.states:
+                before = self.states[states[s]] if p else []
+                assert len(before) == p
+                self.states[states[s]] = [*before, t]
 
         def read(row):
             p, table = pos[row], tables[seq[row]]
             found = [self.kv[table[i // c.block_tokens], i % c.block_tokens] for i in range(p + 1)]
             assert -1 not in found
+            # A sequence can only be read after its last token, which has gone into the state.
+            assert not c.states or self.states[states[seq[row]]] == found
             return next_token([int(t) for t in found])
 
         out = [read(row) for row in rows]
@@ -107,7 +120,9 @@ def run(scheduler, requests):
 
 
 def assert_no_leak(scheduler):
-    assert scheduler.pool.free == scheduler.model.config.blocks
+    c = scheduler.model.config
+    assert scheduler.pool.free == c.blocks
+    assert sorted(scheduler.states) == list(range(c.states))
 
 
 @pytest.mark.parametrize("in_flight", [1, 2, 3])
@@ -329,15 +344,57 @@ def test_cpu_sampling_respects_top_k_and_top_p():
     assert {sample_cpu(logits, p) for _ in range(200)} == {0, 1}
 
 
+@pytest.mark.parametrize("seed", range(20))
+def test_states_of_linear_attention(seed):
+    """More requests than states, too few KV blocks, embeddings and cancelled requests."""
+    rng = random.Random(seed)
+    model = FakeModel(blocks=rng.randint(16, 40), max_tokens=rng.choice([8, 32]), states=5)
+    scheduler = Scheduler(model, rng.randint(1, 3))
+    requests = []
+    for _ in range(40):
+        prompt = [rng.randrange(3) for _ in range(rng.randint(1, 30))]  # with common prefixes
+        embed = DIM if rng.random() < 0.2 else 0
+        requests.append(Request(prompt, rng.randint(1, 20), embed=embed))
+        scheduler.add(requests[-1])
+    while scheduler.busy:
+        scheduler.step()
+        assert len(scheduler.running) <= 5
+        if rng.random() < 0.05:
+            scheduler.cancel(rng.choice(requests))
+    for r in requests:
+        assert r.cached_tokens == 0
+        if r.finish_reason == "cancelled":
+            assert r.output == expected(r.prompt, len(r.output))
+        elif r.embed:
+            np.testing.assert_array_equal(r.vector, expected_vector(r.prompt))
+        else:
+            assert r.output == expected(r.prompt, r.max_tokens)
+    assert_no_leak(scheduler)
+
+
 def test_memory_plan():
     """The context comes first, then the 8-bit tables, then room for more requests."""
     mb = 2**20
-    # room, tables, bytes per block, context, requests, size asked for
-    assert plan_memory(1000 * mb, 100 * mb, mb, 3200, 4, None) == (400, 3200, True)
-    assert plan_memory(250 * mb, 100 * mb, mb, 3200, 4, None) == (150, 3200, True)
-    assert plan_memory(150 * mb, 100 * mb, mb, 3200, 4, None) == (150, 3200, False)
-    assert plan_memory(50 * mb, 100 * mb, mb, 3200, 4, None) == (50, 1600, False)
-    assert plan_memory(-50 * mb, 100 * mb, mb, 3200, 4, None) == (0, 0, False)
-    assert plan_memory(9000 * mb, 0, mb, 32000, 32, None) == (4096, 32000, True)
-    assert plan_memory(300 * mb, 100 * mb, mb, 3200, 4, 200 * mb) == (200, 3200, True)
-    assert plan_memory(250 * mb, 100 * mb, mb, 3200, 4, 200 * mb) == (200, 3200, False)
+
+    def plan(room, tables, context, requests, asked=None, state=0):
+        asked = asked and asked * mb
+        return plan_memory(room * mb, tables * mb, mb, context, requests, asked, state * mb)
+
+    # In MB, with blocks of one, and room for 32 tokens in each.
+    assert plan(1000, 100, 3200, 4) == (400, 3200, True, 1)
+    assert plan(250, 100, 3200, 4) == (150, 3200, True, 1)
+    assert plan(150, 100, 3200, 4) == (150, 3200, False, 1)
+    assert plan(50, 100, 3200, 4) == (50, 1600, False, 1)
+    assert plan(-50, 100, 3200, 4) == (0, 0, False, 1)
+    assert plan(9000, 0, 32000, 32) == (4096, 32000, True, 1)
+    assert plan(300, 100, 3200, 4, 200) == (200, 3200, True, 1)
+    assert plan(250, 100, 3200, 4, 200) == (200, 3200, False, 1)
+
+    # Every request needs a state, and more of them share what one context leaves.
+    assert plan(1000, 100, 3200, 4, state=50) == (400, 3200, True, 4)
+    assert plan(650, 100, 3200, 32, state=50) == (300, 3200, True, 5)
+    assert plan(250, 100, 3200, 4, state=50) == (100, 3200, True, 1)
+    assert plan(240, 100, 3200, 4, state=50) == (190, 3200, False, 1)
+    assert plan(100, 100, 3200, 4, state=50) == (50, 1600, False, 1)
+    assert plan(500, 100, 3200, 4, 200, state=50) == (200, 3200, True, 2)
+    assert plan(100, 100, 3200, 4, 200, state=50) == (200, 3200, False, 1)

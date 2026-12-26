@@ -12,11 +12,14 @@ HERE = Path(__file__).parent
 BLOCK_TOKENS = 32
 MAX_IN_FLIGHT = 3  # ULM_SLOTS
 MIN_CONTEXT = 256  # with less than this, a model does not load on its own
+CELL, TAPS = 128, 4  # the size of a head in linear attention, and of its convolution
 GB = 2**30
 
 
 class Attention(C.Structure):
-    _fields_ = [(name, C.c_int32) for name in "kv_heads head_dim window shared_values".split()]
+    _fields_ = [
+        (name, C.c_int32) for name in "kv_heads head_dim window shared_values rotary".split()
+    ]
 
 
 class Config(C.Structure):
@@ -27,7 +30,7 @@ class Config(C.Structure):
             for name in (
                 "kinds vocab dim hidden layers heads bits group qk_norm bfloat block_tokens "
                 "blocks max_blocks max_tokens max_outputs tensor int8 experts chosen "
-                "expert_hidden router_bits gemma"
+                "expert_hidden router_bits gemma gated delta_keys delta_values states"
             ).split()
         ]
         + [("eps", C.c_float), ("softcap", C.c_float)]
@@ -51,7 +54,7 @@ def _library():
         ("ulm_add_file", i, [p, s, C.c_uint64]),
         ("ulm_set_tensor", i, [p, s, i, C.c_uint64, C.c_uint64]),
         ("ulm_finalize", i, [p]),
-        ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p, i, p]),
+        ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p, i, p, p]),
         ("ulm_wait", i, [p, i, p, C.POINTER(C.c_double)]),
         ("ulm_logits", p, [p, i]),
         ("ulm_hidden", p, [p, i]),
@@ -68,12 +71,17 @@ def _library():
 
 
 def attention_kinds(cfg: dict) -> tuple[list[str], list[Attention], list[int]]:
-    """Returns the names of a model's kinds of attention, their sizes, and each layer's kind."""
+    """Returns the names of a model's kinds of attention, their sizes, and each layer's kind.
+
+    That is -1 for linear attention, which has no such sizes.
+    """
     heads = cfg["num_attention_heads"]
     layers = cfg.get("layer_types") or ["full_attention"] * cfg["num_hidden_layers"]
     if len(layers) != cfg["num_hidden_layers"]:
         raise EngineError(f"{len(layers)} layer types for {cfg['num_hidden_layers']} layers")
-    names, kinds = list(dict.fromkeys(layers)), []
+    names, kinds = [n for n in dict.fromkeys(layers) if n != "linear_attention"], []
+    if not names:
+        raise EngineError("models with nothing but linear attention are not supported yet")
     for name in names:
         kv_heads = cfg.get("num_key_value_heads") or heads
         head_dim = cfg.get("head_dim") or cfg["hidden_size"] // heads
@@ -93,19 +101,38 @@ def attention_kinds(cfg: dict) -> tuple[list[str], list[Attention], list[int]]:
                 f"{heads} heads of {head_dim} with {kv_heads} KV heads are not supported: the "
                 "size must be a multiple of 32, and the heads one of the KV heads"
             )
-        kinds.append(Attention(kv_heads, head_dim, window, shared))
-    return names, kinds, [names.index(name) for name in layers]
+        rope, _ = rope_settings(cfg, name)
+        kinds.append(Attention(kv_heads, head_dim, window, shared, rotary_size(rope, head_dim)))
+    return names, kinds, [names.index(n) if n in names else -1 for n in layers]
+
+
+def rope_settings(cfg: dict, layer_type: str = "") -> tuple[dict, float]:
+    """Returns how a type of layer rotates its heads, and the base of the frequencies."""
+    rope = cfg.get("rope_scaling") or cfg.get("rope_parameters") or {}
+    if layer_type in rope:  # every kind of attention has its own
+        return rope[layer_type], rope[layer_type].get("rope_theta") or 10000.0
+    return rope, cfg.get("rope_theta") or rope.get("rope_theta") or 10000.0
+
+
+def rope_type(rope: dict) -> str:
+    return rope.get("rope_type") or rope.get("type") or "default"
+
+
+def rotary_size(rope: dict, head_dim: int) -> int:
+    """How many elements of a head are rotated, from the first one on."""
+    if rope_type(rope) != "default":
+        return head_dim
+    size = int(rope.get("partial_rotary_factor", 1.0) * head_dim)
+    if size < 2 or size % 2:
+        raise EngineError(f"cannot rotate {size} of {head_dim} elements")
+    return size
 
 
 def inverse_frequencies(cfg: dict, head_dim: int, layer_type: str = "") -> np.ndarray:
-    rope = cfg.get("rope_scaling") or cfg.get("rope_parameters") or {}
-    if layer_type in rope:  # every kind of attention has its own
-        rope = rope[layer_type]
-        theta = rope.get("rope_theta") or 10000.0
-    else:
-        theta = cfg.get("rope_theta") or rope.get("rope_theta") or 10000.0
-    freq = 1.0 / theta ** (np.arange(0, head_dim, 2, dtype=np.float64) / head_dim)
-    kind = rope.get("rope_type") or rope.get("type") or "default"
+    rope, theta = rope_settings(cfg, layer_type)
+    kind, size = rope_type(rope), rotary_size(rope, head_dim)
+    freq = np.zeros(head_dim // 2)
+    freq[: size // 2] = 1.0 / theta ** (np.arange(0, size, 2) / size)
     if kind == "llama3":
         old = rope["original_max_position_embeddings"]
         low, high = rope["low_freq_factor"], rope["high_freq_factor"]
@@ -128,10 +155,12 @@ def scratch_bytes(c: Config) -> int:
     kinds = c.attention[: c.kinds]
     q = c.heads * max(a.head_dim for a in kinds)
     kv = max(a.kv_heads * a.head_dim for a in kinds)
-    widest = max(c.dim, c.hidden, q)
-    half = 3 * c.dim + 3 * q + 2 * kv + MAX_IN_FLIGHT * c.dim
+    cells, keys = c.delta_values * CELL, 2 * c.delta_keys * CELL  # of linear attention
+    widest = max(c.dim, c.hidden, q, cells)
+    half = 3 * c.dim + max(q * (1 + c.gated), keys + cells) + max(q, keys) + max(q, cells)
+    half += 2 * max(kv, cells) + cells + 8 * c.delta_values + MAX_IN_FLIGHT * c.dim
     rounding = widest + 12 * widest // c.group
-    step = rows * (28 + 4 * c.max_blocks) + 2 * outputs * c.vocab
+    step = rows * (40 + 4 * c.max_blocks) + 2 * outputs * c.vocab
     mlp = rows * (4 * c.hidden + 8 * c.hidden // c.group)
     if c.experts:
         pairs = rows * c.chosen  # of a token and an expert
@@ -139,24 +168,40 @@ def scratch_bytes(c: Config) -> int:
         mlp += pairs * (2 * c.dim + 8) + rows * 2 * c.experts
         mlp += inner * (4 + 2 * c.expert_hidden + 8 * c.expert_hidden // c.group)
         if c.hidden:  # both kinds of MLP at once, so not in the same memory
-            mlp += rows * (7 * c.dim + 12 * c.dim // c.group)
+            mlp += rows * ((7 if c.gemma else 3) * c.dim + 12 * c.dim // c.group)
     return rows * (2 * half + rounding) + mlp + 2 * outputs * c.dim + MAX_IN_FLIGHT * step
 
 
-def plan_memory(room: int, tables: int, block: int, context: int, seqs: int, kv: int | None):
-    """Splits what the weights leave free between the KV cache and the 8-bit tables.
+def state_bytes(c: Config, layers: int) -> int:
+    """What a sequence keeps for this many layers with linear attention."""
+    channels = (2 * c.delta_keys + c.delta_values) * CELL
+    return layers * (4 * c.delta_values * CELL * CELL + 2 * TAPS * channels)
 
-    room, tables, block (one KV block) and kv (the size asked for) are in bytes. Returns
-    the KV blocks, the context they leave, and whether the tables fit.
+
+def plan_memory(
+    room: int, tables: int, block: int, context: int, seqs: int, kv: int | None, state: int = 0
+):
+    """Splits what the weights leave free between the KV cache, the 8-bit tables and the
+    states of linear attention.
+
+    room, tables, block (one KV block), kv (the size asked for) and state (of one sequence)
+    are in bytes. Returns the KV blocks, the context they leave, whether the tables fit, and
+    how many sequences can have a state at the same time.
     """
     most = math.ceil(context / BLOCK_TOKENS)
-    if kv is not None:
-        return kv // block, context, tables <= room - kv
+    room -= state  # nothing runs without one
+    needed = block * most if kv is None else kv
     # A whole context is worth more than faster prompts.
-    int8 = tables <= room - block * most
+    int8 = tables <= room - needed
     free = room - tables if int8 else room
+    more = 0
+    if state:  # more sequences also need more of the KV cache, so both get half of the rest
+        more = min(seqs - 1, max(0, free - needed) // 2 // state)
+        free -= more * state
+    if kv is not None:
+        return kv // block, context, int8, 1 + more
     blocks = max(0, min(free, 4 * GB, block * most * seqs) // block)
-    return blocks, min(context, blocks * BLOCK_TOKENS), int8
+    return blocks, min(context, blocks * BLOCK_TOKENS), int8, 1 + more
 
 
 def router_bits(quant: dict) -> int:
@@ -167,7 +212,7 @@ def router_bits(quant: dict) -> int:
     kinds = {(v.get("bits"), v.get("group_size"), v.get("mode", "affine")) for v in others.values()}
     group = quant["group_size"]
     if kinds not in ({(4, group, "affine")}, {(8, group, "affine")}) or not all(
-        name.endswith((".mlp.gate", ".router.proj")) for name in others
+        name.endswith((".mlp.gate", ".mlp.shared_expert_gate", ".router.proj")) for name in others
     ):
         raise EngineError("mixed quantization is only supported for routers")
     return kinds.pop()[0]
@@ -183,7 +228,7 @@ def read_header(path: Path) -> tuple[dict, int]:
 
 
 class Model:
-    """A quantized Llama, Qwen3 or Gemma 4 checkpoint in the MLX safetensors format."""
+    """A quantized Llama, Qwen or Gemma 4 checkpoint in the MLX safetensors format."""
 
     def __init__(
         self,
@@ -208,10 +253,11 @@ class Model:
         prefix = "language_model." if "text_config" in cfg else ""
         cfg |= cfg.get("text_config", {})
         kind = cfg.get("model_type")
-        if kind not in ("llama", "qwen3", "qwen3_moe", "gemma4_text"):
+        hybrid = kind in ("qwen3_5_text", "qwen3_5_moe_text")  # linear attention in most layers
+        if not hybrid and kind not in ("llama", "qwen3", "qwen3_moe", "gemma4_text"):
             raise EngineError(
-                f"unsupported model type {kind!r}: this version runs llama, qwen3, qwen3_moe "
-                "and gemma4"
+                f"unsupported model type {kind!r}: this version runs llama, qwen3, qwen3_moe, "
+                "qwen3_5, qwen3_5_moe and gemma4"
             )
         if cfg.get("attention_bias") or cfg.get("mlp_bias"):
             raise EngineError("models with bias terms are not supported yet")
@@ -227,9 +273,25 @@ class Model:
 
         heads = cfg["num_attention_heads"]
         names, kinds, layer_kinds = attention_kinds(cfg)
-        dim, hidden, vocab = cfg["hidden_size"], cfg["intermediate_size"], cfg["vocab_size"]
-        experts = chosen = 0
-        if kind == "qwen3_moe":
+        dim, vocab = cfg["hidden_size"], cfg["vocab_size"]
+        experts = chosen = delta_keys = delta_values = 0
+        if hybrid:
+            delta_keys, delta_values = cfg["linear_num_key_heads"], cfg["linear_num_value_heads"]
+            sizes = [cfg[f"linear_{name}_head_dim"] for name in ("key", "value")]
+            taps = cfg["linear_conv_kernel_dim"]
+            if sizes != [CELL, CELL] or taps != TAPS or delta_values % delta_keys:
+                raise EngineError(
+                    f"{delta_values} heads of linear attention with {delta_keys} keys, sizes "
+                    f"{sizes} and a convolution over {taps} tokens are not supported yet"
+                )
+            if -1 not in layer_kinds:  # then nothing would use them
+                delta_keys = delta_values = 0
+        if kind == "qwen3_5_moe_text":  # one more expert, which all tokens go through
+            hidden = cfg["shared_expert_intermediate_size"]
+            experts, chosen = cfg["num_experts"], cfg["num_experts_per_tok"]
+        elif kind != "qwen3_moe":
+            hidden = cfg["intermediate_size"]
+        else:
             hidden = 0
             experts, chosen = cfg["num_experts"], cfg["num_experts_per_tok"]
             if cfg.get("mlp_only_layers") or cfg.get("decoder_sparse_step", 1) != 1:
@@ -250,6 +312,7 @@ class Model:
             ("intermediate_size", hidden, 64),
             ("moe_intermediate_size", expert_hidden, 64),
             ("num_experts", experts, 8),
+            ("linear_num_value_heads", delta_values, 8),
         ]:
             if size % by:
                 raise EngineError(f"{name}={size} is not supported, it must be a multiple of {by}")
@@ -273,7 +336,7 @@ class Model:
         types = {v["dtype"] for k, v in tensors.items() if "scal" in k or "norm" in k}
         if types not in ({"BF16"}, {"F16"}):
             raise EngineError(f"unsupported scale types {sorted(types)}")
-        attention = [kinds[i] for i in layer_kinds]
+        attention = [kinds[i] for i in layer_kinds if i >= 0]
 
         lib = self._lib = _library()
         self.max_context = min(max_context, cfg.get("max_position_embeddings") or max_context)
@@ -302,6 +365,9 @@ class Model:
             expert_hidden=expert_hidden,
             router_bits=router_bits(quant),
             gemma=gemma,
+            gated=hybrid,
+            delta_keys=delta_keys,
+            delta_values=delta_values,
             eps=cfg["rms_norm_eps"],
             softcap=(gemma and cfg.get("final_logit_softcapping")) or 0,
         )
@@ -313,10 +379,10 @@ class Model:
                 math.prod(v["shape"])
                 for k, v in tensors.items()
                 if k.startswith("model.layers.")
-                and k.endswith("_proj.scales")
+                and k.endswith(("_proj.scales", ".in_proj_qkv.scales", ".in_proj_z.scales"))
                 and ".switch_" not in k
             )
-        self._plan(weights, tables, block_bytes, max_seqs, kv_gb)
+        self._plan(weights, tables, block_bytes, max_seqs, kv_gb, layer_kinds.count(-1))
         source = (HERE / "kernels.metal").read_bytes()
         freq = np.concatenate(
             [inverse_frequencies(cfg, a.head_dim, name) for name, a in zip(names, kinds)]
@@ -342,16 +408,18 @@ class Model:
         self.uses_int8 = bool(lib.ulm_uses_int8(self._handle))
         self.has_accelerators = bool(lib.ulm_has_accelerators(self._handle))
 
-    def _plan(self, weights, tables, block_bytes, max_seqs, kv_gb):
+    def _plan(self, weights, tables, block_bytes, max_seqs, kv_gb, linear_layers):
         """Sizes the KV cache, and says what had to give if the model is large."""
         c, asked = self.config, self.max_context
         budget = self._lib.ulm_memory_budget()
         # Other programs draw with the GPU too, so they keep a tenth.
         room = budget * 9 // 10 - weights - scratch_bytes(c)
         kv = None if kv_gb is None else int(kv_gb * GB)
-        c.blocks, self.max_context, fits = plan_memory(
-            room, tables, block_bytes, asked, max_seqs, kv
+        state = state_bytes(c, linear_layers) if linear_layers else 0
+        c.blocks, self.max_context, fits, states = plan_memory(
+            room, tables, block_bytes, asked, max_seqs, kv, state
         )
+        c.states = states if state else 0
         if kv is None and self.max_context < min(asked, MIN_CONTEXT):
             raise EngineError(
                 f"this model is too large: its weights take {weights / GB:.1f} GB, and the GPU "
@@ -375,6 +443,11 @@ class Model:
                 f"ulmium: memory for {self.max_context} tokens of context, not {asked}",
                 file=sys.stderr,
             )
+        if state and states < max_seqs:
+            print(
+                f"ulmium: memory for {states} requests at the same time, not {max_seqs}",
+                file=sys.stderr,
+            )
 
     def _check(self, code: int) -> int:
         if code < 0:
@@ -382,16 +455,25 @@ class Model:
         return code
 
     def submit(
-        self, tokens, pos, seq, tables, out_rows, temperatures, seeds, hidden_rows=()
+        self, tokens, pos, seq, tables, out_rows, temperatures, seeds, hidden_rows=(), states=None
     ) -> int:
-        """Submits a step and returns its slot. See ulm_submit for the arguments."""
+        """Submits a step and returns its slot. See ulm_submit for the arguments.
+
+        Without states, each sequence uses the one with its own number.
+        """
         arrays = [np.ascontiguousarray(a, dtype=np.int32) for a in (tokens, pos, seq, tables)]
         rows = np.asarray(out_rows, dtype=np.int32)
         hidden = np.asarray(hidden_rows, dtype=np.int32)
         samples = np.empty(len(rows), dtype=[("temperature", "f4"), ("seed", "u4")])
         samples["temperature"], samples["seed"] = temperatures, seeds
         tokens, pos, seq, tables = arrays
-        if not len(tokens) == len(pos) == len(seq) or tables.shape[1:] != (self.config.max_blocks,):
+        states = np.arange(len(tables)) if states is None else np.asarray(states)
+        states = np.ascontiguousarray(states, dtype=np.int32)
+        if (
+            not len(tokens) == len(pos) == len(seq)
+            or tables.shape[1:] != (self.config.max_blocks,)
+            or len(states) != len(tables)
+        ):
             raise ValueError("step arrays do not match")
         return self._check(
             self._lib.ulm_submit(
@@ -407,6 +489,7 @@ class Model:
                 samples.ctypes.data,
                 len(hidden),
                 hidden.ctypes.data,
+                states.ctypes.data,
             )
         )
 

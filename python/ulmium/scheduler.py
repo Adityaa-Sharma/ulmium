@@ -35,6 +35,7 @@ class Request:
     pos: int = field(default=0, init=False)  # tokens whose KV has been submitted
     pending: int = field(default=0, init=False)  # samples submitted but not yet read
     blocks: list[int] = field(default_factory=list, init=False)
+    state: int = field(default=-1, init=False)  # place of its state, with linear attention
     published: int = field(default=0, init=False)
     prefix: int = field(default=0, init=False)  # pool id of the published blocks
     source: tuple = field(default=(-1, 0), init=False)  # step and row of the last sample
@@ -84,6 +85,8 @@ class Scheduler:
         self.max_outputs = c.max_outputs
         self.in_flight = in_flight
         self.pool = BlockPool(c.blocks)
+        self.has_states = c.states > 0  # models with linear attention
+        self.states = list(range(c.states))  # those that no request uses
         self.waiting: deque[Request] = deque()
         self.running: list[Request] = []
         self.steps: deque[Step] = deque()
@@ -152,6 +155,8 @@ class Scheduler:
             request = self.waiting[0]
             if request.pending or (not request.embed and generating >= self.max_outputs):
                 break
+            if self.has_states and not self.states:
+                break
             self._reuse_prefix(request)
             n = min(self._remaining(request), budget)
             needed = self._blocks_for(len(request.tokens)) - len(request.blocks)
@@ -161,6 +166,8 @@ class Scheduler:
                 break
             self.waiting.popleft()
             self.running.append(request)
+            if self.has_states:
+                request.state = self.states.pop()
             generating += not request.embed
             if not self._reserve(request, n, batch):
                 break
@@ -220,12 +227,21 @@ class Scheduler:
         self.waiting.appendleft(request)
 
     def _drop_kv(self, request: Request):
-        self.pool.release(request.blocks)
-        request.blocks = []
+        self._release(request)
         request.pos = request.published = 0
         request.prefix = 0
 
+    def _release(self, request: Request):
+        """Steps run in order, so the next one can already use what a request gives back."""
+        self.pool.release(request.blocks)
+        request.blocks = []
+        if request.state >= 0:
+            self.states.append(request.state)
+            request.state = -1
+
     def _reuse_prefix(self, request: Request):
+        if self.has_states:  # a prefix would also need the state after it
+            return
         size = self.block_tokens
         # At least one token must run to produce logits.
         while request.pos + size < len(request.tokens):
@@ -241,6 +257,8 @@ class Scheduler:
             request.cached_tokens = request.pos
 
     def _publish(self, request: Request):
+        if self.has_states:
+            return
         size = self.block_tokens
         while (request.published + 1) * size <= min(request.pos, len(request.tokens)):
             i = request.published
@@ -278,16 +296,17 @@ class Scheduler:
                 seeds.append(r.rng.getrandbits(32))
                 outputs.append(r)
             at = end
-        slot = self.model.submit(tokens, pos, seq, tables, rows, temperatures, seeds, hidden_rows)
+        states = [r.state for r, _ in batch]
+        slot = self.model.submit(
+            tokens, pos, seq, tables, rows, temperatures, seeds, hidden_rows, states
+        )
         self.steps.append(Step(slot, outputs, embeds, total))
         self.step_id += 1
         for r, _ in batch:
             self._publish(r)
-        # Steps run in order, so a later one can already have these blocks.
         for r in embeds:
             self.running.remove(r)
-            self.pool.release(r.blocks)
-            r.blocks = []
+            self._release(r)
 
     # ------------------------------------------------------------ collecting
 
@@ -331,5 +350,4 @@ class Scheduler:
             self.running.remove(request)
         elif request in self.waiting:
             self.waiting.remove(request)
-        self.pool.release(request.blocks)
-        request.blocks = []
+        self._release(request)

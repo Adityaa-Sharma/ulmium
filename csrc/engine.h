@@ -13,6 +13,7 @@ typedef struct {
   int32_t kv_heads, head_dim;
   int32_t window;         // tokens that a token attends to, itself included, or 0 for all
   int32_t shared_values;  // the keys, before their norm and rotation, are also the values
+  int32_t rotary;         // head elements that are rotated by position, from the first on
 } ulm_attention;
 
 typedef struct {
@@ -32,6 +33,10 @@ typedef struct {
   int32_t expert_hidden; // hidden is the size of the plain MLP, or 0 if there are only experts
   int32_t router_bits;   // weight bits of the matrix that picks the experts
   int32_t gemma;         // Gemma's norms, scales, attention scores and activation function
+  int32_t gated;         // queries come with a gate for what attention makes of them
+  int32_t delta_keys;    // query and key heads of linear attention, or 0
+  int32_t delta_values;  // its value heads
+  int32_t states;        // sequences that can have a state for it at the same time
   float eps;
   float softcap;         // limit of the logits, or 0
 } ulm_config;
@@ -47,8 +52,8 @@ typedef struct ulm_engine ulm_engine;
 // failure on this thread.
 const char* ulm_error(void);
 
-// layer_kinds has the index of each layer's attention, and inv_freq the head_dim / 2 rotary
-// frequencies of every kind, one after the other.
+// layer_kinds has the index of each layer's attention, or -1 for linear attention. inv_freq
+// has head_dim / 2 rotary frequencies for every kind, one after the other.
 ulm_engine* ulm_create(const ulm_config* config, const char* kernel_source,
                        const int32_t* layer_kinds, const float* inv_freq);
 void ulm_destroy(ulm_engine* e);
@@ -64,11 +69,14 @@ int ulm_finalize(ulm_engine* e);
 // of the step submitted just before. tables is [n_seqs][max_blocks]. out_rows
 // lists the tokens to sample after, and hidden_rows the tokens whose hidden state
 // to keep. At most ULM_SLOTS steps can be in flight.
+// With linear attention, states says which state each sequence uses, and a sequence's
+// tokens must follow each other. A state starts again at position 0. Otherwise it is null.
 // Returns a slot for ulm_wait, or -1.
 #define ULM_SLOTS 3
 int ulm_submit(ulm_engine* e, int n, const int32_t* tokens, const int32_t* pos, const int32_t* seq,
               int n_seqs, const int32_t* tables, int n_out, const int32_t* out_rows,
-              const ulm_sample* samples, int n_hidden, const int32_t* hidden_rows);
+              const ulm_sample* samples, int n_hidden, const int32_t* hidden_rows,
+              const int32_t* states);
 // Waits for a step and copies its sampled tokens. gpu_seconds may be null.
 int ulm_wait(ulm_engine* e, int slot, int32_t* out, double* gpu_seconds);
 // Raw logits of a finished step, [n_out][vocab] in the model's type, before the softcap.
