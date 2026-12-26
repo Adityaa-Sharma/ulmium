@@ -1,48 +1,79 @@
 # Ulmium
 
-Unified-memory Language Model Inference Using Metal.
+**A fast LLM inference engine for Apple silicon, with its own Metal kernels.**
 
-Ulmium is an LLM inference engine for Apple silicon, with its own Metal kernels. It serves
-many requests at once like vLLM and SGLang, and it does not use MLX, PyTorch or
-llama.cpp.
+Ulmium runs language models on your Mac and serves many requests at once, as vLLM and SGLang
+do on servers. It has an OpenAI-compatible server and a Python API. Everything from the
+matrix kernels to the scheduler is written for Apple GPUs, without MLX, PyTorch or llama.cpp.
 
-Version 0.1 is an early build. It runs Llama, Qwen3, Qwen3.5 (also 3.6 and 3.8) and Gemma 4
-text models, mixtures of experts among them, and Qwen3 embedding models, from 4-bit and
-8-bit MLX checkpoints.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/total-4b-dark.svg">
+  <img alt="Seconds to finish 1, 8 and 16 requests with Qwen3-4B. Ulmium: 2.39, 5.33, 8.65. mlx-lm: 2.56, 7.13, 12.38. llama.cpp: 3.05, 9.16, 17.69." src="docs/charts/total-4b-light.svg">
+</picture>
 
-## How it works
+## Why Ulmium
 
-- **Kernels fitted to the model.** The Metal source is compiled when a model
-  loads, with the model's sizes and types fixed as constants.
-- **Packed steps.** A step is a flat list of tokens from any mix of requests.
-  Prompt and decode tokens run together without padding.
-- **Paged KV cache.** KV memory is split into 32-token blocks. Requests that start
-  with the same text share blocks, so a repeated system prompt is computed once. Linear
-  attention, as in Qwen3.5, has a state per request instead. Copies of it are kept at the
-  end of prompts and after common starts, if there is memory for them.
-- **8-bit prompt math.** On chips with neural accelerators, prompts to 4-bit models are
-  read with activations rounded to 8 bits. The weights stay exact. In our tests this made
-  perplexity 0.1 to 0.2% worse. `--no-int8` turns it off.
-- **No waiting between steps.** The GPU passes each sampled token straight to the
-  next step, which is already queued.
-- **Mapped weights.** The GPU reads a safetensors file from mapped memory if its data
-  starts at a multiple of 4 bytes. MLX does not align its files, so many have to be copied
-  into memory instead.
+- **It finishes first.** On our test Mac, Ulmium had the lowest total time in all 12 text
+  generation tests against mlx-lm and llama.cpp, and in all 18 server tests against vLLM with its
+  Metal plugin.
+- **It reads prompts fast.** Prompts to Qwen3-4B are read 1.6 to 2 times as fast as with vLLM,
+  so the first token arrives sooner.
+- **It gets better with load.** Prompts and answers from different requests share each step
+  without padding, and requests that start with the same text share that work.
+- **It fits what you have.** It works with the OpenAI client and loads 4-bit and 8-bit MLX
+  checkpoints straight from Hugging Face.
 
-`csrc/` holds the kernels and the Objective-C++ core. `python/ulmium/` holds
-the scheduler, the block pool, the tokenizer and the server.
+### Against vLLM, as a server
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/first-token-4b-dark.svg">
+  <img alt="Average seconds to the first token with 1, 8 and 16 requests to Qwen3-4B. Ulmium: 0.28, 1.39, 2.61. vLLM: 0.48, 3.20, 6.00." src="docs/charts/first-token-4b-light.svg">
+</picture>
+
+### Generating text
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/generation-4b-dark.svg">
+  <img alt="Tokens per second with 1, 8 and 16 requests to Qwen3-4B. Ulmium: 63.2, 455, 803. mlx-lm: 62.7, 385, 635. llama.cpp: 55.9, 321, 392." src="docs/charts/generation-4b-light.svg">
+</picture>
+
+### A 30B mixture of experts
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/total-30b-dark.svg">
+  <img alt="Seconds to finish 1, 8 and 16 requests with Qwen3-30B-A3B, for prompts of 128 and 1,024 tokens. Ulmium is fastest in all six cases, and level with llama.cpp at 8 requests of 128 tokens." src="docs/charts/total-30b-light.svg">
+</picture>
+
+### How we measured
+
+All numbers come from one Mac with an Apple M6 (12 GPU cores) and 32 GB of memory, with 4-bit
+weights. mlx-lm is shown in the faster of its two modes, with or without 8-bit prompts. The vLLM
+runs were made separately on a warm chip, so don't compare them with the other charts. Other
+Macs can give a different order.
+
+Ulmium is not ahead everywhere:
+
+- With a single request to Qwen3-4B, generation is a tie with mlx-lm and vLLM. All three mostly
+  wait for memory.
+- With Qwen3-30B-A3B and 8 short prompts, llama.cpp generates faster (190 against 177 tokens per
+  second) and the total time is a tie.
+
+[docs/benchmarks.md](docs/benchmarks.md) has every table, version, setting and command, and a
+comparison of embedding speed with llama.cpp and text-embeddings-inference.
 
 ## Install
 
-You need a Mac with Apple silicon, Python 3.11 or later, and the Xcode Command
-Line Tools (`xcode-select --install`). Full Xcode is not needed.
+You need a Mac with Apple silicon, Python 3.11 or later, and the Xcode Command Line Tools
+(`xcode-select --install`). Full Xcode is not needed.
 
 ```sh
 python3 -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"
+pip install git+https://github.com/Ulmium/ulmium
 ```
 
-Run the install again after changing anything in `csrc/`.
+The fastest kernels use the neural accelerators in the GPU, which came with the M5, and need
+macOS 26.4 or later. Other Macs use a second set of kernels. We have tested those only on an M6
+with the accelerators switched off, so reports from older Macs are welcome.
 
 ## Use
 
@@ -51,8 +82,16 @@ ulmium generate mlx-community/Qwen3-0.6B-4bit "Why is the sky blue?"
 ulmium serve mlx-community/Qwen3-0.6B-4bit --port 8000
 ```
 
-The server speaks the OpenAI API at `/v1/chat/completions` and `/v1/completions`,
-with streaming. From Python:
+The server speaks the OpenAI API at `/v1/chat/completions`, `/v1/completions` and
+`/v1/embeddings`, with streaming:
+
+```sh
+curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "messages": [{"role": "user", "content": "Why is the sky blue?"}]
+}'
+```
+
+From Python:
 
 ```python
 from ulmium import LLM
@@ -76,21 +115,65 @@ models trained for it, as Qwen3-Embedding is. Ulmium adds no instructions to you
 texts. For search, the Qwen3-Embedding authors recommend writing queries as
 `Instruct: <task>\nQuery:<query>` and leaving documents as they are.
 
-## Test and measure
+## Models
 
-```sh
-pytest                                              # Metal tests run only on a Mac
-ulmium bench mlx-community/Qwen3-0.6B-4bit      # speed at batch 1, 8 and 16
-```
+Ulmium loads 4-bit and 8-bit MLX checkpoints of these families. Text only, for now.
 
-The Metal tests compare logits with a plain NumPy version of the model.
+| Family | Run on our Mac |
+|---|---|
+| Qwen3 | 0.6B, 4B, 14B, 32B |
+| Qwen3 mixture of experts | 30B-A3B |
+| Qwen3.5, 3.6 and 3.8 | Qwen3.8-27B, Qwen3.6-35B-A3B |
+| Gemma 4 | 26B-A4B |
+| Llama | tested with small random models only |
+| Qwen3-Embedding | 0.6B |
 
-[docs/benchmarks.md](docs/benchmarks.md) compares Ulmium with vLLM, mlx-lm, llama.cpp
-and text-embeddings-inference.
+## How it works
+
+- **Kernels fitted to the model.** The Metal source is compiled when a model
+  loads, with the model's sizes and types fixed as constants.
+- **Packed steps.** A step is a flat list of tokens from any mix of requests.
+  Prompt and decode tokens run together without padding.
+- **Paged KV cache.** KV memory is split into 32-token blocks. Requests that start
+  with the same text share blocks, so a repeated system prompt is computed once. Linear
+  attention, as in Qwen3.5, has a state per request instead. Copies of it are kept at the
+  end of prompts and after common starts, if there is memory for them.
+- **8-bit prompt math.** On chips with neural accelerators, prompts to 4-bit models are
+  read with activations rounded to 8 bits. The weights stay exact. In our tests this made
+  perplexity 0.1 to 0.2% worse. `--no-int8` turns it off.
+- **No waiting between steps.** The GPU passes each sampled token straight to the
+  next step, which is already queued.
+- **Mapped weights.** The GPU reads a safetensors file from mapped memory if its data
+  starts at a multiple of 4 bytes. MLX does not align its files, so many have to be copied
+  into memory instead.
 
 ## Not done yet
 
-- Reranking models, and embedding models that average their tokens
-- The smallest Gemma 4 models (E2B and E4B), and images and sound
-- GGUF files
+Ulmium is at version 0.1 and changes quickly. These are missing:
+
+- GGUF files. For those, use llama.cpp.
+- Images and sound
 - Structured output and tool call parsing
+- Reranking models, and embedding models that average their tokens
+- The smallest Gemma 4 models (E2B and E4B)
+
+## Develop
+
+```sh
+git clone https://github.com/Ulmium/ulmium && cd ulmium
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e ".[dev]"
+pytest                                          # Metal tests run only on a Mac
+ulmium bench mlx-community/Qwen3-0.6B-4bit      # speed at batch 1, 8 and 16
+```
+
+`csrc/` holds the kernels and the Objective-C++ core. `python/ulmium/` holds the scheduler, the
+block pool, the tokenizer and the server. Run the install again after changing anything in
+`csrc/`. The Metal tests compare logits with a plain NumPy version of the model.
+`python docs/charts.py` draws the charts again.
+
+The name stands for Unified-memory Language Model Inference Using Metal.
+
+## License
+
+[Apache 2.0](LICENSE)

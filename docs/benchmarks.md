@@ -5,13 +5,13 @@ of memory and macOS 27.3. It was on AC power with low power mode off.
 
 | Engine | Version |
 |---|---|
-| Ulmium | commit `5ad7fcd` |
+| Ulmium | commit `5ad7fcd` for text with Qwen3-0.6B and 4B |
 | mlx-lm | 0.32.2, with MLX 0.33.0 |
 | vLLM | 0.35.0, with vllm-metal 0.35.0 and MLX 0.32.5 |
 | llama.cpp | b13712, the official macOS arm64 release |
 | text-embeddings-inference (TEI) | 1.10.0, the Homebrew build |
 
-Except for vLLM, every number is the median of three rounds, and the chip rested before each
+Except for vLLM and the larger models, every number is the median of three rounds, and the chip rested before each
 engine's turn. Ulmium's text numbers were measured last. The mlx-lm, llama.cpp and TEI numbers
 and Ulmium's embedding numbers (commit `6a68c52`) come from earlier sessions with the same
 settings and rests. **Bold** marks the best in a row.
@@ -81,6 +81,30 @@ above. Each cell lists **Ulmium / vLLM**.
   mostly wait for memory to deliver the weights.
 - **Heat.** There were no rests between these runs, so the chip was warm, as on a busy
   server. The table above has rests, so don't compare the two tables with each other.
+
+## Larger models
+
+Qwen3-30B-A3B is a mixture of experts. Total seconds for the whole batch, 4-bit weights and 128
+generated tokens per request, measured on 26 December 2026:
+
+| Requests | Prompt | Ulmium | mlx-lm | mlx-lm, 8-bit prompts | llama.cpp |
+|---|---|---|---|---|---|
+| 1 | 128 | **1.73** | 2.13 | 1.88 | 2.06 |
+| 1 | 1024 | **2.04** | 2.45 | 2.43 | 2.67 |
+| 8 | 128 | **6.04** | 6.86 | 6.77 | 6.10 |
+| 8 | 1024 | **7.44** | 11.45 | 11.22 | 11.87 |
+| 16 | 128 | **8.97** | 11.09 | 10.95 | 10.81 |
+| 16 | 1024 | **13.97** | 19.86 | 20.25 | 22.74 |
+
+- **These are single runs**, with the chip rested before each one, so small gaps mean little.
+  Eight requests with 128 tokens are a tie with llama.cpp, which generates faster there: 190
+  against 177 tokens per second.
+- The text of a prompt decides how many different experts a step needs, and each engine's own
+  benchmark makes its prompts. That makes this comparison less exact than the others.
+- Perplexity on 8,176 tokens of English text was 4.896 with Ulmium and 4.895 with MLX.
+
+With Qwen3-14B and 16 requests of 1024 prompt tokens, Ulmium took 25.6 and 25.4 seconds in two
+runs. In one run each, mlx-lm took 39.2 in its best mode, and llama.cpp 53.0.
 
 ## 8-bit prompts
 
@@ -201,4 +225,4 @@ text-embeddings-router --model-id Qwen/Qwen3-Embedding-0.6B --dtype float16 \
 - **Prompts** for text generation are random tokens, and each engine's own benchmark tool
   makes them. The tools also split prefill and decode at slightly different points, so the
   total is the safest number to compare.
-- This is one chip and two model sizes. Other Macs can give a different order.
+- This is one chip and a few models. Other Macs can give a different order.

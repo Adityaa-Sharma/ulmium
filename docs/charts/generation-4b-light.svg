@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="304" viewBox="0 0 800 304" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img">
+<title>Text generation, Qwen3-4B</title>
+<text x="0" y="20" font-size="18" fill="#191919" font-weight="600">Text generation, Qwen3-4B</text>
+<text x="0" y="42" font-size="13" fill="#666666" >Tokens per second over all requests, higher is better. 128 prompt tokens per request.</text>
+<rect x="190" y="64" width="12" height="12" rx="3" fill="#257de0"/>
+<text x="208" y="75" font-size="13" fill="#191919" >Ulmium</text>
+<rect x="282" y="64" width="12" height="12" rx="3" fill="#f47230"/>
+<text x="300" y="75" font-size="13" fill="#191919" >mlx-lm</text>
+<rect x="374" y="64" width="12" height="12" rx="3" fill="#00b894"/>
+<text x="392" y="75" font-size="13" fill="#191919" >llama.cpp</text>
+<text x="178" y="130.5" font-size="13" fill="#191919" text-anchor="end">1 request</text>
+<path fill="#257de0" d="M190 100h38.5q4 0 4 4v8q0 4 -4 4h-38.5z"/>
+<text x="239.5" y="112.5" font-size="12" fill="#191919" font-weight="600">63.2</text>
+<path fill="#f47230" d="M190 118h38.2q4 0 4 4v8q0 4 -4 4h-38.2z"/>
+<text x="239.2" y="130.5" font-size="12" fill="#191919" >62.7</text>
+<path fill="#00b894" d="M190 136h33.6q4 0 4 4v8q0 4 -4 4h-33.6z"/>
+<text x="234.6" y="148.5" font-size="12" fill="#191919" >55.9</text>
+<text x="178" y="200.5" font-size="13" fill="#191919" text-anchor="end">8 requests</text>
+<path fill="#257de0" d="M190 170h302.0q4 0 4 4v8q0 4 -4 4h-302.0z"/>
+<text x="503.0" y="182.5" font-size="12" fill="#191919" font-weight="600">455</text>
+<path fill="#f47230" d="M190 188h254.9q4 0 4 4v8q0 4 -4 4h-254.9z"/>
+<text x="455.9" y="200.5" font-size="12" fill="#191919" >385</text>
+<path fill="#00b894" d="M190 206h211.9q4 0 4 4v8q0 4 -4 4h-211.9z"/>
+<text x="412.9" y="218.5" font-size="12" fill="#191919" >321</text>
+<text x="178" y="270.5" font-size="13" fill="#191919" text-anchor="end">16 requests</text>
+<path fill="#257de0" d="M190 240h536.0q4 0 4 4v8q0 4 -4 4h-536.0z"/>
+<text x="737.0" y="252.5" font-size="12" fill="#191919" font-weight="600">803</text>
+<path fill="#f47230" d="M190 258h423.0q4 0 4 4v8q0 4 -4 4h-423.0z"/>
+<text x="624.0" y="270.5" font-size="12" fill="#191919" >635</text>
+<path fill="#00b894" d="M190 276h259.6q4 0 4 4v8q0 4 -4 4h-259.6z"/>
+<text x="460.6" y="288.5" font-size="12" fill="#191919" >392</text>
+<path d="M189.5 94V298" stroke="#c2c2c2" fill="none"/>
+</svg>
