@@ -522,15 +522,20 @@ def test_bad_step_is_refused(loaded):
         model.submit([0], [0], [0], table(model, 0), [], [], [], hidden_rows=[1])
 
 
-def test_broken_accelerator_kernels_are_reported(tmp_path, monkeypatch, capfd):
-    """The engine falls back to the older kernels, but says so."""
-    Checkpoint(tmp_path, *CASES["qwen3-4bit"])
+def change_kernels(tmp_path, monkeypatch, change):
+    """Makes the engine load a changed copy of its kernels."""
     package = tmp_path / "package"
     package.mkdir()
     shutil.copy(engine.HERE / "libengine.dylib", package)
-    source = (engine.HERE / "kernels.metal").read_text()
-    (package / "kernels.metal").write_text(source + "\n#if TENSOR\n#error broken\n#endif\n")
+    source = change((engine.HERE / "kernels.metal").read_text())
+    (package / "kernels.metal").write_text(source)
     monkeypatch.setattr(engine, "HERE", package)
+
+
+def test_broken_accelerator_kernels_are_reported(tmp_path, monkeypatch, capfd):
+    """The engine falls back to the older kernels, but says so."""
+    Checkpoint(tmp_path, *CASES["qwen3-4bit"])
+    change_kernels(tmp_path, monkeypatch, lambda s: s + "\n#if TENSOR\n#error broken\n#endif\n")
     model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05)
     supported = model.has_accelerators
     assert not model.uses_tensor
@@ -538,3 +543,33 @@ def test_broken_accelerator_kernels_are_reported(tmp_path, monkeypatch, capfd):
     if not supported:
         pytest.skip("this GPU or macOS version has no neural accelerators")
     assert "broken" in capfd.readouterr().err
+
+
+def test_another_register_layout_is_reported(tmp_path, monkeypatch, capfd):
+    """If a macOS update moves the accelerators' registers, prompts must stay right."""
+    checkpoint = Checkpoint(tmp_path, *CASES["qwen3-4bit"])
+
+    def move(source):
+        expected = "i / (rows / 2) * 16"
+        assert source.count(expected) == 1
+        return source.replace(expected, "i / (rows / 2) * 8")
+
+    change_kernels(tmp_path, monkeypatch, move)
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05)
+    if not model.has_accelerators:
+        model.close()
+        pytest.skip("this GPU or macOS version has no neural accelerators")
+    error = capfd.readouterr().err
+    assert "the prompt attention kernels do not match" in error
+    assert "the 8-bit prompt kernels do not match" in error
+    assert model.uses_tensor and not model.uses_int8
+    tokens = np.random.default_rng(1).integers(0, VOCAB, 100)
+    want = checkpoint.forward(tokens)
+    blocks = table(model, 5, 2, 9, 0)
+    for start, end in ((0, 45), (45, 100)):
+        pos = np.arange(start, end)
+        last = [len(pos) - 1]
+        slot = model.submit(tokens[pos], pos, np.zeros(len(pos)), blocks, last, [0], [0])
+        model.wait(slot, 1)
+        close(model.logits(slot, 0), want[end - 1])
+    model.close()
