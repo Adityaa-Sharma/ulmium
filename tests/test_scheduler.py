@@ -55,6 +55,7 @@ class FakeModel:
         self.previous = []
         self.kept = {}
         self.steps = []  # texts turned into vectors by each step
+        self.sizes = []  # tokens in each step
         self.fed = 0
         self.slot = 0
 
@@ -77,6 +78,7 @@ class FakeModel:
         out = [read(row) for row in rows]
         self.kept[self.slot] = [read(row) for row in hidden_rows]
         self.steps.append(len(hidden_rows))
+        self.sizes.append(len(tokens))
         self.previous = out
         self.flight.append((self.slot, out))
         self.slot += 1
@@ -224,6 +226,48 @@ def test_short_texts_share_a_step_and_free_their_blocks():
     assert model.steps == [32, 8]  # 64 tokens a step, more texts than max_outputs
     for r in requests:
         np.testing.assert_allclose(r.vector, expected_vector(r.prompt))
+
+
+def test_step_sizes():
+    """Prompts get whole steps when nothing generates, and half steps otherwise."""
+    model = FakeModel(blocks=200, max_blocks=100)
+    scheduler = Scheduler(model, in_flight=1)
+    run(scheduler, [Request(list(range(200)), 1)])
+    assert model.sizes == [64, 64, 64, 8]
+
+    model.sizes.clear()
+    first = Request([1, 2, 3], 50)
+    scheduler.add(first)
+    scheduler._submit()
+    scheduler.step()
+    model.sizes.clear()
+    run(scheduler, [Request(list(range(300, 370)), 1)])
+    # A long prompt fills half steps together with the generated token. The last 8
+    # tokens take their own step.
+    assert model.sizes[:4] == [32, 32, 9, 1]
+
+    first = Request([4, 5, 6], 50)
+    scheduler.add(first)
+    scheduler._submit()
+    scheduler.step()
+    model.sizes.clear()
+    run(scheduler, [Request(list(range(500, 532)), 1)])
+    assert model.sizes[:2] == [33, 1]  # not 32 and then 2
+    assert len(first.output) == 50
+    assert_no_leak(scheduler)
+
+
+def test_prompts_keep_moving_beside_many_requests():
+    model = FakeModel(blocks=400, max_blocks=100, max_tokens=16)
+    scheduler = Scheduler(model, in_flight=1)
+    for i in range(7):
+        scheduler.add(Request([i + 1], 60))
+    scheduler.step()
+    late = Request(list(range(100, 140)), 1)
+    scheduler.add(late)
+    for _ in range(10):
+        scheduler.step()
+    assert late.output == expected(late.prompt, 1)
 
 
 def test_embedding_limits():

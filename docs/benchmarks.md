@@ -1,17 +1,20 @@
 # Benchmarks
 
-Measured on 25 December 2026 on one machine: a Mac with an Apple M6 (12 GPU cores), 32 GB
+Measured on 25 and 26 December 2026 on one machine: a Mac with an Apple M6 (12 GPU cores), 32 GB
 of memory and macOS 27.3. It was on AC power with low power mode off.
 
 | Engine | Version |
 |---|---|
-| Ulmium | commit `137b501` |
+| Ulmium | commit `5ad7fcd` |
 | mlx-lm | 0.32.2, with MLX 0.33.0 |
+| vLLM | 0.35.0, with vllm-metal 0.35.0 and MLX 0.32.5 |
 | llama.cpp | b13712, the official macOS arm64 release |
 | text-embeddings-inference (TEI) | 1.10.0, the Homebrew build |
 
-Every number is the median of three rounds. The order of the engines changed from round
-to round. **Bold** marks the best in a row.
+Except for vLLM, every number is the median of three rounds, and the chip rested before each
+engine's turn. Ulmium's text numbers were measured last. The mlx-lm, llama.cpp and TEI numbers
+and Ulmium's embedding numbers (commit `6a68c52`) come from earlier sessions with the same
+settings and rests. **Bold** marks the best in a row.
 
 ## Text generation
 
@@ -19,27 +22,96 @@ Qwen3 with 4-bit weights and 128 generated tokens per request. "Batch" is the nu
 requests running together, each with its own random prompt. Prefill and decode are tokens
 per second over the whole batch, and total is the time for the whole batch.
 
-Each cell lists **Ulmium / mlx-lm / llama.cpp**.
+Each cell lists **Ulmium / mlx-lm / mlx-lm with 8-bit prompts / llama.cpp**. The third is
+mlx-lm with `MLX_ENABLE_INT8_QMM=1`, an MLX option that is off by default. Ulmium also reads
+prompts with 8-bit activations, and does so by default.
 
 | Model | Batch | Prompt | Prefill, tok/s | Decode, tok/s | Total, s (lower is better) |
 |---|---|---|---|---|---|
-| 0.6B | 1 | 128 | **13891** / 8487 / 7991 | **345** / 328 / 277 | **0.38** / 0.41 / 0.48 |
-| 0.6B | 1 | 1024 | **14703** / 13946 / 9631 | **297** / 270 / 227 | **0.50** / 0.55 / 0.67 |
-| 0.6B | 8 | 128 | 15731 / **16243** / 11462 | **1843** / 1627 / 1464 | **0.61** / 0.70 / 0.79 |
-| 0.6B | 8 | 1024 | **13322** / 13132 / 9739 | **791** / 771 / 705 | **1.83** / 1.96 / 2.29 |
-| 0.6B | 16 | 128 | 15460 / **15985** / 11415 | **2871** / 2260 / 1445 | **0.83** / 1.03 / 1.60 |
-| 0.6B | 16 | 1024 | 12290 / **12961** / 9590 | **948** / 862 / 611 | **3.22** / 3.63 / 5.14 |
-| 4B | 1 | 128 | **2231** / 1575 / 1620 | **61.8** / 61.3 / 55.9 | **2.11** / 2.18 / 2.37 |
-| 4B | 1 | 1024 | 2221 / **2268** / 1656 | **58.0** / 57.3 / 52.7 | **2.65** / 2.70 / 3.05 |
-| 4B | 8 | 128 | 2215 / **2484** / 1761 | **365** / 364 / 321 | **3.22** / 3.24 / 3.77 |
-| 4B | 8 | 1024 | **2162** / 1921 / 1639 | **282** / 271 / 246 | **7.20** / 8.05 / 9.16 |
-| 4B | 16 | 128 | 2250 / **2320** / 1776 | **729** / 640 / 392 | **3.66** / 4.08 / 6.38 |
-| 4B | 16 | 1024 | **2114** / 1863 / 1644 | **424** / 366 / 265 | **11.96** / 14.39 / 17.69 |
+| 0.6B | 1 | 128 | **17777** / 8504 / 9430 / 7991 | **348** / 335 / 333 / 277 | **0.37** / 0.40 / 0.40 / 0.48 |
+| 0.6B | 1 | 1024 | **23359** / 14107 / 14882 / 9631 | **301** / 273 / 274 / 227 | **0.47** / 0.54 / 0.54 / 0.67 |
+| 0.6B | 8 | 128 | **27099** / 16404 / 17547 / 11462 | **2009** / 1653 / 1652 / 1464 | **0.54** / 0.69 / 0.68 / 0.79 |
+| 0.6B | 8 | 1024 | **19417** / 13279 / 14675 / 9739 | **834** / 780 / 782 / 705 | **1.57** / 1.93 / 1.87 / 2.29 |
+| 0.6B | 16 | 128 | **23278** / 16187 / 17219 / 11415 | **3039** / 2277 / 2286 / 1445 | **0.75** / 1.03 / 1.01 / 1.60 |
+| 0.6B | 16 | 1024 | **17237** / 13206 / 14592 / 9590 | **986** / 872 / 871 / 611 | **2.77** / 3.59 / 3.48 / 5.14 |
+| 4B | 1 | 128 | **3296** / 1591 / 1876 / 1620 | **63.2** / 62.7 / 62.7 / 55.9 | **2.05** / 2.13 / 2.12 / 2.37 |
+| 4B | 1 | 1024 | **3782** / 2281 / 2820 / 1656 | **59.9** / 58.8 / 58.7 / 52.7 | **2.39** / 2.64 / 2.56 / 3.05 |
+| 4B | 8 | 128 | **3991** / 2487 / 3152 / 1761 | **455** / 385 / 385 / 321 | **2.49** / 3.08 / 3.00 / 3.77 |
+| 4B | 8 | 1024 | **3589** / 1937 / 2465 / 1639 | **315** / 270 / 270 / 246 | **5.33** / 8.04 / 7.13 / 9.16 |
+| 4B | 16 | 128 | **3754** / 2296 / 2838 / 1776 | **803** / 635 / 634 / 392 | **3.04** / 4.11 / 3.95 / 6.38 |
+| 4B | 16 | 1024 | **3476** / 1907 / 2411 / 1644 | **455** / 367 / 367 / 265 | **8.65** / 14.18 / 12.38 / 17.69 |
 
-Ulmium has the lowest total in every row, but for the 4B model its lead over mlx-lm is only
-1 to 3% at batch 1 and at batch 8 with short prompts. mlx-lm reads prompts faster in six
-rows, by 2 to 12%. A likely reason is that it reads up to 2048 prompt tokens in one pass,
-while Ulmium's default is 512.
+Ulmium is ahead in every row. At batch 1 with the 4B model the decode speeds are less than
+2% apart, which is close enough to call a tie, and most of the total is decoding. vLLM is in
+a table of its own below.
+
+## vLLM
+
+`ulmium serve` against `vllm serve` with the vllm-metal plugin, both driven by vLLM's own
+client over HTTP. The model files and the 128 generated tokens per request are the same as
+above. Each cell lists **Ulmium / vLLM**.
+
+| Model | Requests | Prompt | Prompt, tok/s | Mean time to first token, ms | Generation, tok/s | Total, s |
+|---|---|---|---|---|---|---|
+| 0.6B | 1 | 128 | **7424** / 4953 | **17** / 26 | **335** / 323 | **0.40** / 0.42 |
+| 0.6B | 1 | 1024 | **18870** / 11943 | **54** / 86 | **296** / 255 | **0.48** / 0.58 |
+| 0.6B | 1 | 7000 | **11243** / 8875 | **623** / 789 | **129** / 113 | **1.61** / 1.91 |
+| 0.6B | 8 | 128 | **16789** / 11481 | **47** / 88 | **1934** / 1752 | **0.58** / 0.67 |
+| 0.6B | 8 | 200 | **17138** / 12345 | **64** / 123 | **1741** / 1583 | **0.66** / 0.77 |
+| 0.6B | 8 | 1024 | **18565** / 12555 | **261** / 475 | **817** / 715 | **1.61** / 2.03 |
+| 0.6B | 8 | 1500 | **17183** / 12075 | **386** / 645 | **626** / 513 | **2.19** / 2.90 |
+| 0.6B | 16 | 128 | **19364** / 12946 | **74** / 151 | **2939** / 2664 | **0.78** / 0.92 |
+| 0.6B | 16 | 1024 | **16852** / 12019 | **506** / 832 | **970** / 771 | **2.82** / 3.84 |
+| 4B | 1 | 128 | **2608** / 1489 | **49** / 86 | **62.1** / 60.9 | **2.09** / 2.17 |
+| 4B | 1 | 1024 | **3634** / 2136 | **282** / 480 | 58.9 / **59.1** | **2.44** / 2.63 |
+| 4B | 1 | 7000 | **2542** / 1533 | **2757** / 4566 | **44.1** / 43.2 | **5.64** / 7.51 |
+| 4B | 8 | 128 | **3270** / 2088 | **236** / 488 | **446** / 401 | **2.58** / 3.02 |
+| 4B | 8 | 200 | **3372** / 1935 | **321** / 789 | **427** / 386 | **2.83** / 3.44 |
+| 4B | 8 | 1024 | **3523** / 1882 | **1394** / 3196 | **309** / 289 | **5.42** / 7.76 |
+| 4B | 8 | 1500 | **3296** / 1852 | **2046** / 4247 | **262** / 253 | **7.20** / 10.33 |
+| 4B | 16 | 128 | **3544** / 1919 | **382** / 1028 | **788** / 716 | **3.13** / 3.89 |
+| 4B | 16 | 1024 | **3415** / 1714 | **2609** / 5996 | **441** / 426 | **8.87** / 14.04 |
+
+- **Prompts.** Ulmium reads them faster in every row, by 1.3 to 2 times. Part of
+  that comes from 8-bit prompts. This version of vllm-metal is tied to an MLX version that
+  has no 8-bit option.
+- **Generation.** Ulmium is 3 to 11% faster with the 4B model and several requests, and
+  4 to 26% faster with the 0.6B model. With one request and the 4B model the two are within
+  2% of each other, and vLLM is slightly ahead with a prompt of 1024 tokens. There, both
+  mostly wait for memory to deliver the weights.
+- **Heat.** There were no rests between these runs, so the chip was warm, as on a busy
+  server. The table above has rests, so don't compare the two tables with each other.
+
+## 8-bit prompts
+
+In steps of more than 32 tokens, Ulmium rounds the activations of 4-bit models to 8 bits,
+because the neural accelerators multiply 8-bit integers faster. `--no-int8` turns it off.
+
+| Model | Batch | Prompt | Prefill, 16-bit | Prefill, 8-bit | Change | Total, 16-bit | Total, 8-bit |
+|---|---|---|---|---|---|---|---|
+| 0.6B | 1 | 128 | 14427 | 17777 | +23% | 0.37 | 0.37 |
+| 0.6B | 1 | 1024 | 16281 | 23359 | +43% | 0.48 | 0.47 |
+| 0.6B | 8 | 128 | 18016 | 27099 | +50% | 0.56 | 0.54 |
+| 0.6B | 8 | 1024 | 14318 | 19417 | +36% | 1.72 | 1.57 |
+| 0.6B | 16 | 128 | 16239 | 23278 | +43% | 0.78 | 0.75 |
+| 0.6B | 16 | 1024 | 13095 | 17237 | +32% | 3.07 | 2.77 |
+| 4B | 1 | 128 | 2264 | 3296 | +46% | 2.07 | 2.05 |
+| 4B | 1 | 1024 | 2278 | 3782 | +66% | 2.57 | 2.39 |
+| 4B | 8 | 128 | 2355 | 3991 | +69% | 2.66 | 2.49 |
+| 4B | 8 | 1024 | 2236 | 3589 | +61% | 6.71 | 5.33 |
+| 4B | 16 | 128 | 2271 | 3754 | +65% | 3.39 | 3.04 |
+| 4B | 16 | 1024 | 2186 | 3476 | +59% | 11.44 | 8.65 |
+
+What it costs:
+
+- **Quality.** Perplexity over 16,000 tokens of prose and 16,000 of code rose by 0.12%
+  for the 0.6B model and 0.17% for the 4B model, with a standard error of about 0.1%. The
+  largest change was 0.35%, for prose with the 4B model. The weights are not rounded.
+- **Memory.** 33 MB more for the 0.6B model and 237 MB more for the 4B model.
+- **Repeatability.** Steps of up to 32 tokens are not rounded. So an answer at temperature 0
+  can differ a little depending on how many tokens of other requests share its steps.
+- **Embeddings.** On the texts below, vectors made with and without it had an average cosine
+  similarity of 0.999. The lowest of 1056 was 0.998.
 
 ## Embeddings
 
@@ -48,15 +120,15 @@ sentences and passages from *Pride and Prejudice*. Numbers are tokens per second
 
 | Texts | Ulmium, 4-bit | llama.cpp, Q4_0 | llama.cpp, 16-bit | TEI, 16-bit |
 |---|---|---|---|---|
-| 256 single sentences, 5-112 tokens | **16508** | 10058 | 8590 | 833 |
-| 32 passages, 474-533 tokens | **16443** | 9645 | 8078 | 1042 |
-| 64 passages, 20-1025 tokens | **16326** | 9559 | 7926 | 1017 |
+| 256 single sentences, 5-112 tokens | **21773** | 10058 | 8590 | 833 |
+| 32 passages, 474-533 tokens | **22222** | 9645 | 8078 | 1042 |
+| 64 passages, 20-1025 tokens | **21960** | 9559 | 7926 | 1017 |
 
 **The weights are not the same.** TEI has no 4-bit version of this model, so it runs the
 original 16-bit weights, which are more than three times the size. Compare it with the
 16-bit llama.cpp column, which runs the same weights. 4-bit vectors also differ slightly
 from the original ones: the average cosine similarity to TEI's vectors was 0.96 for
-Ulmium's 4-bit file and 0.92 to 0.94 for llama.cpp's Q4_0 file. llama.cpp's 16-bit vectors
+Ulmium's 4-bit file (measured before 8-bit prompts) and 0.92 to 0.94 for llama.cpp's Q4_0 file. llama.cpp's 16-bit vectors
 matched TEI's.
 
 TEI is built mainly for NVIDIA GPUs and CPUs. On this Mac it was fastest with one text per
@@ -64,13 +136,19 @@ batch, because larger batches made it slower.
 
 ## Settings
 
-For text generation, Ulmium and mlx-lm ran at their default settings and llama.cpp at the
+For text generation, Ulmium and mlx-lm ran at their default settings, apart from the 8-bit
+option where it is named, and llama.cpp at the
 fastest `-ub` value. For embeddings, every server got the fastest settings found in a
 separate sweep, on texts that were not used for the results.
 
 - **Models.** Ulmium and mlx-lm used the same files, `mlx-community/Qwen3-0.6B-4bit` and
   `Qwen3-4B-4bit`. llama.cpp used Q4_0 files from `unsloth/Qwen3-0.6B-GGUF` and
   `unsloth/Qwen3-4B-GGUF`. Both formats take about 4.5 bits per weight.
+- **vLLM.** `--max-num-batched-tokens 1024` gave the best total time of 1024, 2048 and 4096
+  with the 4B model and 8 prompts of 1500 tokens. `VLLM_METAL_COMPILED_MLP=1` made no
+  difference, so it stayed off. Each number is the median of four runs with several requests, or six with
+  one, in two rounds with the order of the servers swapped. Each server was warmed up first.
+  The rows with several requests ran at commit `7d8f24a`, before the last change to attention.
 - **Embedding models.** Ulmium used `mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ`, TEI
   used `Qwen/Qwen3-Embedding-0.6B`, and llama.cpp used the 16-bit file from
   `Qwen/Qwen3-Embedding-0.6B-GGUF`. The Q4_0 file was made from it with `llama-quantize`.
@@ -86,8 +164,20 @@ separate sweep, on texts that were not used for the results.
 # Text generation. $M is 0.6B or 4B.
 ulmium bench mlx-community/Qwen3-$M-4bit --repeat 1 --json
 mlx_lm.benchmark --model mlx-community/Qwen3-$M-4bit -p $PROMPT -g 128 -b $BATCH -n 1
+MLX_ENABLE_INT8_QMM=1 mlx_lm.benchmark ...  # the same, with 8-bit prompts
 llama-batched-bench -m Qwen3-$M-Q4_0.gguf -c 18432 -b 2048 -ub 512 -ngl 99 -fa on \
     -npp 128,1024 -ntg 128 -npl 1,8,16
+
+# vLLM. $N requests with $PROMPT tokens, and a new $SEED for every run.
+ulmium serve mlx-community/Qwen3-$M-4bit --name bench --max-context 8192 --kv-gb 4
+vllm serve mlx-community/Qwen3-$M-4bit --served-model-name bench --max-model-len 8192 \
+    --kv-cache-memory-bytes 4294967296 --max-num-batched-tokens 1024 \
+    --no-enable-prefix-caching --generation-config vllm
+vllm bench serve --model mlx-community/Qwen3-$M-4bit --served-model-name bench \
+    --backend openai --endpoint /v1/completions --dataset-name random \
+    --random-input-len $PROMPT --random-output-len 128 --random-range-ratio 0 \
+    --num-prompts $N --max-concurrency $N --request-rate inf --ignore-eos --temperature 0 \
+    --num-warmups 0 --ready-check-timeout-sec 0 --seed $SEED
 
 # Embeddings
 ulmium serve mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ --max-tokens-per-step 1024
@@ -103,9 +193,11 @@ text-embeddings-router --model-id Qwen/Qwen3-Embedding-0.6B --dtype float16 \
   engine's turn, the test waited until a short reference run was back at full speed. For
   the 4B model, batch 8 with 1024-token prompts and both batch 16 rows were measured with
   that wait before every single run, and with `--delay 60` for mlx-lm, because its extra
-  warm-up had been heating the chip. Long jobs will run slower than these numbers on every engine.
+  warm-up had been heating the chip. Ulmium runs slower than these numbers under steady work.
+  The vLLM comparison ran on a warm chip. The others were not tested warm.
 - **Caches.** Ulmium reuses work for texts that start the same way. Every embedding
-  measurement used a fresh server and new texts, so this did not help it here.
+  measurement used a fresh server and new texts, so this did not help it here. In the vLLM
+  comparison every prompt was new, and Ulmium reported no cached tokens in any response.
 - **Prompts** for text generation are random tokens, and each engine's own benchmark tool
   makes them. The tools also split prefill and decode at slightly different points, so the
   total is the safest number to compare.

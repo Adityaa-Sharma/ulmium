@@ -17,6 +17,9 @@ embedding models from 4-bit and 8-bit MLX checkpoints.
   Prompt and decode tokens run together without padding.
 - **Paged KV cache.** KV memory is split into 32-token blocks. Requests that start
   with the same text share blocks, so a repeated system prompt is computed once.
+- **8-bit prompt math.** On chips with neural accelerators, prompts to 4-bit models are
+  read with activations rounded to 8 bits. The weights stay exact. In our tests this made
+  perplexity 0.1 to 0.2% worse. `--no-int8` turns it off.
 - **No waiting between steps.** The GPU passes each sampled token straight to the
   next step, which is already queued.
 - **No copying of weights.** The GPU reads the safetensors file from mapped memory.
@@ -77,8 +80,8 @@ ulmium bench mlx-community/Qwen3-0.6B-4bit      # speed at batch 1, 8 and 16
 
 The Metal tests compare logits with a plain NumPy version of the model.
 
-[docs/benchmarks.md](docs/benchmarks.md) compares Ulmium with mlx-lm, llama.cpp and
-text-embeddings-inference.
+[docs/benchmarks.md](docs/benchmarks.md) compares Ulmium with vLLM, mlx-lm, llama.cpp
+and text-embeddings-inference.
 
 ## Not done yet
 

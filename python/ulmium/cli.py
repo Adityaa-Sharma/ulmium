@@ -112,8 +112,19 @@ def main():
         p.add_argument("model", help="checkpoint folder or Hugging Face id")
         p.add_argument("--max-context", type=int, default=8192, help="tokens per request")
         p.add_argument("--max-seqs", type=int, default=32, help="requests generating at once")
-        p.add_argument("--max-tokens-per-step", type=int, default=512)
+        p.add_argument(
+            "--max-tokens-per-step",
+            type=int,
+            default=1024,
+            help="prompts get half of this while other requests generate",
+        )
         p.add_argument("--kv-gb", type=float, help="KV cache size (default: chosen from memory)")
+        p.add_argument(
+            "--no-int8",
+            dest="int8",
+            action="store_false",
+            help="read prompts with 16-bit instead of 8-bit activations: slower, a little more exact",
+        )
         return p
 
     p = command("serve", serve, "start an OpenAI-compatible server")
@@ -142,6 +153,7 @@ def main():
             max_seqs=args.max_seqs,
             max_tokens=args.max_tokens_per_step,
             kv_gb=args.kv_gb,
+            int8=args.int8,
         )
     except EngineError as error:
         sys.exit(f"error: {error}")

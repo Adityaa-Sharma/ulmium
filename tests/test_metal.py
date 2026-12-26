@@ -25,6 +25,13 @@ def from_bfloat(a):
     return (a.astype(np.uint32) << 16).view(np.float32)
 
 
+def to_int8(x):
+    """Rounds every group of 64 values to 127 steps either side of zero."""
+    groups = x.reshape(len(x), -1, 64)
+    step = np.abs(groups).max(-1, keepdims=True) / 127
+    return (np.rint(groups / np.where(step > 0, step, 1)) * step).reshape(x.shape)
+
+
 class Checkpoint:
     """Writes a random checkpoint and keeps the dequantized weights."""
 
@@ -40,11 +47,12 @@ class Checkpoint:
         kv_heads=2,
         sharpness=1.0,
         vocab=VOCAB,
+        hidden=HIDDEN,
     ):
         self.rng = np.random.default_rng(bits)
         self.qk_norm, self.bits, self.group, self.kind = qk_norm, bits, group, kind
         self.heads, self.kv_heads = heads, kv_heads
-        self.w, self.raw = {}, {}
+        self.w, self.raw, self.middle = {}, {}, {}
         self.linear("model.embed_tokens", vocab, DIM, 1.0)
         if not tied:
             self.linear("lm_head", vocab, DIM, 1.0)
@@ -57,16 +65,16 @@ class Checkpoint:
             self.linear(p + "self_attn.k_proj", kv_heads * HEAD_DIM, DIM)
             self.linear(p + "self_attn.v_proj", kv_heads * HEAD_DIM, DIM)
             self.linear(p + "self_attn.o_proj", DIM, heads * HEAD_DIM)
-            self.linear(p + "mlp.gate_proj", HIDDEN, DIM)
-            self.linear(p + "mlp.up_proj", HIDDEN, DIM)
-            self.linear(p + "mlp.down_proj", DIM, HIDDEN)
+            self.linear(p + "mlp.gate_proj", hidden, DIM)
+            self.linear(p + "mlp.up_proj", hidden, DIM)
+            self.linear(p + "mlp.down_proj", DIM, hidden)
             if qk_norm:
                 self.vector(p + "self_attn.q_norm", HEAD_DIM, sharpness)
                 self.vector(p + "self_attn.k_norm", HEAD_DIM)
         self.cfg = {
             "model_type": "qwen3" if qk_norm else "llama",
             "hidden_size": DIM,
-            "intermediate_size": HIDDEN,
+            "intermediate_size": hidden,
             "num_hidden_layers": LAYERS,
             "num_attention_heads": heads,
             "num_key_value_heads": kv_heads,
@@ -102,6 +110,7 @@ class Checkpoint:
         )
         scales, s = self.small((2 * spread / levels).astype(np.float32))
         biases, b = self.small((-spread).astype(np.float32))
+        self.middle[name] = b + 8 * s
         packed = q if self.bits == 8 else q[:, ::2] | (q[:, 1::2] << 4)
         self.raw[name + ".weight"] = ("U32", packed.copy().view(np.uint32))
         self.raw[name + ".scales"] = (self.kind, scales)
@@ -121,11 +130,12 @@ class Checkpoint:
         text = json.dumps(header).encode()
         path.write_bytes(len(text).to_bytes(8, "little") + text + data)
 
-    def forward(self, tokens):
+    def forward(self, tokens, rounded=None):
         w = self.w
-        return self.hidden(tokens) @ w.get("lm_head", w["model.embed_tokens"]).T
+        return self.hidden(tokens, rounded) @ w.get("lm_head", w["model.embed_tokens"]).T
 
-    def hidden(self, tokens):
+    def hidden(self, tokens, rounded=None):
+        """rounded marks the tokens whose activations the engine rounds to 8 bits."""
         w, n, heads, kv_heads = self.w, len(tokens), self.heads, self.kv_heads
 
         def norm(x, weight):
@@ -138,13 +148,18 @@ class Checkpoint:
             a, b = x[..., : HEAD_DIM // 2], x[..., HEAD_DIM // 2 :]
             return np.concatenate([a * cos - b * sin, a * sin + b * cos], -1)
 
+        def linear(x, name):
+            if rounded is not None:
+                x = np.where(np.asarray(rounded)[:, None], to_int8(x), x)
+            return x @ w[name].T
+
         h = w["model.embed_tokens"][tokens]
         for i in range(LAYERS):
             p = f"model.layers.{i}."
             x = norm(h, w[p + "input_layernorm"])
-            q = (x @ w[p + "self_attn.q_proj"].T).reshape(n, heads, HEAD_DIM)
-            k = (x @ w[p + "self_attn.k_proj"].T).reshape(n, kv_heads, HEAD_DIM)
-            v = (x @ w[p + "self_attn.v_proj"].T).reshape(n, kv_heads, HEAD_DIM)
+            q = linear(x, p + "self_attn.q_proj").reshape(n, heads, HEAD_DIM)
+            k = linear(x, p + "self_attn.k_proj").reshape(n, kv_heads, HEAD_DIM)
+            v = linear(x, p + "self_attn.v_proj").reshape(n, kv_heads, HEAD_DIM)
             if self.qk_norm:
                 q = norm(q, w[p + "self_attn.q_norm"])
                 k = norm(k, w[p + "self_attn.k_norm"])
@@ -155,10 +170,10 @@ class Checkpoint:
             score = np.exp(score - score.max(-1, keepdims=True))
             score /= score.sum(-1, keepdims=True)
             a = np.einsum("hij,jhd->ihd", score, v).reshape(n, -1)
-            h = h + a @ w[p + "self_attn.o_proj"].T
+            h = h + linear(a, p + "self_attn.o_proj")
             x = norm(h, w[p + "post_attention_layernorm"])
-            g, u = x @ w[p + "mlp.gate_proj"].T, x @ w[p + "mlp.up_proj"].T
-            h = h + (g / (1 + np.exp(-g)) * u) @ w[p + "mlp.down_proj"].T
+            g, u = linear(x, p + "mlp.gate_proj"), linear(x, p + "mlp.up_proj")
+            h = h + linear(g / (1 + np.exp(-g)) * u, p + "mlp.down_proj")
         return norm(h, w["model.norm"])
 
 
@@ -174,30 +189,116 @@ CASES = {
     # Attention scores that rise far above those of the first KV block. Not in bfloat,
     # which is too coarse for scores this large.
     "qwen3-sharp-f16": (4, True, "F16", True, 64, 4, 2, 8.0),
+    # Enough groups for as many simdgroups per tile as in real models.
+    "qwen3-wide": (4, True, "BF16", True, 64, 4, 2, 1.0, VOCAB, 1600),
 }
 
 
-@pytest.fixture(params=[True, False], ids=["tensor", "simd"])
-def tensor(request):
-    """Runs a test on the neural accelerators and on the path for older GPUs."""
-    return request.param
+@pytest.fixture(params=["int8", "tensor", "simd"])
+def path(request):
+    """Runs a test on the neural accelerators, with activations rounded to 8 bits in
+    large steps and without, and on the path for older GPUs."""
+    return {"tensor": request.param != "simd", "int8": request.param == "int8"}
+
+
+def rounded(model, n):
+    """Which rows of a step with n tokens the engine rounds to 8 bits, if any."""
+    return np.full(n, n > 32) if model.uses_int8 else None
 
 
 @pytest.fixture(params=CASES.values(), ids=CASES.keys())
-def loaded(request, tmp_path, tensor):
+def loaded(request, tmp_path, path):
     checkpoint = Checkpoint(tmp_path, *request.param)
-    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05, tensor=tensor)
-    if tensor and not model.has_accelerators:
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05, **path)
+    if path["tensor"] and not model.has_accelerators:
         model.close()
         pytest.skip("this GPU or macOS version has no neural accelerators")
-    assert model.uses_tensor == tensor, "the neural accelerator kernels did not build"
+    assert model.uses_tensor == path["tensor"], "the neural accelerator kernels did not build"
+    fits = checkpoint.bits == 4 and checkpoint.group == 64
+    assert model.uses_int8 == (path["int8"] and fits), "the 8-bit kernels are off"
     yield checkpoint, model
     model.close()
 
 
-def close(got, want):
-    error = np.abs(got - want).max() / np.abs(want).max()
-    assert error < 0.03, f"relative error {error:.4f}"
+def distance(got, want):
+    return np.abs(got - want).max() / np.abs(want).max()
+
+
+def close(got, want, near=None):
+    """near is the reference with 8-bit activations. Values halfway between two integers
+    may round either way, so it cannot be matched closely. But the engine must not be much
+    further from the exact reference than it is. test_multiply compares the rounding itself.
+    """
+    allowed = 0.03 if near is None else 0.03 + 2 * distance(near, want)
+    error = distance(got, want)
+    assert error < allowed, f"relative error {error:.4f}, allowed {allowed:.4f}"
+
+
+MATRICES = {
+    **{a: f"self_attn.{a}_proj" for a in "qkvo"},
+    **{a: f"mlp.{a}_proj" for a in ("gate", "up", "down")},
+}
+
+
+@pytest.mark.parametrize("n", [1, 2, 3, 5, 8, 9, 16, 32, 63, 64, 65, 100, 128])
+def test_multiply(loaded, n):
+    """Every matrix on its own. The input is the same to the last bit, so 8-bit rounding
+    must match the reference, which keeps the sum of every group exact like the engine."""
+    checkpoint, model = loaded
+    rng = np.random.default_rng(n)
+    for name, full in MATRICES.items():
+        w = checkpoint.w[f"model.layers.0.{full}"]
+        x = rng.normal(size=(n, w.shape[1])) * rng.choice([0.01, 1, 30], (n, w.shape[1]))
+        x[0, :64] = 0
+        stored, x = checkpoint.small(x.astype(np.float32))
+        got = run(model, checkpoint.kind, name, stored, len(w))
+        want = x @ w.T
+        rows = rounded(model, n) if name not in ("gate", "up") else None  # see test_mlp
+        if rows is not None and rows.any():
+            # The rounding error only meets the part of a weight above the 8th level.
+            middle = np.repeat(checkpoint.middle[f"model.layers.0.{full}"], 64, axis=1)
+            want = want + ((to_int8(x) - x) * rows[:, None]) @ (w - middle).T
+        error = np.abs(got - want).max(1) / np.abs(want).max(1)
+        assert error.max() < 0.01, f"{name}: relative error {error.max():.4f}"
+
+
+def run(model, kind, name, x, out):
+    y = np.zeros((len(x), out), np.uint16)
+    model._check(
+        model._lib.ulm_multiply(model._handle, name.encode(), x.tobytes(), len(x), y.ctypes.data)
+    )
+    return from_bfloat(y) if kind == "BF16" else y.view(np.float16)
+
+
+@pytest.mark.parametrize("n", [1, 16, 63, 64, 65, 100, 128])
+def test_mlp(loaded, n):
+    checkpoint, model = loaded
+    w = {a: checkpoint.w[f"model.layers.0.mlp.{a}_proj"].T for a in ("gate", "up", "down")}
+    x = np.random.default_rng(n).normal(size=(n, DIM))
+    _, x = checkpoint.small(x.astype(np.float32))
+    # Leave out values halfway between two integers, which may round either way.
+    groups = x.reshape(n, -1, 64)
+    codes = groups * 127 / np.abs(groups).max(-1, keepdims=True)
+    x[(np.abs(codes % 1 - 0.5) < 1e-4).reshape(x.shape)] = 0
+    stored, x = checkpoint.small(x)
+    got = run(model, checkpoint.kind, "mlp", stored, DIM)
+    rows = rounded(model, n)
+
+    def near(x):
+        return x if rows is None else np.where(rows[:, None], to_int8(x), x)
+
+    # The engine rounds with exact sums, which adds back the error's share of the bias.
+    def linear(x, name):
+        full = f"model.layers.0.mlp.{name}_proj"
+        middle = np.repeat(checkpoint.middle[full], checkpoint.group, axis=1).T
+        return x @ w[name] + (near(x) - x) @ (w[name] - middle)
+
+    g = linear(x, "gate")
+    # The engine rounds what it would have stored, a 16-bit value.
+    _, inner = checkpoint.small((g / (1 + np.exp(-g)) * linear(x, "up")).astype(np.float32))
+    want = linear(inner, "down")
+    error = np.abs(got - want).max(1) / np.abs(want).max(1)
+    assert error.max() < 0.01, f"relative error {error.max():.4f}"
 
 
 def table(model, *blocks):
@@ -212,6 +313,8 @@ def test_logits(loaded, chunk):
     checkpoint, model = loaded
     tokens = np.random.default_rng(1).integers(0, VOCAB, 100)
     want = checkpoint.forward(tokens)
+    masks = [rounded(model, len(tokens[i : i + chunk])) for i in range(0, 100, chunk)]
+    near = None if masks[0] is None else checkpoint.forward(tokens, np.concatenate(masks))
     blocks = table(model, 5, 2, 9, 0)  # out of order on purpose
     for start in range(0, 100, chunk):
         part = tokens[start : start + chunk]
@@ -219,7 +322,7 @@ def test_logits(loaded, chunk):
         slot = model.submit(part, pos, np.zeros(len(part)), blocks, [len(part) - 1], [0], [0])
         out, _ = model.wait(slot, 1)
         got = model.logits(slot, 0)
-        close(got, want[pos[-1]])
+        close(got, want[pos[-1]], None if near is None else near[pos[-1]])
         assert out[0] == got.argmax()
 
 
@@ -241,17 +344,79 @@ def test_sequences_do_not_mix(loaded, lengths):
         [0] * 3,
     )
     model.wait(slot, 3)
+    mask = rounded(model, ends[-1])
     for i, prompt in enumerate(prompts):
-        close(model.logits(slot, i), checkpoint.forward(prompt)[-1])
+        part = slice(ends[i] - len(prompt), ends[i])
+        near = None if mask is None else checkpoint.forward(prompt, mask[part])[-1]
+        close(model.logits(slot, i), checkpoint.forward(prompt)[-1], near)
+
+
+@pytest.mark.parametrize("value", [0.0, 1e-38, np.inf, np.nan])
+def test_int8_extremes(tmp_path, value):
+    """Rounding neither divides by zero nor hides a value that is not finite."""
+    checkpoint = Checkpoint(tmp_path, 4, True, "BF16", True)
+    name = "model.layers.1.input_layernorm.weight"
+    weight = checkpoint.w[name[:-7]].copy()
+    weight[:64] = value
+    checkpoint.raw[name] = ("BF16", bfloat(weight))
+    checkpoint.w[name[:-7]] = weight
+    checkpoint.save(tmp_path / "model.safetensors")
+    model = Model(tmp_path, max_context=64, max_seqs=8, max_tokens=64, kv_gb=0.05)
+    if not model.has_accelerators:
+        model.close()
+        pytest.skip("this GPU or macOS version has no neural accelerators")
+    tokens = np.random.default_rng(5).integers(0, VOCAB, 64)
+    slot = model.submit(tokens, np.arange(64), np.zeros(64), table(model, 0, 1), [63], [0], [0])
+    model.wait(slot, 1)
+    got = model.logits(slot, 0)
+    if np.isfinite(value):
+        near = checkpoint.forward(tokens, rounded(model, 64))[-1]
+        close(got, checkpoint.forward(tokens)[-1], near)
+    else:
+        assert not np.isfinite(got).any()
+    model.close()
+
+
+def test_narrow_keys(tmp_path, monkeypatch):
+    """Keys and values of 32 numbers per token do not fit the 8-bit product. They share
+    their input with the queries, which would."""
+    monkeypatch.setattr(sys.modules[__name__], "HEAD_DIM", 32)
+    checkpoint = Checkpoint(tmp_path, 4, True, "BF16", True, kv_heads=1)
+    model = Model(tmp_path, max_context=64, max_seqs=8, max_tokens=64, kv_gb=0.05)
+    tokens = np.random.default_rng(6).integers(0, VOCAB, 64)
+    slot = model.submit(tokens, np.arange(64), np.zeros(64), table(model, 0, 1), [63], [0], [0])
+    model.wait(slot, 1)
+    close(model.logits(slot, 0), checkpoint.forward(tokens)[-1])
+    model.close()
 
 
 def unit(v):
     return v / np.linalg.norm(v)
 
 
-def test_embeddings(loaded):
+def record_rounding(model, monkeypatch):
+    """Returns a dict that fills with the rounded rows of every sequence, by its tokens."""
+    submit, running, seen = model.submit, {}, {}
+
+    def spy(tokens, pos, seq, tables, *rest, **options):
+        mask = rounded(model, len(tokens))
+        for i, (token, at, s) in enumerate(zip(tokens, pos, seq)):
+            first = int(tables[int(s)][0])
+            if at == 0:
+                running[first] = ([], [])
+            running[first][0].append(int(token))
+            running[first][1].append(mask is not None and mask[i])
+            seen[tuple(running[first][0])] = list(running[first][1])
+        return submit(tokens, pos, seq, tables, *rest, **options)
+
+    monkeypatch.setattr(model, "submit", spy)
+    return seen
+
+
+def test_embeddings(loaded, monkeypatch):
     """Texts that share steps, or need several, and one that also generates."""
     checkpoint, model = loaded
+    seen = record_rounding(model, monkeypatch)
     rng = np.random.default_rng(4)
     prompts = [rng.integers(0, VOCAB, n).tolist() for n in (*range(1, 41), 100, 256)]
     requests = [Request(p, embed=DIM) for p in prompts]
@@ -262,19 +427,33 @@ def test_embeddings(loaded):
     while scheduler.busy:
         scheduler.step()
     for r in requests:
-        close(r.vector, unit(checkpoint.hidden(np.array(r.prompt))[-1]))
+        prompt, near = np.array(r.prompt), None
+        if model.uses_int8:
+            near = unit(checkpoint.hidden(prompt, seen[tuple(r.prompt)])[-1])
+        close(r.vector, unit(checkpoint.hidden(prompt)[-1]), near)
     alone = Request(prompts[20], 5)
     scheduler.add(alone)
     while scheduler.busy:
         scheduler.step()
-    assert chat.output == alone.output
+    if model.uses_int8:
+        # Which tokens share a step decides which are rounded, so the outputs may differ.
+        # But every token must be a best one, as far as rounding lets the engine tell.
+        tokens = np.array(chat.prompt + chat.output)
+        mask = np.zeros(len(tokens), bool)
+        mask[: len(chat.prompt)] = seen[tuple(chat.prompt)]
+        want, near = checkpoint.forward(tokens), checkpoint.forward(tokens, mask)
+        for i, token in enumerate(chat.output, len(chat.prompt) - 1):
+            off = (0.03 + 2 * distance(near[i], want[i])) * np.abs(want[i]).max()
+            assert want[i][token] > want[i].max() - 2 * off
+    else:
+        assert chat.output == alone.output
     assert scheduler.pool.free == model.config.blocks
 
 
-def test_odd_vocabulary_can_only_embed(tmp_path, tensor):
+def test_odd_vocabulary_can_only_embed(tmp_path, path):
     """Qwen3-Embedding has 151669 tokens, which the output kernels cannot handle."""
     checkpoint = Checkpoint(tmp_path, 4, True, "BF16", True, vocab=VOCAB + 5)
-    model = Model(tmp_path, max_context=64, max_seqs=8, max_tokens=64, kv_gb=0.05, tensor=tensor)
+    model = Model(tmp_path, max_context=64, max_seqs=8, max_tokens=64, kv_gb=0.05, **path)
     prompt = [VOCAB + 4, 3, 7]
     scheduler = Scheduler(model)
     with pytest.raises(ValueError, match="only makes embeddings"):
@@ -346,15 +525,20 @@ def test_bad_step_is_refused(loaded):
         model.submit([0], [0], [0], table(model, 0), [], [], [], hidden_rows=[1])
 
 
-def test_broken_accelerator_kernels_are_reported(tmp_path, monkeypatch, capfd):
-    """The engine falls back to the older kernels, but says so."""
-    Checkpoint(tmp_path, *CASES["qwen3-4bit"])
+def change_kernels(tmp_path, monkeypatch, change):
+    """Makes the engine load a changed copy of its kernels."""
     package = tmp_path / "package"
     package.mkdir()
     shutil.copy(engine.HERE / "libengine.dylib", package)
-    source = (engine.HERE / "kernels.metal").read_text()
-    (package / "kernels.metal").write_text(source + "\n#if TENSOR\n#error broken\n#endif\n")
+    source = change((engine.HERE / "kernels.metal").read_text())
+    (package / "kernels.metal").write_text(source)
     monkeypatch.setattr(engine, "HERE", package)
+
+
+def test_broken_accelerator_kernels_are_reported(tmp_path, monkeypatch, capfd):
+    """The engine falls back to the older kernels, but says so."""
+    Checkpoint(tmp_path, *CASES["qwen3-4bit"])
+    change_kernels(tmp_path, monkeypatch, lambda s: s + "\n#if TENSOR\n#error broken\n#endif\n")
     model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05)
     supported = model.has_accelerators
     assert not model.uses_tensor
@@ -362,3 +546,62 @@ def test_broken_accelerator_kernels_are_reported(tmp_path, monkeypatch, capfd):
     if not supported:
         pytest.skip("this GPU or macOS version has no neural accelerators")
     assert "broken" in capfd.readouterr().err
+
+
+def test_another_register_layout_is_reported(tmp_path, monkeypatch, capfd):
+    """If a macOS update moves the accelerators' registers, prompts must stay right."""
+    checkpoint = Checkpoint(tmp_path, *CASES["qwen3-4bit"])
+
+    def move(source):
+        expected = "i / (rows / 2) * 16"
+        assert source.count(expected) == 1
+        return source.replace(expected, "i / (rows / 2) * 8")
+
+    change_kernels(tmp_path, monkeypatch, move)
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05)
+    if not model.has_accelerators:
+        model.close()
+        pytest.skip("this GPU or macOS version has no neural accelerators")
+    error = capfd.readouterr().err
+    assert "the prompt attention kernels do not match" in error
+    assert "the 8-bit prompt kernels do not match" in error
+    assert model.uses_tensor and not model.uses_int8
+    check_steps(checkpoint, model, (45, 100))
+    model.close()
+
+
+def test_fewer_threads_are_enough(tmp_path, monkeypatch, capfd):
+    """Another GPU may allow a kernel fewer threads than it was written for."""
+    checkpoint = Checkpoint(tmp_path, *CASES["qwen3-4bit"])
+
+    def limit(source):
+        for name in ("qmm_tensor", "qmm_int8", "mlp_int8", "prompt_attention"):
+            kernel = f"kernel void {name}("
+            assert source.count(kernel) == 1
+            source = source.replace(kernel, f"[[max_total_threads_per_threadgroup(32)]] {kernel}")
+        return source
+
+    change_kernels(tmp_path, monkeypatch, limit)
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05)
+    if not model.has_accelerators:
+        model.close()
+        pytest.skip("this GPU or macOS version has no neural accelerators")
+    error = capfd.readouterr().err
+    assert "too few threads for the prompt attention kernels" in error
+    assert "too few threads for the 8-bit prompt kernels" in error
+    assert model.uses_tensor and not model.uses_int8
+    check_steps(checkpoint, model, (40, 43, 51, 67, 100))
+    model.close()
+
+
+def check_steps(checkpoint, model, ends):
+    """Compares a prompt that is split at these positions with the exact reference."""
+    tokens = np.random.default_rng(1).integers(0, VOCAB, ends[-1])
+    want = checkpoint.forward(tokens)
+    blocks = table(model, 5, 2, 9, 0)
+    for start, end in zip((0, *ends), ends):
+        pos = np.arange(start, end)
+        last = [len(pos) - 1]
+        slot = model.submit(tokens[pos], pos, np.zeros(len(pos)), blocks, last, [0], [0])
+        model.wait(slot, 1)
+        close(model.logits(slot, 0), want[end - 1])

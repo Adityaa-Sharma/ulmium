@@ -15,6 +15,7 @@ typedef struct {
   int32_t max_tokens;    // tokens per step
   int32_t max_outputs;   // sampled outputs per step
   int32_t tensor;        // use the neural accelerators when the GPU has them
+  int32_t int8;          // round activations to 8 bits in large steps on them
   float eps;
 } ulm_config;
 
@@ -57,8 +58,15 @@ const uint16_t* ulm_logits(ulm_engine* e, int slot);
 // The hidden states a finished step kept, after the final norm: [n_hidden][dim].
 const uint16_t* ulm_hidden(ulm_engine* e, int slot);
 
+// Multiplies n tokens [n][in] by one matrix of the first layer, such as "q", the way a
+// step of n tokens does. y is [n][out]. "mlp" runs the whole MLP, and "gate" and "up" keep
+// 16-bit activations as they are only rounded there. For tests, with no step in flight.
+int ulm_multiply(ulm_engine* e, const char* name, const uint16_t* x, int n, uint16_t* y);
+
 // Whether the kernels for the neural accelerators are in use.
 int ulm_uses_tensor(ulm_engine* e);
+// Whether large steps round activations to 8 bits.
+int ulm_uses_int8(ulm_engine* e);
 // Whether this GPU and macOS version can run them.
 int ulm_has_accelerators(ulm_engine* e);
 const char* ulm_device_name(ulm_engine* e);
