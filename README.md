@@ -6,8 +6,8 @@ Ulmium is an LLM inference engine for Apple silicon, with its own Metal kernels.
 many requests at once like vLLM and SGLang, and it does not use MLX, PyTorch or
 llama.cpp.
 
-Version 0.1 is an early build. It runs Llama and Qwen3 text models, Qwen3's mixtures
-of experts, and Qwen3 embedding models, from 4-bit and 8-bit MLX checkpoints.
+Version 0.1 is an early build. It runs Llama, Qwen3 and Gemma 4 text models, mixtures of
+experts among them, and Qwen3 embedding models, from 4-bit and 8-bit MLX checkpoints.
 
 ## How it works
 
@@ -88,5 +88,6 @@ and text-embeddings-inference.
 ## Not done yet
 
 - Reranking models, and embedding models that average their tokens
-- Gemma models and GGUF files
+- The smallest Gemma 4 models (E2B and E4B), and images and sound
+- GGUF files
 - Structured output and tool call parsing
