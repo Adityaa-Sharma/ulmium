@@ -65,18 +65,16 @@ CHARTS = {
             "16 requests": [803, 635, 392],
         },
     },
-    "total-30b": {
-        "title": "Time to finish all requests, Qwen3-30B-A3B",
-        "note": "Seconds, lower is better. 128 new tokens per request. One run each.",
+    "larger-models": {
+        "title": "Time to finish 16 requests, larger models",
+        "note": "Seconds, lower is better. 1,024 prompt and 128 new tokens per request. One run each.",
         "series": ["Ulmium", "mlx-lm", "llama.cpp"],
-        "format": "{:.2f} s",
+        "format": "{:.1f} s",
         "rows": {
-            "1 request, 128 tokens": [1.73, 1.88, 2.06],
-            "1 request, 1,024 tokens": [2.04, 2.43, 2.67],
-            "8 requests, 128 tokens": [6.04, 6.77, 6.10],
-            "8 requests, 1,024 tokens": [7.44, 11.22, 11.87],
-            "16 requests, 128 tokens": [8.97, 10.95, 10.81],
-            "16 requests, 1,024 tokens": [13.97, 19.86, 22.74],
+            "Qwen3-30B-A3B": [13.97, 19.86, 22.74],
+            "Qwen3.6-35B-A3B": [14.37, 17.67, 24.10],
+            "Gemma 4 26B-A4B": [15.71, 20.56, 25.39],
+            "Qwen3.8-27B": [51.58, 69.19, 99.37],
         },
     },
 }
