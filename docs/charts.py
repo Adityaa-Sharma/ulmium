@@ -67,14 +67,14 @@ CHARTS = {
     },
     "larger-models": {
         "title": "Time to finish 16 requests, larger models",
-        "note": "Seconds, lower is better. 1,024 prompt and 128 new tokens per request. One run each.",
+        "note": "Seconds, lower is better. 1,024 prompt and 128 new tokens per request.",
         "series": ["Ulmium", "mlx-lm", "llama.cpp"],
         "format": "{:.1f} s",
         "rows": {
-            "Qwen3-30B-A3B": [13.97, 19.86, 22.74],
-            "Qwen3.6-35B-A3B": [14.37, 17.67, 24.10],
-            "Gemma 4 26B-A4B": [15.71, 20.56, 25.39],
-            "Qwen3.8-27B": [51.58, 69.19, 99.37],
+            "Qwen3-30B-A3B": [11.97, 19.86, 22.74],
+            "Qwen3.6-35B-A3B": [13.18, 17.67, 24.10],
+            "Gemma 4 26B-A4B": [13.96, 20.56, 25.39],
+            "Qwen3.8-27B": [47.28, 69.19, 99.37],
         },
     },
 }

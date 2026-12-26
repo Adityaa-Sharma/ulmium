@@ -41,7 +41,7 @@ matrix kernels to the scheduler is written for Apple GPUs, without MLX, PyTorch 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/charts/larger-models-dark.svg">
-  <img alt="Seconds to finish 16 requests of 1,024 prompt tokens. Qwen3-30B-A3B: Ulmium 14.0, mlx-lm 19.9, llama.cpp 22.7. Qwen3.6-35B-A3B: 14.4, 17.7, 24.1. Gemma 4 26B-A4B: 15.7, 20.6, 25.4. Qwen3.8-27B: 51.6, 69.2, 99.4." src="docs/charts/larger-models-light.svg">
+  <img alt="Seconds to finish 16 requests of 1,024 prompt tokens. Qwen3-30B-A3B: Ulmium 12.0, mlx-lm 19.9, llama.cpp 22.7. Qwen3.6-35B-A3B: 13.2, 17.7, 24.1. Gemma 4 26B-A4B: 14.0, 20.6, 25.4. Qwen3.8-27B: 47.3, 69.2, 99.4." src="docs/charts/larger-models-light.svg">
 </picture>
 
 ### How we measured
@@ -51,20 +51,17 @@ weights. mlx-lm is shown in the faster of its two modes, with or without 8-bit p
 runs were made separately on a warm chip, so don't compare them with the other charts. Other
 Macs can give a different order.
 
-The larger models were timed once per row, so small gaps mean little there. With Qwen3.8-27B in
-this chart, mlx-lm ran out of memory at its default settings and used smaller prompt steps. The
-4-bit formats of llama.cpp differ from the other two engines'.
+With the larger models, mlx-lm and llama.cpp ran once per row and Ulmium two or three times, so
+small gaps mean little there. With Qwen3.8-27B in this chart, mlx-lm ran out of memory at its
+default settings and used smaller prompt steps. The 4-bit formats of llama.cpp differ from the
+other two engines'.
 
 Ulmium is not ahead everywhere:
 
-- With a single request to Qwen3-4B, generation is a tie with mlx-lm and vLLM. All three mostly
-  wait for memory.
-- With Qwen3-30B-A3B and 8 short prompts, llama.cpp generates faster (190 against 177 tokens per
-  second) and the total time is a tie.
-- With Qwen3.8-27B, mlx-lm generates slightly faster for one request and for 16 long ones. So it
-  does with Qwen3.6-35B-A3B and 8 short prompts. Two of those totals are within 2 to 4%.
-- Gemma 4 26B, Qwen3.8-27B and Qwen3.6-35B-A3B took 21 to 24 GB of memory in Ulmium, which is
-  close to the limit of a Mac with 32 GB.
+- With a single request to Qwen3-4B, generation is a tie with mlx-lm and vLLM, and with a single
+  request to Qwen3.8-27B it is a tie with mlx-lm. All of them mostly wait for memory.
+- The larger models took 17 to 24 GB of memory in Ulmium. From about 21 GB on, that is close to
+  the limit of a Mac with 32 GB. It reserves memory for many requests even when there is only one.
 
 [docs/benchmarks.md](docs/benchmarks.md) has every table, version, setting and command, and a
 comparison of embedding speed with llama.cpp and text-embeddings-inference.
