@@ -20,9 +20,10 @@ class Config(C.Structure):
         (name, C.c_int32)
         for name in (
             "vocab dim hidden layers heads kv_heads head_dim bits group qk_norm bfloat "
-            "block_tokens blocks max_blocks max_tokens max_outputs tensor int8 experts chosen"
+            "block_tokens blocks max_blocks max_tokens max_outputs tensor int8 experts chosen "
+            "expert_hidden router_bits gemma"
         ).split()
-    ] + [("eps", C.c_float)]
+    ] + [("eps", C.c_float), ("softcap", C.c_float)]
 
 
 class EngineError(RuntimeError):
@@ -40,7 +41,7 @@ def _library():
         ("ulm_create", p, [C.POINTER(Config), s, p]),
         ("ulm_destroy", None, [p]),
         ("ulm_add_file", i, [p, s, C.c_uint64]),
-        ("ulm_set_tensor", i, [p, s, i, C.c_uint64]),
+        ("ulm_set_tensor", i, [p, s, i, C.c_uint64, C.c_uint64]),
         ("ulm_finalize", i, [p]),
         ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p, i, p]),
         ("ulm_wait", i, [p, i, p, C.POINTER(C.c_double)]),
@@ -84,14 +85,14 @@ def scratch_bytes(c: Config) -> int:
     half = 3 * c.dim + 3 * q + 2 * kv + MAX_IN_FLIGHT * c.dim
     rounding = widest + 12 * widest // c.group
     step = rows * (28 + 4 * c.max_blocks) + 2 * outputs * c.vocab
+    mlp = rows * (4 * c.hidden + 8 * c.hidden // c.group)
     if c.experts:
         pairs = rows * c.chosen  # of a token and an expert
         inner = pairs + 64 * c.experts
-        mlp = pairs * (2 * c.dim + 8) + rows * 2 * c.experts + 4 * inner
-    else:
-        inner = rows
-        mlp = rows * 2 * c.hidden
-    mlp += inner * (2 * c.hidden + 8 * c.hidden // c.group)
+        mlp += pairs * (2 * c.dim + 8) + rows * 2 * c.experts
+        mlp += inner * (4 + 2 * c.expert_hidden + 8 * c.expert_hidden // c.group)
+        if c.hidden:  # both kinds of MLP at once, so not in the same memory
+            mlp += rows * (7 * c.dim + 12 * c.dim // c.group)
     return rows * (2 * half + rounding) + mlp + 2 * outputs * c.dim + MAX_IN_FLIGHT * step
 
 
@@ -111,6 +112,20 @@ def plan_memory(room: int, tables: int, block: int, context: int, seqs: int, kv:
     return blocks, min(context, blocks * BLOCK_TOKENS), int8
 
 
+def router_bits(quant: dict) -> int:
+    """The matrices that pick the experts may have more bits than the rest of the model."""
+    others = {name: v for name, v in quant.items() if isinstance(v, dict)}
+    if not others:
+        return quant["bits"]
+    kinds = {(v.get("bits"), v.get("group_size"), v.get("mode", "affine")) for v in others.values()}
+    group = quant["group_size"]
+    if kinds not in ({(4, group, "affine")}, {(8, group, "affine")}) or not all(
+        name.endswith((".mlp.gate", ".router.proj")) for name in others
+    ):
+        raise EngineError("mixed quantization is only supported for routers")
+    return kinds.pop()[0]
+
+
 def read_header(path: Path) -> tuple[dict, int]:
     """Returns a safetensors header and the offset of its tensor data."""
     with open(path, "rb") as f:
@@ -121,7 +136,7 @@ def read_header(path: Path) -> tuple[dict, int]:
 
 
 class Model:
-    """A quantized Llama, Qwen3 or Qwen3 MoE checkpoint in the MLX safetensors format."""
+    """A quantized Llama, Qwen3 or Gemma 4 checkpoint in the MLX safetensors format."""
 
     def __init__(
         self,
@@ -141,10 +156,15 @@ class Model:
         self._handle = None
         path = Path(path)
         cfg = json.loads((path / "config.json").read_text())
+        # Models that also read images describe their text part separately, and name its
+        # tensors like this.
+        prefix = "language_model." if "text_config" in cfg else ""
+        cfg |= cfg.get("text_config", {})
         kind = cfg.get("model_type")
-        if kind not in ("llama", "qwen3", "qwen3_moe"):
+        if kind not in ("llama", "qwen3", "qwen3_moe", "gemma4_text"):
             raise EngineError(
-                f"unsupported model type {kind!r}: this version runs llama, qwen3 and qwen3_moe"
+                f"unsupported model type {kind!r}: this version runs llama, qwen3, qwen3_moe "
+                "and gemma4"
             )
         if cfg.get("attention_bias") or cfg.get("mlp_bias"):
             raise EngineError("models with bias terms are not supported yet")
@@ -157,8 +177,6 @@ class Model:
                 "the checkpoint must be 4-bit or 8-bit MLX affine quantized, for example "
                 "mlx-community/Qwen3-0.6B-4bit"
             )
-        if any(isinstance(v, dict) for v in quant.values()):
-            raise EngineError("mixed quantization is not supported yet")
 
         heads = cfg["num_attention_heads"]
         kv_heads = cfg.get("num_key_value_heads") or heads
@@ -166,17 +184,25 @@ class Model:
         dim, hidden, vocab = cfg["hidden_size"], cfg["intermediate_size"], cfg["vocab_size"]
         experts = chosen = 0
         if kind == "qwen3_moe":
-            hidden = cfg["moe_intermediate_size"]
+            hidden = 0
             experts, chosen = cfg["num_experts"], cfg["num_experts_per_tok"]
             if cfg.get("mlp_only_layers") or cfg.get("decoder_sparse_step", 1) != 1:
                 raise EngineError("layers without experts among others are not supported yet")
             if not cfg.get("norm_topk_prob"):
                 raise EngineError("norm_topk_prob=false is not supported yet")
-            if experts > 256 or not 1 <= chosen <= min(8, experts):
-                raise EngineError(f"{chosen} of {experts} experts per token are not supported yet")
+        gemma = kind == "gemma4_text"
+        if gemma:
+            if cfg.get("hidden_size_per_layer_input") or cfg.get("num_kv_shared_layers"):
+                raise EngineError("the smallest Gemma 4 models (E2B, E4B) are not supported yet")
+            if cfg.get("enable_moe_block"):  # beside a plain MLP
+                experts, chosen = cfg["num_experts"], cfg["top_k_experts"]
+        if experts and (experts > 256 or not 1 <= chosen <= min(8, experts)):
+            raise EngineError(f"{chosen} of {experts} experts per token are not supported yet")
+        expert_hidden = cfg["moe_intermediate_size"] if experts else 0
         for name, size, by in [
             ("hidden_size", dim, 64),
-            ("moe_intermediate_size" if experts else "intermediate_size", hidden, 64),
+            ("intermediate_size", hidden, 64),
+            ("moe_intermediate_size", expert_hidden, 64),
             ("head_dim", head_dim, 32),
             ("num_experts", experts, 8),
         ]:
@@ -194,14 +220,14 @@ class Model:
         if not files:
             raise EngineError(f"no safetensors files in {path}")
         headers = [read_header(f) for f in files]
+        headers = [
+            ({k.removeprefix(prefix): v for k, v in h.items() if k.startswith(prefix)}, start)
+            for h, start in headers
+        ]
         tensors = {k: v for h, _ in headers for k, v in h.items()}
-        types = {v["dtype"] for k, v in tensors.items() if k.endswith(".scales")}
-        types |= {v["dtype"] for k, v in tensors.items() if "norm" in k}
+        types = {v["dtype"] for k, v in tensors.items() if "scal" in k or "norm" in k}
         if types not in ({"BF16"}, {"F16"}):
             raise EngineError(f"unsupported scale types {sorted(types)}")
-        self._check_shapes(
-            tensors, dim, hidden, vocab, heads, kv_heads, head_dim, experts, bits, group
-        )
 
         lib = self._lib = _library()
         self.max_context = min(max_context, cfg.get("max_position_embeddings") or max_context)
@@ -227,9 +253,13 @@ class Model:
             int8=int8,
             experts=experts,
             chosen=chosen,
+            expert_hidden=expert_hidden,
+            router_bits=router_bits(quant),
+            gemma=gemma,
             eps=cfg["rms_norm_eps"],
+            softcap=(gemma and cfg.get("final_logit_softcapping")) or 0,
         )
-        weights = sum(f.stat().st_size for f in files)
+        weights = sum(v["data_offsets"][1] - v["data_offsets"][0] for v in tensors.values())
         tables = 0
         if tensor and int8 and bits == 4 and group == 64:
             # Those of the experts take the place of their scales and biases.
@@ -238,7 +268,7 @@ class Model:
                 for k, v in tensors.items()
                 if k.startswith("model.layers.")
                 and k.endswith("_proj.scales")
-                and ".switch_mlp." not in k
+                and ".switch_" not in k
             )
         self._plan(weights, tables, block_bytes, max_seqs, kv_gb)
         source = (HERE / "kernels.metal").read_bytes()
@@ -249,10 +279,10 @@ class Model:
         for file, (header, start) in zip(files, headers):
             index = self._check(lib.ulm_add_file(self._handle, str(file).encode(), start))
             for name, info in header.items():
-                offset = info["data_offsets"][0]
-                if offset % 4:
-                    raise EngineError(f"tensor {name} is not aligned to 4 bytes")
-                self._check(lib.ulm_set_tensor(self._handle, name.encode(), index, offset))
+                first, last = info["data_offsets"]
+                self._check(
+                    lib.ulm_set_tensor(self._handle, name.encode(), index, first, last - first)
+                )
         self._check(lib.ulm_finalize(self._handle))
         self.device = lib.ulm_device_name(self._handle).decode()
         self.uses_tensor = bool(lib.ulm_uses_tensor(self._handle))
@@ -292,33 +322,6 @@ class Model:
                 f"ulmium: memory for {self.max_context} tokens of context, not {asked}",
                 file=sys.stderr,
             )
-
-    @staticmethod
-    def _check_shapes(tensors, dim, hidden, vocab, heads, kv_heads, head_dim, experts, bits, group):
-        # The GPU does not check bounds, so a wrong shape must be caught here.
-        sizes = {
-            "embed_tokens": (vocab, dim),
-            "lm_head": (vocab, dim),
-            "q_proj": (heads * head_dim, dim),
-            "k_proj": (kv_heads * head_dim, dim),
-            "v_proj": (kv_heads * head_dim, dim),
-            "o_proj": (dim, heads * head_dim),
-            "gate": (experts, dim),
-            "gate_proj": (hidden, dim),
-            "up_proj": (hidden, dim),
-            "down_proj": (dim, hidden),
-        }
-        for name, info in tensors.items():
-            parts = name.split(".")
-            if len(parts) < 2 or parts[-2] not in sizes:
-                continue
-            out, width = sizes[parts[-2]]
-            packed = parts[-1] == "weight"
-            want = [out, width * bits // 32] if packed else [out, width // group]
-            if "switch_mlp" in parts:  # the matrices of all experts, one after the other
-                want.insert(0, experts)
-            if info["shape"] != want or (packed and info["dtype"] != "U32"):
-                raise EngineError(f"{name} is {info['dtype']}{info['shape']}, expected {want}")
 
     def _check(self, code: int) -> int:
         if code < 0:
@@ -363,7 +366,9 @@ class Model:
 
     def logits(self, slot: int, row: int) -> np.ndarray:
         """Copies one row of a finished step's logits as float32."""
-        return self._read(self._lib.ulm_logits(self._handle, slot), row, 1, self.config.vocab)[0]
+        c = self.config
+        out = self._read(self._lib.ulm_logits(self._handle, slot), row, 1, c.vocab)[0]
+        return c.softcap * np.tanh(out / c.softcap) if c.softcap else out
 
     def hidden(self, slot: int, rows: int) -> np.ndarray:
         """Copies the hidden states that a finished step kept, as float32."""

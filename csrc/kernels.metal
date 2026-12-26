@@ -7,6 +7,8 @@
 //   GROUP    weights per quantization group
 //   DIM, HEADS, KV_HEADS, HEAD_DIM, VOCAB, QK_NORM, EPS
 //   EXPERTS, CHOSEN  experts per layer and per token, or 0 for models without them
+//   GEMMA    whether it is a Gemma model, whose layers have more norms and scales
+//   SOFTCAP  limit of the logits, which come close to it but do not pass it, or 0
 //   SHARE    query heads per attention threadgroup, which read one KV head
 //   BLOCK    tokens per KV block
 //   MAX_BLOCKS  entries per sequence in the block table
@@ -48,7 +50,22 @@ kernel void embed(device const uchar* w [[buffer(0)]],
   if (id < 0) id = previous[-1 - id];
   ulong g = ulong(id) * (DIM / GROUP) + p.x / GROUP;
   device const uchar* row = w + ulong(id) * (DIM * BITS / 8);
-  h[p.y * DIM + p.x] = T(float(scales[g]) * float(unpack(row, p.x)) + float(biases[g]));
+  float v = float(scales[g]) * float(unpack(row, p.x)) + float(biases[g]);
+#if GEMMA
+  v *= float(T(sqrt(float(DIM))));  // rounded like this in training too
+#endif
+  h[p.y * DIM + p.x] = T(v);
+}
+
+// The activation function of the MLPs' gates.
+template <typename V>
+inline V activate(V x) {
+#if GEMMA
+  // GELU with tanh, where (1 + tanh(y)) / 2 = 1 / (1 + exp(-2 * y)). exp must stay finite.
+  return x / (1.0f + exp(min(-1.5957691f * (x + 0.044715f * x * x * x), V(80.0f))));
+#else
+  return x / (1.0f + exp(-x));
+#endif
 }
 
 // ---------------------------------------------------------------- linear
@@ -659,7 +676,7 @@ inline void make_inner(device const uchar* gate,
   bool2 bad = false;
 #pragma clang loop unroll(full)
   for (int k = 0; k < 8; k++) {
-    const vec<T, 4> v = vec<T, 4>(g[k] / (1.0f + exp(-g[k])) * u[k]);
+    const vec<T, 4> v = vec<T, 4>(activate(g[k]) * u[k]);
     const float4 f = u[k] = float4(v), m = abs(f);
     bad[k % 2] = bad[k % 2] || any((uint4(as_type<ushort4>(v)) & exponent) == exponent);
     largest[k % 2] = max(largest[k % 2], max(max(m.x, m.y), max(m.z, m.w)));
@@ -717,11 +734,22 @@ kernel void mlp_int8(device const uchar* gate [[buffer(0)]],
 
 // ---------------------------------------------------------------- norms, MLP
 
-// Optionally h += d, then out = rms_norm(h) * weight. ADD is function constant 2.
-// One threadgroup per token. Every other stage waits for this one, so it is spread
-// over several simdgroups.
-constant bool ADD [[function_constant(2)]];
+// The norms have one threadgroup per token. Every other stage waits for them, so they are
+// spread over several simdgroups.
 constant constexpr int NORM_SGS = 8;
+
+// 1 / RMS of a token's DIM values. Every thread brings the squares of its own, added up.
+template <typename V>
+inline V inverse_rms(V squares, uint sg, threadgroup V* sums) {
+  sums[sg] = simd_sum(squares);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  V all = 0;
+  for (int i = 0; i < NORM_SGS; i++) all += sums[i];
+  return rsqrt(all / DIM + EPS);
+}
+
+// Optionally h += d, then out = rms_norm(h) * weight. ADD is function constant 2.
+constant bool ADD [[function_constant(2)]];
 kernel void add_norm(device T* h [[buffer(0)]],
                      device const T* d [[buffer(1)]],
                      device const T* weight [[buffer(2)]],
@@ -743,20 +771,112 @@ kernel void add_norm(device T* h [[buffer(0)]],
     }
     ss += v * v;
   }
-  sums[sg] = simd_sum(ss);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  ss = 0;
-  for (int i = 0; i < NORM_SGS; i++) ss += sums[i];
-  const float inv = rsqrt(ss / DIM + EPS);
+  const float inv = inverse_rms(ss, sg, sums);
   for (int i = tid; i < DIM; i += NORM_SGS * 32)
     out[i] = T(float(h[i]) * inv * float(weight[i]));
 }
 
+#if GEMMA
+// Gemma also normalizes what attention and the MLPs made before it adds them to h.
+
+// h += rms_norm(d) * after. The MLPs then read h through norms that differ in their
+// weights only.
+kernel void add_attention(device T* h [[buffer(0)]],
+                          device const T* d [[buffer(1)]],
+                          device const T* after [[buffer(2)]],
+                          device const T* weight [[buffer(3)]],
+                          device T* x [[buffer(4)]],
+#if EXPERTS
+                          device const T* expert_weight [[buffer(5)]],
+                          device T* expert_x [[buffer(6)]],
+                          device const T* router_weight [[buffer(7)]],
+                          device T* router_x [[buffer(8)]],
+#endif
+                          uint tok [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]],
+                          threadgroup float* sums [[threadgroup(0)]]) {
+  const int start = tok * DIM + tid, stop = tok * DIM + DIM;
+  float ss = 0;
+  for (int i = start; i < stop; i += NORM_SGS * 32) ss += float(d[i]) * float(d[i]);
+  const float inv_d = inverse_rms(ss, sg, sums);
+  ss = 0;
+  for (int i = start, w = tid; i < stop; i += NORM_SGS * 32, w += NORM_SGS * 32) {
+    const T v = T(float(h[i]) + float(d[i]) * inv_d * float(after[w]));
+    h[i] = v;
+    ss += float(v) * float(v);
+  }
+  const float inv = inverse_rms(ss, sg, sums + NORM_SGS);
+  for (int i = start, w = tid; i < stop; i += NORM_SGS * 32, w += NORM_SGS * 32) {
+    const float v = float(h[i]) * inv;
+    x[i] = T(v * float(weight[w]));
+#if EXPERTS
+    expert_x[i] = T(v * float(expert_weight[w]));
+    router_x[i] = T(v * float(router_weight[w]) * rsqrt(float(DIM)));
+#endif
+  }
+}
+
+// h = (h + rms_norm(d) * after) * scale, then x = rms_norm(h) * weight for the next layer.
+// With experts, d is first replaced by the sum of two norms: of what the plain MLP made and
+// of what the experts made.
+kernel void add_mlps(device T* h [[buffer(0)]],
+                     device const T* d [[buffer(1)]],
+                     device const T* after [[buffer(2)]],
+                     device const T* weight [[buffer(3)]],
+                     device T* x [[buffer(4)]],
+                     device const T* scale [[buffer(5)]],
+#if EXPERTS
+                     device const T* after_plain [[buffer(6)]],
+                     device const T* mixed [[buffer(7)]],
+                     device const T* after_experts [[buffer(8)]],
+#endif
+                     uint tok [[threadgroup_position_in_grid]],
+                     uint tid [[thread_index_in_threadgroup]],
+                     uint sg [[simdgroup_index_in_threadgroup]],
+                     threadgroup float* sums [[threadgroup(0)]]) {
+  constexpr int MINE = (DIM - 1) / (NORM_SGS * 32) + 1;  // values per thread
+  h += tok * DIM + tid;
+  d += tok * DIM + tid;
+  x += tok * DIM + tid;
+  const int mine = (DIM - 1 - int(tid) + NORM_SGS * 32) / (NORM_SGS * 32);
+  float made[MINE];
+#if EXPERTS
+  mixed += tok * DIM + tid;
+  float2 both = 0;
+  for (int k = 0, i = 0; k < mine; k++, i += NORM_SGS * 32) {
+    const float2 v = float2(d[i], mixed[i]);
+    both += v * v;
+  }
+  const float2 inv_both = inverse_rms(both, sg, (threadgroup float2*)sums);
+  sums += 2 * NORM_SGS;
+#endif
+  float ss = 0;
+  for (int k = 0, i = 0; k < mine; k++, i += NORM_SGS * 32) {
+    made[k] = d[i];
+#if EXPERTS
+    made[k] = made[k] * inv_both.x * float(after_plain[tid + i]) +
+              float(mixed[i]) * inv_both.y * float(after_experts[tid + i]);
+#endif
+    ss += made[k] * made[k];
+  }
+  const float inv_made = inverse_rms(ss, sg, sums);
+  ss = 0;
+  for (int k = 0, i = 0; k < mine; k++, i += NORM_SGS * 32) {
+    const T v = T((float(h[i]) + made[k] * inv_made * float(after[tid + i])) * float(*scale));
+    h[i] = v;
+    ss += float(v) * float(v);
+  }
+  const float inv = inverse_rms(ss, sg, sums + NORM_SGS);
+  for (int k = 0, i = 0; k < mine; k++, i += NORM_SGS * 32)
+    x[i] = T(float(h[i]) * inv * float(weight[tid + i]));
+}
+#endif
+
 kernel void swiglu(device const T* gate [[buffer(0)]],
                    device T* up [[buffer(1)]],
                    uint i [[thread_position_in_grid]]) {
-  float g = gate[i];
-  up[i] = T(g / (1.0f + exp(-g)) * float(up[i]));
+  up[i] = T(activate(float(gate[i])) * float(up[i]));
 }
 
 // ---------------------------------------------------------------- experts
@@ -778,6 +898,9 @@ kernel void route(device const T* scores [[buffer(0)]],
                   device Tile* tiles [[buffer(3)]],
                   device uint* grids [[buffer(4)]],     // of expert_in and expert_out
                   constant uint4& step [[buffer(5)]],  // tokens, ROWS, threadgroups per tile
+#if GEMMA
+                  device const T* expert_scales [[buffer(6)]],
+#endif
                   uint tid [[thread_index_in_threadgroup]],
                   uint threads [[threads_per_threadgroup]],
                   uint sg [[simdgroup_index_in_threadgroup]],
@@ -815,7 +938,11 @@ kernel void route(device const T* scores [[buffer(0)]],
     const float weight = lane < CHOSEN ? exp(mine - highest) : 0;
     const float total = simd_sum(weight);
     if (lane < CHOSEN) {
-      shares[t * CHOSEN + lane] = weight / total;
+      float share = weight / total;
+#if GEMMA
+      share *= float(expert_scales[expert]);
+#endif
+      shares[t * CHOSEN + lane] = share;
       best[t * CHOSEN + lane] = expert;
       atomic_fetch_add_explicit(&next[expert], 1, memory_order_relaxed);
     }
@@ -901,7 +1028,7 @@ kernel void expert_in(device const uchar* gate [[buffer(0)]],
 #pragma clang loop unroll(full)
     for (int o = 0; o < OUTS; o++) {
       const float a = simd_sum(g[r][o]), b = simd_sum(u[r][o]);
-      inner[r * OUT + o] = T(a / (1.0f + exp(-a)) * b);
+      inner[r * OUT + o] = T(activate(a) * b);
     }
 }
 template [[host_name("expert_in1")]] kernel decltype(expert_in<1, 1>) expert_in<1, 1>;
@@ -1383,6 +1510,8 @@ kernel void sample(device const T* logits [[buffer(0)]],
   for (int i = tid; i < VOCAB; i += threads) {
     float v = logits[i];
     if (s.temperature > 0) {
+      // Not in the logits themselves, as it keeps their order. tanh must stay finite.
+      if (SOFTCAP > 0) v = SOFTCAP * tanh(clamp(v / SOFTCAP, -10.0f, 10.0f));
       // 23 bits, so that adding a half is exact and u stays below 1. The fast log
       // is too coarse near 1, where the largest noise comes from.
       float u = (float(hash(hash(s.seed) + uint(i)) >> 9) + 0.5f) * 0x1p-23f;
