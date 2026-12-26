@@ -136,7 +136,7 @@ Ulmium loads 4-bit and 8-bit MLX checkpoints of these families. Text only, for n
 | Qwen3 | 0.6B, 4B, 14B, 32B |
 | Qwen3 mixture of experts | 30B-A3B |
 | Qwen3.5, 3.6 and 3.8 | Qwen3.8-27B, Qwen3.6-35B-A3B |
-| Gemma 3 | not yet, support is new |
+| Gemma 3 | 12B |
 | Gemma 4 | 26B-A4B |
 | Llama | tested with small random models only |
 | Qwen3-Embedding | 0.6B |
