@@ -1045,9 +1045,45 @@ struct AnyTokens {
   device const T* row(int t) const { return x[t]; }
 };
 
-// The gate and up products and SwiGLU. inner is [tile][ROWS][OUT]. A threadgroup is 2
+// With several requests, most tiles are not full: few tokens choose the same expert. So the
+// kernels only calculate the rows a tile has. Tiles have up to MOST rows, of which `rows.run`
+// gets the number as a constant.
+template <int MOST, typename Rows>
+inline void run_rows(uint count, thread const Rows& rows) {
+  if (MOST == 1 || count == 1) return rows.template run<1>();
+  if (count == 2) return rows.template run<2>();
+  if (count == 3) return rows.template run<3>();
+  rows.template run<4>();
+}
+
+// The gate and up products and SwiGLU. inner is [tile][MOST][OUT]. A threadgroup is 2
 // simdgroups with OUTS outputs each.
-template <int ROWS, int OUTS>
+template <int OUTS>
+struct InnerRows {
+  device const uchar *gate, *up;
+  Stacked<true> gate_scales, up_scales;
+  device const T* x;
+  device const uint* pairs;
+  device T* inner;
+  uint lane;
+  template <int ROWS>
+  void run() const {
+    AnyTokens<ROWS> inputs;
+#pragma clang loop unroll(full)
+    for (int r = 0; r < ROWS; r++) inputs.x[r] = x + pairs[r] / CHOSEN * IN;
+    float g[ROWS][OUTS] = {}, u[ROWS][OUTS] = {};
+    add_products(gate, gate_scales, inputs, lane, g);
+    add_products(up, up_scales, inputs, lane, u);
+#pragma clang loop unroll(full)
+    for (int r = 0; r < ROWS; r++)
+#pragma clang loop unroll(full)
+      for (int o = 0; o < OUTS; o++) {
+        const float a = simd_sum(g[r][o]), b = simd_sum(u[r][o]);
+        inner[r * OUT + o] = T(activate(a) * b);
+      }
+  }
+};
+template <int MOST, int OUTS>
 kernel void expert_in(device const uchar* gate [[buffer(0)]],
                       device const T* gate_scales [[buffer(1)]],
                       device const T* gate_biases [[buffer(2)]],
@@ -1064,27 +1100,38 @@ kernel void expert_in(device const uchar* gate [[buffer(0)]],
   const Tile tile = tiles[tg.y];
   const uint col = (tg.x * 2 + sg) * OUTS;
   const ulong out0 = ulong(tile.expert) * OUT + col, start = out0 * (IN * BITS / 8);
-  AnyTokens<ROWS> inputs;
-#pragma clang loop unroll(full)
-  for (uint r = 0; r < ROWS; r++)  // rows past the last pair repeat the first
-    inputs.x[r] = x + pairs[tg.y * ROWS + (r < tile.count ? r : 0)] / CHOSEN * IN;
-  float g[ROWS][OUTS] = {}, u[ROWS][OUTS] = {};
-  add_products(gate + start, Stacked<true>{gate_scales, gate_biases, out0}, inputs, lane, g);
-  add_products(up + start, Stacked<true>{up_scales, up_biases, out0}, inputs, lane, u);
-  inner += tg.y * ROWS * OUT + col;
-#pragma clang loop unroll(full)
-  for (int r = 0; r < ROWS; r++)
-#pragma clang loop unroll(full)
-    for (int o = 0; o < OUTS; o++) {
-      const float a = simd_sum(g[r][o]), b = simd_sum(u[r][o]);
-      inner[r * OUT + o] = T(activate(a) * b);
-    }
+  run_rows<MOST>(tile.count, InnerRows<OUTS>{gate + start,
+                                             up + start,
+                                             {gate_scales, gate_biases, out0},
+                                             {up_scales, up_biases, out0},
+                                             x,
+                                             pairs + tg.y * MOST,
+                                             inner + tg.y * MOST * OUT + col,
+                                             lane});
 }
 template [[host_name("expert_in1")]] kernel decltype(expert_in<1, 1>) expert_in<1, 1>;
 template [[host_name("expert_in4")]] kernel decltype(expert_in<4, 2>) expert_in<4, 2>;
 
 // The down product. y is [pair][OUT].
-template <int ROWS, int OUTS>
+template <int OUTS>
+struct OuterRows {
+  device const uchar* w;
+  Stacked<false> scales;
+  device const T* inner;
+  device const uint* pairs;
+  device T* y;
+  uint lane;
+  template <int ROWS>
+  void run() const {
+    float acc[ROWS][OUTS] = {};
+    add_products(w, scales, InOrder{inner}, lane, acc);
+#pragma clang loop unroll(full)
+    for (int r = 0; r < ROWS; r++)
+#pragma clang loop unroll(full)
+      for (int o = 0; o < OUTS; o++) y[pairs[r] * OUT + o] = T(simd_sum(acc[r][o]));
+  }
+};
+template <int MOST, int OUTS>
 kernel void expert_out(device const uchar* w [[buffer(0)]],
                        device const T* scales [[buffer(1)]],
                        device const T* biases [[buffer(2)]],
@@ -1098,17 +1145,12 @@ kernel void expert_out(device const uchar* w [[buffer(0)]],
   const Tile tile = tiles[tg.y];
   const uint col = (tg.x * 2 + sg) * OUTS;
   const ulong out0 = ulong(tile.expert) * OUT + col;
-  float acc[ROWS][OUTS] = {};
-  add_products(w + out0 * (IN * BITS / 8), Stacked<false>{scales, biases, out0},
-               InOrder{inner + tg.y * ROWS * IN}, lane, acc);
-#pragma clang loop unroll(full)
-  for (uint r = 0; r < ROWS; r++)
-#pragma clang loop unroll(full)
-    for (int o = 0; o < OUTS; o++) {
-      const float v = simd_sum(acc[r][o]);
-      // Rows past the last pair have no place of their own in y.
-      if (r < tile.count) y[pairs[tg.y * ROWS + r] * OUT + col + o] = T(v);
-    }
+  run_rows<MOST>(tile.count, OuterRows<OUTS>{w + out0 * (IN * BITS / 8),
+                                             {scales, biases, out0},
+                                             inner + tg.y * MOST * IN,
+                                             pairs + tg.y * MOST,
+                                             y + col,
+                                             lane});
 }
 template [[host_name("expert_out1")]] kernel decltype(expert_out<1, 4>) expert_out<1, 4>;
 template [[host_name("expert_out4")]] kernel decltype(expert_out<4, 2>) expert_out<4, 2>;
