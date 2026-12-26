@@ -16,6 +16,8 @@ typedef struct {
   int32_t max_outputs;   // sampled outputs per step
   int32_t tensor;        // use the neural accelerators when the GPU has them
   int32_t int8;          // round activations to 8 bits in large steps on them
+  int32_t experts;       // experts per layer, or 0 for a plain MLP. hidden is their size
+  int32_t chosen;        // experts that each token goes through
   float eps;
 } ulm_config;
 
@@ -60,7 +62,8 @@ const uint16_t* ulm_hidden(ulm_engine* e, int slot);
 
 // Multiplies n tokens [n][in] by one matrix of the first layer, such as "q", the way a
 // step of n tokens does. y is [n][out]. "mlp" runs the whole MLP, and "gate" and "up" keep
-// 16-bit activations as they are only rounded there. For tests, with no step in flight.
+// 16-bit activations as they are only rounded there. With experts, "router" is the only
+// other matrix of an MLP. For tests, with no step in flight.
 int ulm_multiply(ulm_engine* e, const char* name, const uint16_t* x, int n, uint16_t* y);
 
 // Whether the kernels for the neural accelerators are in use.
