@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="250" viewBox="0 0 800 250" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img">
+<title>Average wait for the first token, Qwen3-4B server</title>
+<text x="0" y="20" font-size="18" fill="#191919" font-weight="600">Average wait for the first token, Qwen3-4B server</text>
+<text x="0" y="42" font-size="13" fill="#666666" >Seconds, lower is better. 1,024 prompt tokens per request, all sent at once.</text>
+<rect x="190" y="64" width="12" height="12" rx="3" fill="#257de0"/>
+<text x="208" y="75" font-size="13" fill="#191919" >Ulmium</text>
+<rect x="282" y="64" width="12" height="12" rx="3" fill="#f2a600"/>
+<text x="300" y="75" font-size="13" fill="#191919" >vLLM</text>
+<text x="178" y="121.5" font-size="13" fill="#191919" text-anchor="end">1 request</text>
+<path fill="#257de0" d="M190 100h21.4q4 0 4 4v8q0 4 -4 4h-21.4z"/>
+<text x="222.4" y="112.5" font-size="12" fill="#191919" font-weight="600">0.28 s</text>
+<path fill="#f2a600" d="M190 118h39.2q4 0 4 4v8q0 4 -4 4h-39.2z"/>
+<text x="240.2" y="130.5" font-size="12" fill="#191919" >0.48 s</text>
+<text x="178" y="173.5" font-size="13" fill="#191919" text-anchor="end">8 requests</text>
+<path fill="#257de0" d="M190 152h121.5q4 0 4 4v8q0 4 -4 4h-121.5z"/>
+<text x="322.5" y="164.5" font-size="12" fill="#191919" font-weight="600">1.39 s</text>
+<path fill="#f2a600" d="M190 170h283.8q4 0 4 4v8q0 4 -4 4h-283.8z"/>
+<text x="484.8" y="182.5" font-size="12" fill="#191919" >3.20 s</text>
+<text x="178" y="225.5" font-size="13" fill="#191919" text-anchor="end">16 requests</text>
+<path fill="#257de0" d="M190 204h231.0q4 0 4 4v8q0 4 -4 4h-231.0z"/>
+<text x="432.0" y="216.5" font-size="12" fill="#191919" font-weight="600">2.61 s</text>
+<path fill="#f2a600" d="M190 222h536.0q4 0 4 4v8q0 4 -4 4h-536.0z"/>
+<text x="737.0" y="234.5" font-size="12" fill="#191919" >6.00 s</text>
+<path d="M189.5 94V244" stroke="#c2c2c2" fill="none"/>
+</svg>
