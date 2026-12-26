@@ -12,7 +12,8 @@
 //   GATED    whether attention's results are multiplied by a gate, which comes with the query
 //   DELTA_KEYS, DELTA_VALUES  heads of linear attention, or 0 for models without it
 //   EXPERTS, CHOSEN  experts per layer and per token, or 0 for models without them
-//   GEMMA    whether it is a Gemma model, whose layers have more norms and scales
+//   GEMMA    3 or 4 for these generations of Gemma, whose layers have more norms, or 0
+//   SCORE_SCALE  what attention scores are multiplied by
 //   SOFTCAP  limit of the logits, which come close to it but do not pass it, or 0
 //   SHARE    query heads per attention threadgroup, which read one KV head
 //   SPLIT    simdgroups that share the head elements of a query in prompt_attention
@@ -34,6 +35,9 @@ constant int IN [[function_constant(0)]];
 constant int OUT [[function_constant(1)]];
 
 inline float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
+
+// What a norm multiplies by. Gemma 3 stores how far that is from 1.
+inline float gain(T weight) { return GEMMA == 3 ? 1.0f + float(weight) : float(weight); }
 
 #if TENSOR
 constant constexpr auto ADD_UP = mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate;
@@ -791,11 +795,18 @@ kernel void add_norm(device T* h [[buffer(0)]],
   }
   const float inv = inverse_rms(ss, sg, sums);
   for (int i = tid; i < DIM; i += NORM_SGS * 32)
-    out[i] = T(float(h[i]) * inv * float(weight[i]));
+    out[i] = T(float(h[i]) * inv * gain(weight[i]));
 }
 
 #if GEMMA
 // Gemma also normalizes what attention and the MLPs made before it adds them to h.
+
+// Rounds a value of h. Those of Gemma 3 can be too large for half, which must not make them
+// infinite.
+inline T round_sum(float v) {
+  constexpr float MOST = float(numeric_limits<T>::max());
+  return T(clamp(v, -MOST, MOST));
+}
 
 // h += rms_norm(d) * after. The MLPs then read h through norms that differ in their
 // weights only.
@@ -820,14 +831,14 @@ kernel void add_attention(device T* h [[buffer(0)]],
   const float inv_d = inverse_rms(ss, sg, sums);
   ss = 0;
   for (int i = start, w = tid; i < stop; i += NORM_SGS * 32, w += NORM_SGS * 32) {
-    const T v = T(float(h[i]) + float(d[i]) * inv_d * float(after[w]));
+    const T v = round_sum(float(h[i]) + float(d[i]) * inv_d * gain(after[w]));
     h[i] = v;
     ss += float(v) * float(v);
   }
   const float inv = inverse_rms(ss, sg, sums + NORM_SGS);
   for (int i = start, w = tid; i < stop; i += NORM_SGS * 32, w += NORM_SGS * 32) {
     const float v = float(h[i]) * inv;
-    x[i] = T(v * float(weight[w]));
+    x[i] = T(v * gain(weight[w]));
 #if EXPERTS
     expert_x[i] = T(v * float(expert_weight[w]));
     router_x[i] = T(v * float(router_weight[w]) * rsqrt(float(DIM)));
@@ -836,6 +847,7 @@ kernel void add_attention(device T* h [[buffer(0)]],
 }
 
 // h = (h + rms_norm(d) * after) * scale, then x = rms_norm(h) * weight for the next layer.
+// Only Gemma 4 has the scale.
 // With experts, d is first replaced by the sum of two norms: of what the plain MLP made and
 // of what the experts made.
 kernel void add_mlps(device T* h [[buffer(0)]],
@@ -843,7 +855,9 @@ kernel void add_mlps(device T* h [[buffer(0)]],
                      device const T* after [[buffer(2)]],
                      device const T* weight [[buffer(3)]],
                      device T* x [[buffer(4)]],
+#if GEMMA == 4
                      device const T* scale [[buffer(5)]],
+#endif
 #if EXPERTS
                      device const T* after_plain [[buffer(6)]],
                      device const T* mixed [[buffer(7)]],
@@ -881,13 +895,17 @@ kernel void add_mlps(device T* h [[buffer(0)]],
   const float inv_made = inverse_rms(ss, sg, sums);
   ss = 0;
   for (int k = 0, i = 0; k < mine; k++, i += NORM_SGS * 32) {
-    const T v = T((float(h[i]) + made[k] * inv_made * float(after[tid + i])) * float(*scale));
+    float sum = float(h[i]) + made[k] * inv_made * gain(after[tid + i]);
+#if GEMMA == 4
+    sum *= float(*scale);
+#endif
+    const T v = round_sum(sum);
     h[i] = v;
     ss += float(v) * float(v);
   }
   const float inv = inverse_rms(ss, sg, sums + NORM_SGS);
   for (int k = 0, i = 0; k < mine; k++, i += NORM_SGS * 32)
-    x[i] = T(float(h[i]) * inv * float(weight[tid + i]));
+    x[i] = T(float(h[i]) * inv * gain(weight[tid + i]));
 }
 #endif
 
@@ -1598,8 +1616,8 @@ inline void head_vector(device const T* v, device const T* norm, device const fl
     const int o = e >= ROTARY ? e : low ? e + half_dim : e - half_dim;
     float a = float(v[e]) * inv, b = float(v[o]) * inv;
 #if QK_NORM
-    a *= float(norm[e]);
-    b *= float(norm[o]);
+    a *= gain(norm[e]);
+    b *= gain(norm[o]);
 #endif
     if (e >= ROTARY) {
       out[i] = a;
@@ -1632,7 +1650,7 @@ kernel void kv_write(device const T* k [[buffer(0)]],
   float r[PER];
   head_vector(k + src, norm, inv_freq, float(p), lane, r);
   v += src + lane * PER;
-#if GEMMA  // values have a norm without weights
+#if GEMMA == 4  // values have a norm without weights
   float ss = 0;
   for (int i = 0; i < PER; i++) ss += float(v[i]) * float(v[i]);
   const float inv = rsqrt(simd_sum(ss) / HEAD_DIM + EPS);
@@ -1659,8 +1677,7 @@ kernel void rotate(device const T* q [[buffer(0)]],
   const int src = (tg.y * HEADS + tg.x) * HEAD_DIM;
   float r[PER];
   head_vector(q + src * (GATED ? 2 : 1), norm, inv_freq, float(pos[tg.y]), lane, r);
-  const float scale = GEMMA ? 1.0f : rsqrt(float(HEAD_DIM));
-  for (int i = 0; i < PER; i++) out[src + lane * PER + i] = T(r[i] * scale);
+  for (int i = 0; i < PER; i++) out[src + lane * PER + i] = T(r[i] * SCORE_SCALE);
 }
 
 // The first position that a token attends to.

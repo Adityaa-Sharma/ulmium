@@ -583,7 +583,7 @@ void encode_after_mlps(ulm_engine* m, Encoder e, const Layer& l, const Span& nex
   bind(e, 2, l.after_mlps);
   bind(e, 3, next);
   bind(e, 4, m->x);
-  bind(e, 5, l.scale);
+  if (l.scale.buffer) bind(e, 5, l.scale);
   if (m->c.experts) {
     bind(e, 6, l.after_plain);
     bind(e, 7, m->mixed);
@@ -1112,11 +1112,13 @@ NSString* macros(const ulm_config& c, const Attention& a, int bits, bool attenti
                         "#define BLOCK %d\n#define MAX_BLOCKS %d\n#define EXPERTS %d\n"
                         "#define CHOSEN %d\n#define GEMMA %d\n#define SOFTCAP %.9ef\n"
                         "#define ROTARY %d\n#define GATED %d\n#define DELTA_KEYS %d\n"
-                        "#define DELTA_VALUES %d\n#define ATTENTION_ONLY %d\n",
+                        "#define DELTA_VALUES %d\n#define ATTENTION_ONLY %d\n"
+                        "#define SCORE_SCALE %.9ef\n",
                        c.bfloat ? "bfloat" : "half", bits, c.group, c.dim, c.heads, a.c.kv_heads,
                        a.c.head_dim, a.c.window, c.vocab, c.qk_norm, c.eps, a.share, a.split,
                        c.block_tokens, c.max_blocks, c.experts, c.chosen, c.gemma, c.softcap,
-                       a.c.rotary, c.gated, c.delta_keys, c.delta_values, attention_only];
+                       a.c.rotary, c.gated, c.delta_keys, c.delta_values, attention_only,
+                       c.score_scale ? c.score_scale : 1 / sqrtf(a.c.head_dim)];
 }
 
 }  // namespace
@@ -1457,8 +1459,8 @@ int ulm_finalize(ulm_engine* m) {
                           c.gemma ? l.after_attention : l.mlp_norm);
       if (c.gemma)
         found = found && vector("pre_feedforward_layernorm.weight", c.dim, l.mlp_norm) &&
-                vector("post_feedforward_layernorm.weight", c.dim, l.after_mlps) &&
-                vector("layer_scalar", 1, l.scale);
+                vector("post_feedforward_layernorm.weight", c.dim, l.after_mlps);
+      if (c.gemma == 4) found = found && vector("layer_scalar", 1, l.scale);
       if (c.gemma && c.experts)
         found = found && vector("pre_feedforward_layernorm_2.weight", c.dim, l.expert_norm) &&
                 vector("post_feedforward_layernorm_1.weight", c.dim, l.after_plain) &&
