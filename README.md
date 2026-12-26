@@ -22,7 +22,9 @@ embedding models from 4-bit and 8-bit MLX checkpoints.
   perplexity 0.1 to 0.2% worse. `--no-int8` turns it off.
 - **No waiting between steps.** The GPU passes each sampled token straight to the
   next step, which is already queued.
-- **No copying of weights.** The GPU reads the safetensors file from mapped memory.
+- **Mapped weights.** The GPU reads a safetensors file from mapped memory if its data
+  starts at a multiple of 4 bytes. MLX does not align its files, so many have to be copied
+  into memory instead.
 
 `csrc/` holds the kernels and the Objective-C++ core. `python/ulmium/` holds
 the scheduler, the block pool, the tokenizer and the server.

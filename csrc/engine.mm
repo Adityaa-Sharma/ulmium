@@ -971,7 +971,7 @@ int ulm_add_file(ulm_engine* m, const char* path, uint64_t data_start) {
     f.path = path;
     f.size = st.st_size;
     f.data_start = data_start;
-    if (data_start % 16 == 0) {
+    if (data_start % 4 == 0) {  // otherwise the GPU cannot read the tensors in place
       const size_t page = getpagesize();
       f.map_size = (f.size + page - 1) / page * page;
       void* map = mmap(nullptr, f.map_size, PROT_READ, MAP_SHARED, fd, 0);
