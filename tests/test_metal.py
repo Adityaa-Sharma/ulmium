@@ -49,10 +49,13 @@ class Checkpoint:
         sharpness=1.0,
         vocab=VOCAB,
         hidden=HIDDEN,
+        experts=0,
+        chosen=0,
     ):
         self.rng = np.random.default_rng(bits)
         self.qk_norm, self.bits, self.group, self.kind = qk_norm, bits, group, kind
         self.heads, self.kv_heads = heads, kv_heads
+        self.experts, self.chosen = experts, chosen
         self.w, self.raw, self.middle = {}, {}, {}
         self.linear("model.embed_tokens", vocab, DIM, 1.0)
         if not tied:
@@ -66,9 +69,15 @@ class Checkpoint:
             self.linear(p + "self_attn.k_proj", kv_heads * HEAD_DIM, DIM)
             self.linear(p + "self_attn.v_proj", kv_heads * HEAD_DIM, DIM)
             self.linear(p + "self_attn.o_proj", DIM, heads * HEAD_DIM)
-            self.linear(p + "mlp.gate_proj", hidden, DIM)
-            self.linear(p + "mlp.up_proj", hidden, DIM)
-            self.linear(p + "mlp.down_proj", DIM, hidden)
+            mlp, count, gain = p + "mlp.", (), None
+            if experts:
+                # With scores this far apart, a token's last experts get almost no weight.
+                # Rounding decides which of them come in, so that must not matter much.
+                self.linear(p + "mlp.gate", experts, DIM, 6 / np.sqrt(DIM))
+                mlp, count, gain = p + "mlp.switch_mlp.", (experts,), 1 / np.sqrt(hidden)
+            self.linear(mlp + "gate_proj", hidden, DIM, count=count)
+            self.linear(mlp + "up_proj", hidden, DIM, count=count)
+            self.linear(mlp + "down_proj", DIM, hidden, gain, count)
             if qk_norm:
                 self.vector(p + "self_attn.q_norm", HEAD_DIM, sharpness)
                 self.vector(p + "self_attn.k_norm", HEAD_DIM)
@@ -84,8 +93,20 @@ class Checkpoint:
             "rms_norm_eps": 1e-6,
             "rope_theta": 10000.0,
             "max_position_embeddings": 1024,
+            "tie_word_embeddings": tied,
             "quantization": {"bits": bits, "group_size": group},
         }
+        if experts:
+            self.cfg |= {
+                "model_type": "qwen3_moe",
+                "intermediate_size": 3 * hidden,  # for plain layers, which it has none of
+                "moe_intermediate_size": hidden,
+                "num_experts": experts,
+                "num_experts_per_tok": chosen,
+                "norm_topk_prob": True,
+                "decoder_sparse_step": 1,
+                "mlp_only_layers": [],
+            }
         (path / "config.json").write_text(json.dumps(self.cfg))
         self.save(path / "model.safetensors")
 
@@ -103,20 +124,21 @@ class Checkpoint:
         self.raw[name + ".weight"] = (self.kind, stored)
         self.w[name] = value
 
-    def linear(self, name, out, width, gain=None):
+    def linear(self, name, out, width, gain=None, count=()):
+        """count is (experts,) for a stack of matrices, one per expert."""
         levels = 2**self.bits
-        q = self.rng.integers(0, levels, (out, width), dtype=np.uint8)
+        q = self.rng.integers(0, levels, (*count, out, width), dtype=np.uint8)
         spread = (gain or 2.0 / np.sqrt(width)) * self.rng.uniform(
-            0.5, 1.5, (out, width // self.group)
+            0.5, 1.5, (*count, out, width // self.group)
         )
         scales, s = self.small((2 * spread / levels).astype(np.float32))
         biases, b = self.small((-spread).astype(np.float32))
         self.middle[name] = b + 8 * s
-        packed = q if self.bits == 8 else q[:, ::2] | (q[:, 1::2] << 4)
+        packed = q if self.bits == 8 else q[..., ::2] | (q[..., 1::2] << 4)
         self.raw[name + ".weight"] = ("U32", packed.copy().view(np.uint32))
         self.raw[name + ".scales"] = (self.kind, scales)
         self.raw[name + ".biases"] = (self.kind, biases)
-        self.w[name] = np.repeat(s, self.group, axis=1) * q + np.repeat(b, self.group, axis=1)
+        self.w[name] = np.repeat(s, self.group, axis=-1) * q + np.repeat(b, self.group, axis=-1)
 
     def save(self, path):
         header, data = {}, b""
@@ -149,10 +171,10 @@ class Checkpoint:
             a, b = x[..., : HEAD_DIM // 2], x[..., HEAD_DIM // 2 :]
             return np.concatenate([a * cos - b * sin, a * sin + b * cos], -1)
 
-        def linear(x, name):
+        def linear(x, name, rows=slice(None), expert=...):
             if rounded is not None:
-                x = np.where(np.asarray(rounded)[:, None], to_int8(x), x)
-            return x @ w[name].T
+                x = np.where(np.asarray(rounded)[rows, None], to_int8(x), x)
+            return x @ w[name][expert].T
 
         h = w["model.embed_tokens"][tokens]
         for i in range(LAYERS):
@@ -172,10 +194,34 @@ class Checkpoint:
             score /= score.sum(-1, keepdims=True)
             a = np.einsum("hij,jhd->ihd", score, v).reshape(n, -1)
             h = h + linear(a, p + "self_attn.o_proj")
-            x = norm(h, w[p + "post_attention_layernorm"])
-            g, u = linear(x, p + "mlp.gate_proj"), linear(x, p + "mlp.up_proj")
-            h = h + linear(g / (1 + np.exp(-g)) * u, p + "mlp.down_proj")
+            h = h + self.mlp(norm(h, w[p + "post_attention_layernorm"]), p + "mlp.", linear)
         return norm(h, w["model.norm"])
+
+    def mlp(self, x, prefix, linear):
+        """linear(x, name, rows, expert) multiplies these rows of the step by a matrix."""
+
+        def swiglu(rows, prefix, expert=...):
+            g = linear(x[rows], prefix + "gate_proj", rows, expert)
+            u = linear(x[rows], prefix + "up_proj", rows, expert)
+            _, inner = self.small(g / (1 + np.exp(-g)) * u)  # the engine stores 16 bits
+            return linear(inner, prefix + "down_proj", rows, expert)
+
+        if not self.experts:
+            return swiglu(slice(None), prefix)
+        best, shares = self.route(x, prefix)
+        out = np.zeros_like(x)
+        for expert in np.unique(best):
+            rows, k = np.nonzero(best == expert)
+            y = swiglu(rows, prefix + "switch_mlp.", expert)
+            out[rows] += shares[rows, k][:, None] * y
+        return out
+
+    def route(self, x, prefix):
+        """The best experts of every token and how much each counts. Never in 8 bits."""
+        _, score = self.small(x @ self.w[prefix + "gate"].T)  # the engine stores 16 bits
+        best = np.argsort(-score, axis=1, kind="stable")[:, : self.chosen]
+        shares = np.exp(np.take_along_axis(score, best, 1) - score.max(1, keepdims=True))
+        return best, shares / shares.sum(1, keepdims=True)
 
 
 CASES = {
@@ -192,6 +238,11 @@ CASES = {
     "qwen3-sharp-f16": (4, True, "F16", True, 64, 4, 2, 8.0),
     # Enough groups for as many simdgroups per tile as in real models.
     "qwen3-wide": (4, True, "BF16", True, 64, 4, 2, 1.0, VOCAB, 1600),
+    # Mixtures of 16 experts with 8 per token, of 128 with 8, and of 16 with 4. Steps give
+    # some experts several tiles of tokens and others none.
+    "mixture-4bit": (4, True, "BF16", False, 64, 4, 2, 1.0, VOCAB, 192, 16, 8),
+    "mixture-128-experts": (4, True, "F16", False, 64, 4, 2, 1.0, VOCAB, 128, 128, 8),
+    "mixture-8bit": (8, True, "F16", False, 64, 4, 2, 1.0, VOCAB, 192, 16, 4),
 }
 
 
@@ -235,10 +286,12 @@ def close(got, want, near=None):
     assert error < allowed, f"relative error {error:.4f}, allowed {allowed:.4f}"
 
 
-MATRICES = {
-    **{a: f"self_attn.{a}_proj" for a in "qkvo"},
-    **{a: f"mlp.{a}_proj" for a in ("gate", "up", "down")},
-}
+def matrices(checkpoint):
+    """What ulm_multiply calls the matrices of a layer. test_mlp covers the experts."""
+    mlp = {a: f"mlp.{a}_proj" for a in ("gate", "up", "down")}
+    if checkpoint.experts:
+        mlp = {"router": "mlp.gate"}
+    return {a: f"self_attn.{a}_proj" for a in "qkvo"} | mlp
 
 
 @pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 7, 8, 9, 16, 20, 32, 63, 64, 65, 100, 128])
@@ -247,14 +300,15 @@ def test_multiply(loaded, n):
     must match the reference, which keeps the sum of every group exact like the engine."""
     checkpoint, model = loaded
     rng = np.random.default_rng(n)
-    for name, full in MATRICES.items():
+    for name, full in matrices(checkpoint).items():
         w = checkpoint.w[f"model.layers.0.{full}"]
         x = rng.normal(size=(n, w.shape[1])) * rng.choice([0.01, 1, 30], (n, w.shape[1]))
         x[0, :64] = 0
         stored, x = checkpoint.small(x.astype(np.float32))
         got = run(model, checkpoint.kind, name, stored, len(w))
         want = x @ w.T
-        rows = rounded(model, n) if name not in ("gate", "up") else None  # see test_mlp
+        exact = name in ("gate", "up", "router")  # see test_mlp for the first two
+        rows = None if exact else rounded(model, n)
         if rows is not None and rows.any():
             # The rounding error only meets the part of a weight above the 8th level.
             middle = np.repeat(checkpoint.middle[f"model.layers.0.{full}"], 64, axis=1)
@@ -271,10 +325,9 @@ def run(model, kind, name, x, out):
     return from_bfloat(y) if kind == "BF16" else y.view(np.float16)
 
 
-@pytest.mark.parametrize("n", [1, 16, 63, 64, 65, 100, 128])
+@pytest.mark.parametrize("n", [1, 2, 4, 16, 32, 63, 64, 65, 100, 128])
 def test_mlp(loaded, n):
     checkpoint, model = loaded
-    w = {a: checkpoint.w[f"model.layers.0.mlp.{a}_proj"].T for a in ("gate", "up", "down")}
     x = np.random.default_rng(n).normal(size=(n, DIM))
     _, x = checkpoint.small(x.astype(np.float32))
     # Leave out values halfway between two integers, which may round either way.
@@ -283,21 +336,18 @@ def test_mlp(loaded, n):
     x[(np.abs(codes % 1 - 0.5) < 1e-4).reshape(x.shape)] = 0
     stored, x = checkpoint.small(x)
     got = run(model, checkpoint.kind, "mlp", stored, DIM)
-    rows = rounded(model, n)
-
-    def near(x):
-        return x if rows is None else np.where(rows[:, None], to_int8(x), x)
+    mask = rounded(model, n)
 
     # The engine rounds with exact sums, which adds back the error's share of the bias.
-    def linear(x, name):
-        full = f"model.layers.0.mlp.{name}_proj"
-        middle = np.repeat(checkpoint.middle[full], checkpoint.group, axis=1).T
-        return x @ w[name] + (near(x) - x) @ (w[name] - middle)
+    def linear(x, name, rows, expert):
+        w = checkpoint.w[name][expert].T
+        if mask is None:
+            return x @ w
+        near = np.where(mask[rows, None], to_int8(x), x)
+        middle = np.repeat(checkpoint.middle[name][expert], checkpoint.group, axis=-1).T
+        return x @ w + (near - x) @ (w - middle)
 
-    g = linear(x, "gate")
-    # The engine rounds what it would have stored, a 16-bit value.
-    _, inner = checkpoint.small((g / (1 + np.exp(-g)) * linear(x, "up")).astype(np.float32))
-    want = linear(inner, "down")
+    want = checkpoint.mlp(x, "model.layers.0.mlp.", linear)
     error = np.abs(got - want).max(1) / np.abs(want).max(1)
     assert error.max() < 0.01, f"relative error {error.max():.4f}"
 

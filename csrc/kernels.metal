@@ -6,6 +6,7 @@
 //   BITS     weight bits (4 or 8)
 //   GROUP    weights per quantization group
 //   DIM, HEADS, KV_HEADS, HEAD_DIM, VOCAB, QK_NORM, EPS
+//   EXPERTS, CHOSEN  experts per layer and per token, or 0 for models without them
 //   SHARE    query heads per attention threadgroup, which read one KV head
 //   BLOCK    tokens per KV block
 //   MAX_BLOCKS  entries per sequence in the block table
@@ -52,29 +53,26 @@ kernel void embed(device const uchar* w [[buffer(0)]],
 
 // ---------------------------------------------------------------- linear
 
-// Quantized matrix-vector products for steps of a few tokens, where the cost is reading
-// the weights. A threadgroup is 2 simdgroups of OUTS outputs each, for TOKENS tokens, so
-// that these read every weight once. Few outputs keep the reads of a simdgroup close
-// together, and few values in registers.
-template <int TOKENS, int OUTS>
-kernel void qmv(device const uchar* w [[buffer(0)]],
-                device const T* scales [[buffer(1)]],
-                device const T* biases [[buffer(2)]],
-                device const T* x [[buffer(3)]],
-                device T* y [[buffer(4)]],
-                uint2 tg [[threadgroup_position_in_grid]],
-                uint sg [[simdgroup_index_in_threadgroup]],
-                uint lane [[thread_index_in_simdgroup]]) {
+// Quantized products for a few tokens, where the cost is reading the weights. A simdgroup
+// makes OUTS outputs for TOKENS tokens and reads every weight once. Few outputs keep its
+// reads close together, and few values in registers.
+struct InOrder {  // the tokens' inputs follow each other
+  device const T* x;
+  device const T* row(int t) const { return x + t * IN; }
+};
+struct Separate {  // scales and biases as in the checkpoint
+  device const T *scales, *biases;
+  float2 group(int o, int g) const {
+    return float2(scales[o * (IN / GROUP) + g], biases[o * (IN / GROUP) + g]);
+  }
+};
+// Adds one lane's share to acc. w starts at the first of the outputs.
+template <int TOKENS, int OUTS, typename Inputs, typename Scales>
+inline void add_products(device const uchar* w, Scales scales, Inputs inputs, uint lane,
+                         thread float (&acc)[TOKENS][OUTS]) {
   constexpr int QUADS = 16 / BITS;  // a lane reads 8 bytes of weights at a time
   constexpr int PER = QUADS * 4;
-  const int out0 = (tg.x * 2 + sg) * OUTS;
-  const int row_bytes = IN * BITS / 8, row_groups = IN / GROUP;
-  x += tg.y * TOKENS * IN;
-  y += tg.y * TOKENS * OUT + out0;
-  w += ulong(out0) * row_bytes;
-  scales += ulong(out0) * row_groups;
-  biases += ulong(out0) * row_groups;
-  float acc[TOKENS][OUTS] = {};
+  const int row_bytes = IN * BITS / 8;
   for (int j = lane * PER; j < IN; j += 32 * PER) {
     ushort4 packed[OUTS];
 #pragma clang loop unroll(full)
@@ -86,7 +84,7 @@ kernel void qmv(device const uchar* w [[buffer(0)]],
       float4 v[TOKENS];
 #pragma clang loop unroll(full)
       for (int t = 0; t < TOKENS; t++) {
-        v[t] = float4(*(device const packed_vec<T, 4>*)(x + t * IN + j + i * 4));
+        v[t] = float4(*(device const packed_vec<T, 4>*)(inputs.row(t) + j + i * 4));
         sum[t] += dot(v[t], 1.0f);
       }
 #pragma clang loop unroll(full)
@@ -103,12 +101,29 @@ kernel void qmv(device const uchar* w [[buffer(0)]],
     }
 #pragma clang loop unroll(full)
     for (int o = 0; o < OUTS; o++) {
-      const float scale = scales[o * row_groups + j / GROUP];
-      const float bias = biases[o * row_groups + j / GROUP];
+      const float2 scale = scales.group(o, j / GROUP);  // and the bias
 #pragma clang loop unroll(full)
-      for (int t = 0; t < TOKENS; t++) acc[t][o] += scale * part[t][o] + bias * sum[t];
+      for (int t = 0; t < TOKENS; t++) acc[t][o] += scale.x * part[t][o] + scale.y * sum[t];
     }
   }
+}
+
+// Steps of a few tokens. A threadgroup is 2 simdgroups for the same TOKENS tokens.
+template <int TOKENS, int OUTS>
+kernel void qmv(device const uchar* w [[buffer(0)]],
+                device const T* scales [[buffer(1)]],
+                device const T* biases [[buffer(2)]],
+                device const T* x [[buffer(3)]],
+                device T* y [[buffer(4)]],
+                uint2 tg [[threadgroup_position_in_grid]],
+                uint sg [[simdgroup_index_in_threadgroup]],
+                uint lane [[thread_index_in_simdgroup]]) {
+  const int out0 = (tg.x * 2 + sg) * OUTS;
+  const ulong first = ulong(out0) * (IN / GROUP);
+  float acc[TOKENS][OUTS] = {};
+  add_products(w + ulong(out0) * (IN * BITS / 8), Separate{scales + first, biases + first},
+               InOrder{x + tg.y * TOKENS * IN}, lane, acc);
+  y += tg.y * TOKENS * OUT + out0;
 #pragma clang loop unroll(full)
   for (int t = 0; t < TOKENS; t++)
 #pragma clang loop unroll(full)
@@ -459,7 +474,9 @@ kernel void int8_table(device const T* scales [[buffer(0)]],
   table[4] = T(fma(8.0f, float(scales[i]), float(biases[i])));
 }
 
-// Rounds x, one thread per token and group.
+// Rounds x, one thread per token and group. BY_TOKEN keeps the values of a token together,
+// for experts, which each take other tokens.
+template <bool BY_TOKEN>
 kernel void round_input(device const T* x [[buffer(0)]],
                         device char* codes [[buffer(1)]],
                         device float* steps [[buffer(2)]],
@@ -479,19 +496,23 @@ kernel void round_input(device const T* x [[buffer(0)]],
   }
   const uint row = p.y % 8, half_ = p.y / 8 % 2;
   const uint block = p.y / 16 * 16 * (IN / GROUP) + p.x * 16;  // 16 tokens of one group
-  steps += block * 2 + row * 4 + half_;
+  const uint group = p.y * (IN / GROUP) + p.x;
+  steps += BY_TOKEN ? group * 2 : block * 2 + row * 4 + half_;
   steps[0] = finite ? precise::divide(largest, 127.0f) : as_type<float>(0x7fc00000u);
-  steps[2] = sum;
-  codes += block * GROUP + half_ * 4;
+  steps[BY_TOKEN ? 1 : 2] = sum;
+  codes += BY_TOKEN ? group * GROUP : block * GROUP + half_ * 4;
   const float up = precise::divide(127.0f, largest);
   for (uint i = 0; i < GROUP / 4; i++) {
     const float4 a = values[i & ~1u], b = values[i | 1];
     const float4 f = i & 1 ? float4(a.yw, b.yw) : float4(a.xz, b.xz);
     // Without the clamp, a product just above 127 could wrap around.
-    *(device char4*)(codes + lane_of(row, i % 4) * 32 + i / 4 * 8) =
+    *(device char4*)(codes + (BY_TOKEN ? i % 4 * 16 + i / 4 * 4
+                                       : lane_of(row, i % 4) * 32 + i / 4 * 8)) =
         finite ? char4(clamp(rint(f * up), -127.0f, 127.0f)) : char4(1);
   }
 }
+template [[host_name("round_input")]] kernel decltype(round_input<false>) round_input<false>;
+template [[host_name("round_tokens")]] kernel decltype(round_input<true>) round_input<true>;
 
 // A threadgroup makes 64 tokens x 64 outputs: 4 simdgroups with 16 tokens each share
 // the weights of one group, unpacked in threadgroup memory. Two such tiles take turns.
@@ -512,12 +533,42 @@ inline void unpack(uint4 packed, threadgroup int8_t* to) {
   }
 }
 
+// Where a lane finds its two rows of rounded inputs, r and r + 8. load() gives 16 bytes of
+// each, four in turn, and step() their scales a, a and sums.
+struct Neighbours {  // rows of the step, stored side by side
+  device const char* codes;
+  device const float* steps;
+  void load(int g, thread uint4 (&c)[2]) const {
+    device const packed_uint4* from = (device const packed_uint4*)(codes + g * 16 * GROUP);
+    c[0] = from[0];
+    c[1] = from[1];
+  }
+  float4 step(int g) const { return *(device const packed_float4*)(steps + g * 32); }
+};
+struct Picked {  // any two tokens, from round_tokens
+  device const char* codes[2];
+  device const float* steps[2];
+  void load(int g, thread uint4 (&c)[2]) const {
+    const uint4 a = *(device const packed_uint4*)(codes[0] + g * GROUP);
+    const uint4 b = *(device const packed_uint4*)(codes[1] + g * GROUP);
+    c[0] = uint4(a.x, b.x, a.y, b.y);
+    c[1] = uint4(a.z, b.z, a.w, b.w);
+  }
+  float4 step(int g) const {
+    const float2 a = *(device const packed_float2*)(steps[0] + g * 2);
+    const float2 b = *(device const packed_float2*)(steps[1] + g * 2);
+    return float4(a.x, b.x, a.y, b.y);
+  }
+};
+
 // Multiplies 16 tokens by 64 outputs and adds up the groups in acc, which holds the 32
-// results of a lane. w points to the 32 weights this thread unpacks in every group.
+// results of a lane. w points to the 32 weights this thread unpacks in every group. A
+// simdgroup without tokens is not busy and only unpacks weights for the others.
+template <typename Inputs>
 inline void int8_product(device const uchar* w,
                          device const vec<T, 4>* table,
-                         device const char* codes,
-                         device const float* steps,
+                         Inputs inputs,
+                         bool busy,
                          threadgroup int8_t* tiles,
                          uint tid,
                          thread float4 (&acc)[8]) {
@@ -529,19 +580,19 @@ inline void int8_product(device const uchar* w,
   auto x = product.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
   for (int g = 0; g < groups; g++) {
     const bool more = g + 1 < groups;
-    device const packed_uint4* from = (device const packed_uint4*)(codes + g * 16 * GROUP);
-    const uint4 c[2] = {from[0], from[1]};
-    uint4 packed;
+    uint4 c[2], packed;
+    inputs.load(g, c);
     if (more) packed = *(device const packed_uint4*)(w + (g + 1) * (GROUP / 2));
 #pragma clang loop unroll(full)
     for (int k = 0; k < 32; k++) x[k] = as_type<char4>(c[k / 16][k / 4 % 4])[k % 4];
     Int8W weights(tiles + (g & 1) * 64 * TILE_STRIDE, extents<int, GROUP, 64>(),
                   array<int, 2>{1, TILE_STRIDE});
     auto part = product.template get_destination_cooperative_tensor<Int8X, Int8W, int>();
-    product.run(x, weights, part);
+    if (busy) product.run(x, weights, part);
     if (more) unpack(packed, mine + ((g + 1) & 1) * 64 * TILE_STRIDE);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const float4 step = *(device const packed_float4*)(steps + g * 32);  // a, a, sum, sum
+    if (!busy) continue;
+    const float4 step = inputs.step(g);
 #pragma clang loop unroll(full)
     for (int k = 0; k < 8; k++) {
       const float4 scale = float4(table[g * 32 + k / 2 * 2]);
@@ -570,8 +621,9 @@ kernel void qmm_int8(device const uchar* w [[buffer(0)]],
   float4 acc[8] = {};
   int8_product(w + (out0 + tid / 2) * (IN / 2) + tid % 2 * 16,
                table + out0 / 64 * groups * 32 + lane_col(lane) * 8,
-               codes + tok0 * IN + lane * 32,
-               steps + tok0 * groups * 2 + lane_row(lane) * 4, tiles, tid, acc);
+               Neighbours{codes + tok0 * IN + lane * 32,
+                          steps + tok0 * groups * 2 + lane_row(lane) * 4},
+               true, tiles, tid, acc);
   y += tok0 * OUT + out0 + lane_row(lane) * OUT + lane_col(lane) * 4;
 #pragma clang loop unroll(full)
   for (int k = 0; k < 8; k++)
@@ -580,33 +632,27 @@ kernel void qmm_int8(device const uchar* w [[buffer(0)]],
 
 // The gate and up products, SwiGLU, and rounding for the down product, all at once. The
 // values in between never reach memory. 64 outputs are one group of the next input, and a
-// lane holds them where that product wants them.
-kernel void mlp_int8(device const uchar* gate [[buffer(0)]],
-                     device const vec<T, 4>* gate_table [[buffer(1)]],
-                     device const char* codes [[buffer(2)]],
-                     device const float* steps [[buffer(3)]],
-                     device char* next_codes [[buffer(4)]],
-                     constant uint2& strip [[buffer(5)]],
-                     device float* next_steps [[buffer(6)]],
-                     device const uchar* up [[buffer(7)]],
-                     device const vec<T, 4>* up_table [[buffer(8)]],
-                     uint tg [[threadgroup_position_in_grid]],
-                     uint sg [[simdgroup_index_in_threadgroup]],
-                     uint tid [[thread_index_in_threadgroup]],
-                     uint lane [[thread_index_in_simdgroup]],
-                     threadgroup int8_t* tiles [[threadgroup(0)]]) {
-  const int groups = IN / GROUP;
-  const uint before = tg / (strip.x * strip.y), i = tg % (strip.x * strip.y);
-  const ulong out0 = (before * strip.x + i % strip.x) * 64;
-  const ulong tok0 = (i / strip.x) * 64 + sg * 16;
+// lane holds them where that product wants them. out0 counts the outputs of all experts.
+template <typename Inputs>
+inline void make_inner(device const uchar* gate,
+                       device const vec<T, 4>* gate_table,
+                       device const uchar* up,
+                       device const vec<T, 4>* up_table,
+                       ulong out0,
+                       Inputs inputs,
+                       bool busy,
+                       device char* next_codes,
+                       device float* next_steps,
+                       threadgroup int8_t* tiles,
+                       uint tid,
+                       uint lane) {
   const ulong w = (out0 + even_first(tid / 2)) * (IN / 2) + tid % 2 * 16;
-  const ulong t = out0 / 64 * groups * 32 + lane_col(lane) * 8;
-  codes += tok0 * IN + lane * 32;
-  steps += tok0 * groups * 2 + lane_row(lane) * 4;
+  const ulong t = out0 / 64 * (IN / GROUP) * 32 + lane_col(lane) * 8;
   // One after the other: both at once need more registers than there are.
   float4 g[8] = {}, u[8] = {};
-  int8_product(gate + w, gate_table + t, codes, steps, tiles, tid, g);
-  int8_product(up + w, up_table + t, codes, steps, tiles, tid, u);
+  int8_product(gate + w, gate_table + t, inputs, busy, tiles, tid, g);
+  int8_product(up + w, up_table + t, inputs, busy, tiles, tid, u);
+  if (!busy) return;
 
   const uint exponent = as_type<ushort>(T(INFINITY));
   float2 largest = 127 * FLT_MIN, sum = 0;
@@ -627,10 +673,9 @@ kernel void mlp_int8(device const uchar* gate [[buffer(0)]],
     largest = max(largest, simd_shuffle_xor(largest, other));
     sum += simd_shuffle_xor(sum, other);
   }
-  const ulong block = tok0 * (OUT / GROUP) + out0 / 64 * 16;  // 16 tokens of one group
   if (lane_col(lane) == 0) {
     const float2 a = precise::divide(largest, 127.0f);
-    *(device packed_float4*)(next_steps + block * 2 + lane_row(lane) * 4) =
+    *(device packed_float4*)(next_steps + lane_row(lane) * 4) =
         float4(select(a, float2(as_type<float>(0x7fc00000u)), wrong != 0), sum);
   }
   const float2 scale = precise::divide(127.0f, largest);
@@ -639,9 +684,33 @@ kernel void mlp_int8(device const uchar* gate [[buffer(0)]],
   for (int k = 0; k < 8; k++)
     rounded[k / 4][k % 4] = as_type<uint>(
         wrong[k % 2] ? char4(1) : char4(clamp(rint(u[k] * scale[k % 2]), -127.0f, 127.0f)));
-  device packed_uint4* to = (device packed_uint4*)(next_codes + block * GROUP + lane * 32);
+  device packed_uint4* to = (device packed_uint4*)(next_codes + lane * 32);
   to[0] = rounded[0];
   to[1] = rounded[1];
+}
+
+kernel void mlp_int8(device const uchar* gate [[buffer(0)]],
+                     device const vec<T, 4>* gate_table [[buffer(1)]],
+                     device const char* codes [[buffer(2)]],
+                     device const float* steps [[buffer(3)]],
+                     device char* next_codes [[buffer(4)]],
+                     constant uint2& strip [[buffer(5)]],
+                     device float* next_steps [[buffer(6)]],
+                     device const uchar* up [[buffer(7)]],
+                     device const vec<T, 4>* up_table [[buffer(8)]],
+                     uint tg [[threadgroup_position_in_grid]],
+                     uint sg [[simdgroup_index_in_threadgroup]],
+                     uint tid [[thread_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]],
+                     threadgroup int8_t* tiles [[threadgroup(0)]]) {
+  const uint before = tg / (strip.x * strip.y), i = tg % (strip.x * strip.y);
+  const ulong out0 = (before * strip.x + i % strip.x) * 64;
+  const ulong tok0 = (i / strip.x) * 64 + sg * 16;
+  const ulong block = tok0 * (OUT / GROUP) + out0 / 64 * 16;  // 16 tokens of one group
+  make_inner(gate, gate_table, up, up_table, out0,
+             Neighbours{codes + tok0 * IN + lane * 32,
+                        steps + tok0 * (IN / GROUP) * 2 + lane_row(lane) * 4},
+             true, next_codes + block * GROUP, next_steps + block * 2, tiles, tid, lane);
 }
 #endif
 #endif
@@ -689,6 +758,266 @@ kernel void swiglu(device const T* gate [[buffer(0)]],
   float g = gate[i];
   up[i] = T(g / (1.0f + exp(-g)) * float(up[i]));
 }
+
+// ---------------------------------------------------------------- experts
+
+#if EXPERTS
+// A mixture of experts: every token goes through the CHOSEN experts that the router scores
+// highest, and their outputs are added up by share. The experts of a layer are stacked in
+// each matrix. A step has CHOSEN pairs of token and expert for each token. Pair p belongs to
+// token p / CHOSEN. The products need tokens that read the same weights, so `route` sorts the
+// pairs by expert into tiles of up to ROWS pairs. A tile has one expert, and an expert with
+// more pairs has several tiles, one after the other.
+struct Tile { uint expert, count; };
+
+// Picks the experts, and fills pairs [tile][ROWS] and tiles. One threadgroup does the whole
+// step, because the rest of the GPU has nothing to do until it is done.
+kernel void route(device const T* scores [[buffer(0)]],
+                  device float* shares [[buffer(1)]],
+                  device uint* pairs [[buffer(2)]],
+                  device Tile* tiles [[buffer(3)]],
+                  device uint* grids [[buffer(4)]],     // of expert_in and expert_out
+                  constant uint4& step [[buffer(5)]],  // tokens, ROWS, threadgroups per tile
+                  uint tid [[thread_index_in_threadgroup]],
+                  uint threads [[threads_per_threadgroup]],
+                  uint sg [[simdgroup_index_in_threadgroup]],
+                  uint sgs [[simdgroups_per_threadgroup]],
+                  uint lane [[thread_index_in_simdgroup]],
+                  threadgroup atomic_uint* next [[threadgroup(0)]],  // [EXPERTS]
+                  threadgroup uchar* best [[threadgroup(1)]]) {      // [pairs]
+  const uint tokens = step.x, rows = step.y;
+  for (uint e = tid; e < EXPERTS; e += threads)
+    atomic_store_explicit(&next[e], 0, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  constexpr int PER = (EXPERTS + 31) / 32;  // scores per simd lane
+  for (uint t = sg; t < tokens; t += sgs) {
+    float left[PER];
+    for (uint i = 0; i < PER; i++)
+      left[i] = i * 32 + lane < EXPERTS ? float(scores[t * EXPERTS + i * 32 + lane]) : LOWEST;
+    // Lane k keeps the k-th best.
+    float mine = LOWEST;
+    uint expert = 0;
+    for (uint k = 0; k < CHOSEN; k++) {
+      float top = left[0];
+      for (int i = 1; i < PER; i++) top = max(top, left[i]);
+      top = simd_max(top);
+      // The first of equal ones. NaN equals nothing, and then this is still a valid expert.
+      uint at = EXPERTS - 1;
+      for (uint i = 0; i < PER; i++)
+        if (left[i] == top) at = min(at, i * 32 + lane);
+      at = simd_min(at);
+      if (at % 32 == lane) left[at / 32] = LOWEST;
+      if (k == lane) { mine = top; expert = at; }
+    }
+    // The softmax over all experts, divided by its sum over the chosen ones.
+    const float highest = simd_broadcast_first(mine);
+    const float weight = lane < CHOSEN ? exp(mine - highest) : 0;
+    const float total = simd_sum(weight);
+    if (lane < CHOSEN) {
+      shares[t * CHOSEN + lane] = weight / total;
+      best[t * CHOSEN + lane] = expert;
+      atomic_fetch_add_explicit(&next[expert], 1, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // From here on, next holds the first free place of every expert.
+  if (sg == 0) {
+    uint before = 0;
+    for (uint i = 0; i < EXPERTS; i += 32) {
+      const uint e = i + lane;
+      const uint count = e < EXPERTS ? atomic_load_explicit(&next[e], memory_order_relaxed) : 0;
+      const uint needed = (count + rows - 1) / rows;
+      const uint first = before + simd_prefix_exclusive_sum(needed);
+      before += simd_sum(needed);
+      for (uint tile = 0; tile < needed; tile++)
+        tiles[first + tile] = {e, min(count - tile * rows, rows)};
+      if (e < EXPERTS) atomic_store_explicit(&next[e], first * rows, memory_order_relaxed);
+    }
+    if (lane == 0) {
+      *(device packed_uint3*)grids = uint3(step.z, before, 1);
+      *(device packed_uint3*)(grids + 3) = uint3(step.w, before, 1);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint p = tid; p < tokens * CHOSEN; p += threads)
+    pairs[atomic_fetch_add_explicit(&next[best[p]], 1, memory_order_relaxed)] = p;
+}
+
+// With 8-bit products, the experts' scales and biases are only kept in their tables, which
+// saves a tenth of the model's memory. The kernels below find them there too.
+constant bool TABLES [[function_constant(6)]];
+template <bool INNER>  // whether the outputs are in the order of int8_table's mlp
+struct Stacked {
+  device const T *scales, *biases;  // scales is the table, if there is one
+  ulong out0;
+  float2 group(int o, int g) const {
+    const ulong out = out0 + o;
+    if (!TABLES) return float2(scales[out * (IN / GROUP) + g], biases[out * (IN / GROUP) + g]);
+    uint col = out % 64;
+    if (INNER) col = (col & ~7u) | ((col >> 1) & 3) | ((col & 1) << 2);  // undoes even_first
+    device const T* at = scales + (out / 64 * (IN / GROUP) + g) * 128 + col / 4 % 4 * 32 +
+                         col / 16 * 8 + col % 4;
+    return float2(at[0], fma(-8.0f, float(at[0]), float(at[4])));
+  }
+};
+
+template <int ROWS>
+struct AnyTokens {
+  device const T* x[ROWS];
+  device const T* row(int t) const { return x[t]; }
+};
+
+// The gate and up products and SwiGLU. inner is [tile][ROWS][OUT]. A threadgroup is 2
+// simdgroups with OUTS outputs each.
+template <int ROWS, int OUTS>
+kernel void expert_in(device const uchar* gate [[buffer(0)]],
+                      device const T* gate_scales [[buffer(1)]],
+                      device const T* gate_biases [[buffer(2)]],
+                      device const uchar* up [[buffer(3)]],
+                      device const T* up_scales [[buffer(4)]],
+                      device const T* up_biases [[buffer(5)]],
+                      device const T* x [[buffer(6)]],
+                      device T* inner [[buffer(7)]],
+                      device const uint* pairs [[buffer(8)]],
+                      device const Tile* tiles [[buffer(9)]],
+                      uint2 tg [[threadgroup_position_in_grid]],
+                      uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+  const Tile tile = tiles[tg.y];
+  const uint col = (tg.x * 2 + sg) * OUTS;
+  const ulong out0 = ulong(tile.expert) * OUT + col, start = out0 * (IN * BITS / 8);
+  AnyTokens<ROWS> inputs;
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < ROWS; r++)  // rows past the last pair repeat the first
+    inputs.x[r] = x + pairs[tg.y * ROWS + (r < tile.count ? r : 0)] / CHOSEN * IN;
+  float g[ROWS][OUTS] = {}, u[ROWS][OUTS] = {};
+  add_products(gate + start, Stacked<true>{gate_scales, gate_biases, out0}, inputs, lane, g);
+  add_products(up + start, Stacked<true>{up_scales, up_biases, out0}, inputs, lane, u);
+  inner += tg.y * ROWS * OUT + col;
+#pragma clang loop unroll(full)
+  for (int r = 0; r < ROWS; r++)
+#pragma clang loop unroll(full)
+    for (int o = 0; o < OUTS; o++) {
+      const float a = simd_sum(g[r][o]), b = simd_sum(u[r][o]);
+      inner[r * OUT + o] = T(a / (1.0f + exp(-a)) * b);
+    }
+}
+template [[host_name("expert_in1")]] kernel decltype(expert_in<1, 1>) expert_in<1, 1>;
+template [[host_name("expert_in4")]] kernel decltype(expert_in<4, 2>) expert_in<4, 2>;
+
+// The down product. y is [pair][OUT].
+template <int ROWS, int OUTS>
+kernel void expert_out(device const uchar* w [[buffer(0)]],
+                       device const T* scales [[buffer(1)]],
+                       device const T* biases [[buffer(2)]],
+                       device const T* inner [[buffer(3)]],
+                       device T* y [[buffer(4)]],
+                       device const uint* pairs [[buffer(5)]],
+                       device const Tile* tiles [[buffer(6)]],
+                       uint2 tg [[threadgroup_position_in_grid]],
+                       uint sg [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+  const Tile tile = tiles[tg.y];
+  const uint col = (tg.x * 2 + sg) * OUTS;
+  const ulong out0 = ulong(tile.expert) * OUT + col;
+  float acc[ROWS][OUTS] = {};
+  add_products(w + out0 * (IN * BITS / 8), Stacked<false>{scales, biases, out0},
+               InOrder{inner + tg.y * ROWS * IN}, lane, acc);
+#pragma clang loop unroll(full)
+  for (uint r = 0; r < ROWS; r++)
+#pragma clang loop unroll(full)
+    for (int o = 0; o < OUTS; o++) {
+      const float v = simd_sum(acc[r][o]);
+      // Rows past the last pair have no place of their own in y.
+      if (r < tile.count) y[pairs[tg.y * ROWS + r] * OUT + col + o] = T(v);
+    }
+}
+template [[host_name("expert_out1")]] kernel decltype(expert_out<1, 4>) expert_out<1, 4>;
+template [[host_name("expert_out4")]] kernel decltype(expert_out<4, 2>) expert_out<4, 2>;
+
+// Adds up what the experts of a token made, one thread for 4 values.
+kernel void expert_sum(device const packed_vec<T, 4>* y [[buffer(0)]],
+                       device const float* shares [[buffer(1)]],
+                       device packed_vec<T, 4>* d [[buffer(2)]],
+                       uint2 p [[thread_position_in_grid]]) {
+  float4 sum = 0;
+#pragma clang loop unroll(full)
+  for (int k = 0; k < CHOSEN; k++) {
+    const uint pair = p.y * CHOSEN + k;
+    sum += shares[pair] * float4(y[pair * (DIM / 4) + p.x]);
+  }
+  d[p.y * (DIM / 4) + p.x] = packed_vec<T, 4>(vec<T, 4>(sum));
+}
+
+#if TENSOR && BITS == 4 && GROUP == 64
+// The same with 8-bit products, in tiles of 64 pairs. The tokens of a tile come from
+// anywhere in the step. Its rows of inner are complete tiles again.
+kernel void expert_in_int8(device const uchar* gate [[buffer(0)]],
+                           device const vec<T, 4>* gate_table [[buffer(1)]],
+                           device const uchar* up [[buffer(3)]],
+                           device const vec<T, 4>* up_table [[buffer(4)]],
+                           device const char* codes [[buffer(6)]],
+                           device char* next_codes [[buffer(7)]],
+                           device const uint* pairs [[buffer(8)]],
+                           device const Tile* tiles [[buffer(9)]],
+                           device const float* steps [[buffer(10)]],
+                           device float* next_steps [[buffer(11)]],
+                           uint2 tg [[threadgroup_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]],
+                           uint tid [[thread_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]],
+                           threadgroup int8_t* weights [[threadgroup(0)]]) {
+  const Tile tile = tiles[tg.y];
+  const uint first = sg * 16, row = first + lane_row(lane);
+  Picked inputs;
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 2; i++) {
+    const uint r = row + i * 8;
+    const uint token = pairs[tg.y * 64 + (r < tile.count ? r : 0)] / CHOSEN;
+    inputs.codes[i] = codes + token * IN + lane_col(lane) * 16;
+    inputs.steps[i] = steps + token * (IN / GROUP) * 2;
+  }
+  const uint block = (tg.y * 64 + first) * (OUT / GROUP) + tg.x * 16;  // 16 rows of a group
+  make_inner(gate, gate_table, up, up_table, ulong(tile.expert) * OUT + tg.x * 64, inputs,
+             first < tile.count, next_codes + block * GROUP, next_steps + block * 2, weights,
+             tid, lane);
+}
+
+kernel void expert_out_int8(device const uchar* w [[buffer(0)]],
+                            device const vec<T, 4>* table [[buffer(1)]],
+                            device const char* codes [[buffer(3)]],
+                            device T* y [[buffer(4)]],
+                            device const uint* pairs [[buffer(5)]],
+                            device const Tile* tiles [[buffer(6)]],
+                            device const float* steps [[buffer(7)]],
+                            uint2 tg [[threadgroup_position_in_grid]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint tid [[thread_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            threadgroup int8_t* weights [[threadgroup(0)]]) {
+  const Tile tile = tiles[tg.y];
+  const int groups = IN / GROUP;
+  const ulong out0 = ulong(tile.expert) * OUT + tg.x * 64;
+  const uint first = tg.y * 64 + sg * 16;
+  float4 acc[8] = {};
+  int8_product(w + (out0 + tid / 2) * (IN / 2) + tid % 2 * 16,
+               table + out0 / 64 * groups * 32 + lane_col(lane) * 8,
+               Neighbours{codes + first * IN + lane * 32,
+                          steps + first * groups * 2 + lane_row(lane) * 4},
+               sg * 16 < tile.count, weights, tid, acc);
+#pragma clang loop unroll(full)
+  for (uint i = 0; i < 2; i++) {
+    const uint r = sg * 16 + lane_row(lane) + i * 8;
+    if (r >= tile.count) continue;
+    device T* to = y + pairs[tg.y * 64 + r] * OUT + tg.x * 64 + lane_col(lane) * 4;
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 4; k++) *(device vec<T, 4>*)(to + k * 16) = vec<T, 4>(acc[k * 2 + i]);
+  }
+}
+#endif
+#endif
 
 // ---------------------------------------------------------------- attention
 
