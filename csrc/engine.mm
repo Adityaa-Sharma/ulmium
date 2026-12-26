@@ -109,6 +109,7 @@ struct Slot {
   id<MTLBuffer> states, stretches;  // of each sequence, for linear attention
   int n_out = 0, n_hidden = 0, n_singles = 0, n_runs = 0, n_stretches = 0;
   bool keeps_state = false;
+  bool long_singles = false;  // whether they have many tokens before them
 };
 
 // From this many tokens, tiles beat matrix-vector products: kTensorThreshold for
@@ -119,6 +120,10 @@ constexpr int kTensorThreshold = 5, kDirectThreshold = 4, kMatrixThreshold = 21;
 constexpr int kDirectWidth = 2048, kDirectTokens = 16;
 // Attention takes this many consecutive tokens of a sequence as one tile.
 constexpr int kRun = 32, kMinRun = 8;
+
+// Single tokens that attend at the same time, if they have this many before them on average.
+// With more, the GPU's caches probably lose keys and values before every head has read them.
+constexpr int kOpen = 4, kOpenLong = 512;
 
 // The size of a head in linear attention, and the tokens its convolution covers.
 constexpr int kCell = 128, kTaps = 4;
@@ -620,11 +625,18 @@ void encode_queries(ulm_engine* m, Encoder e, const Layer& l, const Slot& s) {
   }
   if (s.n_singles) {
     [e setComputePipelineState:a.single];
-    bind(e, 1, s.singles);
     [e setThreadgroupMemoryLength:a.sgs * a.share * a.c.head_dim * 4 atIndex:0];
     [e setThreadgroupMemoryLength:(a.sgs * a.share * 8 + 15) / 16 * 16 atIndex:1];
-    [e dispatchThreadgroups:MTLSizeMake(heads / a.share, s.n_singles, 1)
-        threadsPerThreadgroup:MTLSizeMake(a.sgs * 32, 1, 1)];
+    // At most four parts, as each of them waits for the one before. If one threadgroup reads
+    // for all heads of a KV head, nothing is read twice.
+    const bool split = s.long_singles && a.share * a.c.kv_heads < heads;
+    const int part = split ? MAX(kOpen, (s.n_singles + 3) / 4) : s.n_singles;
+    for (int i = 0; i < s.n_singles; i += part) {
+      if (i) barrier(e);
+      bind(e, 1, Span{s.singles, (uint64_t)i * 4});
+      [e dispatchThreadgroups:MTLSizeMake(heads / a.share, MIN(part, s.n_singles - i), 1)
+          threadsPerThreadgroup:MTLSizeMake(a.sgs * 32, 1, 1)];
+    }
   }
 }
 
@@ -1186,10 +1198,10 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
     for (int i = 0; i < c.kinds; i++) {
       Attention& a = kinds[i];
       a.c = c.attention[i];
-      // Sharing more than 4 heads, or 4 of 128, would only cost registers and threadgroup
-      // memory.
+      // Heads that share a threadgroup read the keys and values once. More than 5, or 5 of
+      // 128, would cost too many registers and too much threadgroup memory.
       const int per_kv = c.heads / a.c.kv_heads;
-      a.share = MAX(1, MIN(MIN(4, per_kv), 512 / a.c.head_dim));
+      a.share = MAX(1, MIN(MIN(5, per_kv), 640 / a.c.head_dim));
       while (per_kv % a.share) a.share--;
       if (a.c.head_dim > 128 && a.c.head_dim % 128 == 0) a.split = a.c.head_dim / 128;
     }
@@ -1650,6 +1662,9 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
         for (int t = i; t < end; t++) singles[s.n_singles++] = t;
       }
     }
+    int64_t before = 0;
+    for (int i = 0; i < s.n_singles; i++) before += pos[singles[i]];
+    s.long_singles = before >= (int64_t)s.n_singles * kOpenLong;
 
     id<MTLCommandBuffer> commands = [m->queue commandBufferWithUnretainedReferences];
     if (!copies.empty()) encode_copies(m, [commands blitCommandEncoder], copies);

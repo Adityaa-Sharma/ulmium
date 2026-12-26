@@ -490,9 +490,10 @@ CASES = {
     "qwen3-8bit": (8, True, "BF16", True, 64),
     "llama-4bit-f16": (4, False, "F16", False, 64),
     "llama-4bit-group32": (4, False, "BF16", False, 32),
-    # Query heads per KV head: 1, 3 and 6. The last take two threadgroups per KV head.
+    # Query heads per KV head: 1, 3, 5 and 6. The last take two threadgroups per KV head.
     "qwen3-4-4-heads": (4, True, "BF16", True, 64, 4, 4),
     "qwen3-6-2-heads": (4, True, "BF16", True, 64, 6, 2),
+    "qwen3-10-2-heads": (4, True, "BF16", True, 64, 10, 2),
     "qwen3-12-2-heads": (4, True, "BF16", True, 64, 12, 2),
     # Attention scores that rise far above those of the first KV block. Not in bfloat,
     # which is too coarse for scores this large.
@@ -765,6 +766,27 @@ def test_sequences_come_and_go(loaded):
         near = checkpoint.forward(prompt, np.array(mask)) if any(mask) else None
         for i, row in logits.items():
             close(row, want[i], None if near is None else near[i])
+
+
+@pytest.mark.parametrize("count", [4, 5, 9])
+def test_long_sequences_take_turns(tmp_path, count):
+    """With many long sequences, attention for their next tokens goes in several parts."""
+    checkpoint = Checkpoint(tmp_path, *CASES["qwen3-12-2-heads"])
+    model = Model(tmp_path, max_context=1024, max_seqs=9, max_tokens=128, kv_gb=0.1, int8=False)
+    rng = np.random.default_rng(10)
+    texts = [rng.integers(0, VOCAB, 550 + i) for i in range(count)]
+    tables = np.concatenate([table(model, *range(i * 18, i * 18 + 18)) for i in range(count)])
+    for i, text in enumerate(texts):
+        for start in range(0, len(text) - 1, 128):
+            pos = np.arange(start, min(start + 128, len(text) - 1))
+            model.wait(model.submit(text[pos], pos, 0 * pos, tables[i : i + 1], [], [], []), 0)
+    rows = np.arange(count)
+    last = [len(text) - 1 for text in texts]
+    slot = model.submit([t[-1] for t in texts], last, rows, tables, rows, 0 * rows, 0 * rows)
+    model.wait(slot, count)
+    for i, text in enumerate(texts):
+        close(model.logits(slot, i), checkpoint.forward(text)[-1])
+    model.close()
 
 
 @pytest.mark.parametrize("value", [0.0, 1e-38, np.inf, np.nan])
