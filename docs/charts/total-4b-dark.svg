@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="304" viewBox="0 0 800 304" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img">
+<title>Time to finish all requests, Qwen3-4B</title>
+<text x="0" y="20" font-size="18" fill="#efefef" font-weight="600">Time to finish all requests, Qwen3-4B</text>
+<text x="0" y="42" font-size="13" fill="#9c9c9c" >Seconds, lower is better. 1,024 prompt tokens and 128 new tokens per request.</text>
+<rect x="190" y="64" width="12" height="12" rx="3" fill="#338ced"/>
+<text x="208" y="75" font-size="13" fill="#efefef" >Ulmium</text>
+<rect x="282" y="64" width="12" height="12" rx="3" fill="#e76624"/>
+<text x="300" y="75" font-size="13" fill="#efefef" >mlx-lm</text>
+<rect x="374" y="64" width="12" height="12" rx="3" fill="#00a888"/>
+<text x="392" y="75" font-size="13" fill="#efefef" >llama.cpp</text>
+<text x="178" y="130.5" font-size="13" fill="#efefef" text-anchor="end">1 request</text>
+<path fill="#338ced" d="M190 100h69.0q4 0 4 4v8q0 4 -4 4h-69.0z"/>
+<text x="270.0" y="112.5" font-size="12" fill="#efefef" font-weight="600">2.39 s</text>
+<path fill="#e76624" d="M190 118h74.1q4 0 4 4v8q0 4 -4 4h-74.1z"/>
+<text x="275.1" y="130.5" font-size="12" fill="#efefef" >2.56 s</text>
+<path fill="#00a888" d="M190 136h89.1q4 0 4 4v8q0 4 -4 4h-89.1z"/>
+<text x="290.1" y="148.5" font-size="12" fill="#efefef" >3.05 s</text>
+<text x="178" y="200.5" font-size="13" fill="#efefef" text-anchor="end">8 requests</text>
+<path fill="#338ced" d="M190 170h158.7q4 0 4 4v8q0 4 -4 4h-158.7z"/>
+<text x="359.7" y="182.5" font-size="12" fill="#efefef" font-weight="600">5.33 s</text>
+<path fill="#e76624" d="M190 188h213.6q4 0 4 4v8q0 4 -4 4h-213.6z"/>
+<text x="414.6" y="200.5" font-size="12" fill="#efefef" >7.13 s</text>
+<path fill="#00a888" d="M190 206h275.6q4 0 4 4v8q0 4 -4 4h-275.6z"/>
+<text x="476.6" y="218.5" font-size="12" fill="#efefef" >9.16 s</text>
+<text x="178" y="270.5" font-size="13" fill="#efefef" text-anchor="end">16 requests</text>
+<path fill="#338ced" d="M190 240h260.0q4 0 4 4v8q0 4 -4 4h-260.0z"/>
+<text x="461.0" y="252.5" font-size="12" fill="#efefef" font-weight="600">8.65 s</text>
+<path fill="#e76624" d="M190 258h373.9q4 0 4 4v8q0 4 -4 4h-373.9z"/>
+<text x="574.9" y="270.5" font-size="12" fill="#efefef" >12.38 s</text>
+<path fill="#00a888" d="M190 276h536.0q4 0 4 4v8q0 4 -4 4h-536.0z"/>
+<text x="737.0" y="288.5" font-size="12" fill="#efefef" >17.69 s</text>
+<path d="M189.5 94V298" stroke="#474747" fill="none"/>
+</svg>
