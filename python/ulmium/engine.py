@@ -13,6 +13,7 @@ BLOCK_TOKENS = 32
 MAX_IN_FLIGHT = 3  # ULM_SLOTS
 MIN_CONTEXT = 256  # with less than this, a model does not load on its own
 CELL, TAPS = 128, 4  # the size of a head in linear attention, and of its convolution
+LATE = 8  # generated tokens after which a state is written
 KEPT_STATES = 4  # for the starts of later requests, if there is room
 GB = 2**30
 
@@ -176,7 +177,8 @@ def scratch_bytes(c: Config) -> int:
 def state_bytes(c: Config, layers: int) -> int:
     """What a sequence keeps for this many layers with linear attention."""
     channels = (2 * c.delta_keys + c.delta_values) * CELL
-    return layers * (4 * c.delta_values * CELL * CELL + 2 * TAPS * channels)
+    notes = LATE * ((c.delta_keys + c.delta_values) * CELL + c.delta_values)
+    return layers * (4 * (c.delta_values * CELL * CELL + notes) + 2 * TAPS * channels)
 
 
 def plan_memory(

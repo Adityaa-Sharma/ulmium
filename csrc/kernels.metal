@@ -1211,8 +1211,21 @@ constant constexpr int CHANNELS = (2 * DELTA_KEYS + DELTA_VALUES) * CELL;  // qu
 constant constexpr int QUADS = CELL / 4;  // a lane has one of them in most kernels
 using Four = vec<T, 4>;
 
-// What a step does with the state of a sequence, see ulm_state in engine.h.
-struct Use { int state, from, keep_at, keep_in; };
+// S is large, and steps with one token per sequence would read and write all of it. So they
+// only write it every LATE tokens. Until then they leave it as it was and note, per token,
+// its key and its corrections. With forget as the sum of -log(fade) so far, S is really
+//   exp(-forget) S + sum over notes j of exp(forget_j - forget) correction_j key_j^T
+constant constexpr int LATE = 8;
+
+struct Notes {
+  float4 key[LATE][DELTA_KEYS][QUADS];
+  float correction[LATE][DELTA_VALUES][CELL];
+  float forget[LATE][DELTA_VALUES];
+};
+
+// What a step does with the state of a sequence, see ulm_state in engine.h. It starts with
+// this many notes.
+struct Use { int state, notes, keep_at, keep_in; };
 
 // The inputs of a token and of those before it, oldest first.
 struct Recent {
@@ -1245,12 +1258,16 @@ struct Recent {
 
 struct Gate { float fade, rate, match; };  // match is q . k
 
-// How much of S a token keeps and how much it learns. decay is exp(A_log) and dt_bias.
-inline Gate make_gate(float a, float b, float2 decay, float match) {
+// -log of how much of S a token keeps. decay is exp(A_log) and dt_bias.
+inline float forget_more(float a, float2 decay) {
   const float x = a + decay.y, e = exp(-abs(x));
   // softplus(x), which often is so small that log would lose it
   const float soft = max(x, 0.0f) + (e < 1e-3f ? e - 0.5f * e * e : precise::log(1.0f + e));
-  return {exp(-decay.x * soft), sigmoid(b), match};
+  return decay.x * soft;
+}
+
+inline Gate make_gate(float a, float b, float2 decay, float match) {
+  return {exp(-forget_more(a, decay)), sigmoid(b), match};
 }
 
 // A lane's quad of a head's query and key, which are scaled to a length of 1 / sqrt(CELL)
@@ -1300,14 +1317,20 @@ kernel void delta_one(device const T* inputs [[buffer(0)]],     // [token][CHANN
                       device const T* norm [[buffer(10)]],
                       device const T* gate [[buffer(11)]],       // [token][head][CELL]
                       device T* out [[buffer(12)]],              // the same
+                      device Notes* notes [[buffer(13)]],        // [state]
                       uint2 tg [[threadgroup_position_in_grid]],
                       uint sg [[simdgroup_index_in_threadgroup]],
                       uint sgs [[simdgroups_per_threadgroup]],
                       uint lane [[thread_index_in_simdgroup]],
                       threadgroup float4* shared [[threadgroup(0)]]) {
   const int head = tg.x, tok = tg.y, p = pos[tok], state = uses[seq[tok]].state;
+  const int i = tok * DELTA_VALUES + head, count = uses[seq[tok]].notes;
+  const bool write = p == 0 || count == LATE - 1;
+  notes += state;
   threadgroup float4 *query = shared, *key = query + QUADS, *value = key + QUADS;
   threadgroup float4 *y = value + QUADS, *match = y + QUADS;
+  // For every note: its key times ours and times the query, and its weight, which is in both.
+  threadgroup float4* known = match + 1;
   if (sg == 0) {
     ring += ulong(state) * TAPS * CHANNELS;
     const Recent recent(inputs, ring, tok, p, seq);
@@ -1316,13 +1339,24 @@ kernel void delta_one(device const T* inputs [[buffer(0)]],     // [token][CHANN
     query[lane] = q;
     key[lane] = k;
     value[lane] = recent.mix(conv, (2 * DELTA_KEYS + head) * CELL + lane * 4);
-    if (lane == 0) match[0].x = product;
+    const float before = count ? notes->forget[count - 1][head] : 0.0f;
+    const float forget = before + forget_more(a[i], decay[head]);
+    if (lane == 0) match[0] = float4(product, sigmoid(b[i]), exp(-forget), 0.0f);
+    for (int j = 0; j < count; j++) {
+      const float4 old = notes->key[j][head / SHARED][lane];
+      const float2 sums = simd_sum(float2(dot(old, k), dot(old, q)));
+      const float weight = exp(notes->forget[j][head] - forget);
+      if (lane == 0) known[j] = float4(sums * weight, weight, 0.0f);
+    }
+    if (!write) {
+      if (head % SHARED == 0) notes->key[count][head / SHARED][lane] = k;
+      if (lane == 0) notes->forget[count][head] = forget;
+    }
     remember(inputs + tok * CHANNELS, ring + p % TAPS * CHANNELS, head, lane);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const int i = tok * DELTA_VALUES + head;
-  const Gate g = make_gate(a[i], b[i], decay[head], match[0].x);
+  const float product = match[0].x, rate = match[0].y, fade = match[0].z;
   const int part = lane % 4 * 8;
   for (uint r = sg * 8 + lane / 4; r < CELL; r += sgs * 8) {
     device float4* mine = states + ((ulong(state) * DELTA_VALUES + head) * CELL + r) * QUADS + part;
@@ -1335,10 +1369,27 @@ kernel void delta_one(device const T* inputs [[buffer(0)]],     // [token][CHANN
     }
     sums += simd_shuffle_xor(sums, 1);
     sums += simd_shuffle_xor(sums, 2);
-    const float d = g.rate * (((threadgroup float*)value)[r] - g.fade * sums.x);
+    sums *= fade;
+    float corrections[LATE];
+    for (int j = 0; j < count; j++) {
+      corrections[j] = notes->correction[j][head][r];
+      sums += corrections[j] * float2(known[j].xy);
+    }
+    const float d = rate * (((threadgroup float*)value)[r] - sums.x);
+    if (part == 0) ((threadgroup float*)y)[r] = sums.y + d * product;
+    if (!write) {
+      if (part == 0) notes->correction[count][head][r] = d;
+      continue;
+    }
 #pragma clang loop unroll(full)
-    for (int j = 0; j < 8; j++) mine[j] = g.fade * s[j] + d * key[part + j];
-    if (part == 0) ((threadgroup float*)y)[r] = g.fade * sums.y + d * g.match;
+    for (int j = 0; j < 8; j++) s[j] = fade * s[j] + d * key[part + j];
+    for (int n = 0; n < count; n++) {
+      const float times = corrections[n] * known[n].z;
+#pragma clang loop unroll(full)
+      for (int j = 0; j < 8; j++) s[j] += times * notes->key[n][head / SHARED][part + j];
+    }
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 8; j++) mine[j] = s[j];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg == 0) {
@@ -1402,6 +1453,7 @@ kernel void delta_run(device float4* states [[buffer(0)]],
                       device const int* seq [[buffer(7)]],
                       device const Use* uses [[buffer(8)]],
                       constant int& tokens [[buffer(12)]],
+                      device const Notes* notes [[buffer(13)]],
                       uint2 tg [[threadgroup_position_in_grid]],
                       uint lane [[thread_index_in_simdgroup]]) {
   const int head = tg.x / (CELL / 8), row = tg.x % (CELL / 8) * 8 + lane / 4, part = lane % 4 * 8;
@@ -1416,6 +1468,17 @@ kernel void delta_run(device float4* states [[buffer(0)]],
   float factor = 1;
 #pragma clang loop unroll(full)
   for (int j = 0; j < 8; j++) s[j] = pos[first] ? float4(states[j]) : float4(0.0f);
+  if (use.notes) {
+    notes += use.state;
+    const float forget = notes->forget[use.notes - 1][head];
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 8; j++) s[j] *= exp(-forget);
+    for (int n = 0; n < use.notes; n++) {
+      const float times = notes->correction[n][head][row] * exp(notes->forget[n][head] - forget);
+#pragma clang loop unroll(full)
+      for (int j = 0; j < 8; j++) s[j] += times * notes->key[n][head / SHARED][part + j];
+    }
+  }
   for (int t = 0; t < count; t++) {
     const Gate g = gates[t];
     factor *= g.fade;

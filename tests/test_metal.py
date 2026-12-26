@@ -1100,6 +1100,35 @@ def test_kept_states(tmp_path, path, case, keep_at):
     model.close()
 
 
+@pytest.mark.parametrize("case", ["hybrid-bfloat", "hybrid-24-heads"])
+def test_states_are_written_late(tmp_path, path, case):
+    """Single tokens only note what they change, and everything after them must see it."""
+    checkpoint = make(tmp_path, case)
+    model = Model(tmp_path, max_context=256, max_seqs=2, max_tokens=128, kv_gb=0.05, **path)
+    tokens = np.random.default_rng(10).integers(0, VOCAB, (2, 64))
+    done = [0, 0]
+    # The second sequence starts later, so the two have different numbers of notes.
+    steps = [(3, 0)] + [(1, 0)] * 3 + [(1, 2)] + [(1, 1)] * 18 + [(1, 4)] + [(1, 1)] * 5 + [(6, 1)]
+    for counts in steps + [(1, 1)] * 9:
+        runs = [np.arange(at, at + count) for at, count in zip(done, counts)]
+        going = [i for i in range(2) if counts[i]]
+        slot = model.submit(
+            np.concatenate([tokens[i, runs[i]] for i in going]),
+            np.concatenate([runs[i] for i in going]),
+            np.repeat(np.arange(len(going)), [counts[i] for i in going]),
+            np.concatenate([table(model, 2 * i, 2 * i + 1) for i in going]),
+            np.cumsum([counts[i] for i in going]) - 1,
+            [0] * len(going),
+            [0] * len(going),
+            states=[(i, -1, 0, 0) for i in going],
+        )
+        model.wait(slot, len(going))
+        done = [at + count for at, count in zip(done, counts)]
+        for row, i in enumerate(going):
+            close(model.logits(slot, row), checkpoint.forward(tokens[i, : done[i]])[-1])
+    model.close()
+
+
 def test_a_chat_goes_on_from_a_kept_state(tmp_path):
     make(tmp_path, "hybrid")
     model = Model(tmp_path, max_context=256, max_seqs=2, max_tokens=128, kv_gb=0.05, int8=False)
