@@ -46,6 +46,14 @@ typedef struct {
   uint32_t seed;
 } ulm_sample;
 
+// What a step does with a sequence's state for linear attention.
+typedef struct {
+  int32_t state;    // the sequence's own, which starts again at position 0
+  int32_t from;     // a state to copy there before the step, or -1
+  int32_t keep_at;  // after this many tokens of the sequence, its state is also written to
+  int32_t keep_in;  // this one. 0 for never
+} ulm_state;
+
 typedef struct ulm_engine ulm_engine;
 
 // Functions that return int give 0 on success. ulm_error() describes the last
@@ -69,14 +77,15 @@ int ulm_finalize(ulm_engine* e);
 // of the step submitted just before. tables is [n_seqs][max_blocks]. out_rows
 // lists the tokens to sample after, and hidden_rows the tokens whose hidden state
 // to keep. At most ULM_SLOTS steps can be in flight.
-// With linear attention, states says which state each sequence uses, and a sequence's
-// tokens must follow each other. A state starts again at position 0. Otherwise it is null.
+// With linear attention, a sequence's tokens must follow each other, and there is one of
+// states for every sequence. A step can use a state for one purpose only, but copy from the
+// same one several times.
 // Returns a slot for ulm_wait, or -1.
 #define ULM_SLOTS 3
 int ulm_submit(ulm_engine* e, int n, const int32_t* tokens, const int32_t* pos, const int32_t* seq,
               int n_seqs, const int32_t* tables, int n_out, const int32_t* out_rows,
               const ulm_sample* samples, int n_hidden, const int32_t* hidden_rows,
-              const int32_t* states);
+              const ulm_state* states);
 // Waits for a step and copies its sampled tokens. gpu_seconds may be null.
 int ulm_wait(ulm_engine* e, int slot, int32_t* out, double* gpu_seconds);
 // Raw logits of a finished step, [n_out][vocab] in the model's type, before the softcap.

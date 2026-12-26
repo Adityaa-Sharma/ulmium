@@ -1204,11 +1204,15 @@ kernel void expert_out_int8(device const uchar* w [[buffer(0)]],
 //   S = fade * S,  S += rate * (v - S k) k^T,  y = S q
 // SHARED heads have the same query and key. All three come from the inputs of a token and of
 // the TAPS - 1 tokens before it. Those of earlier steps are in a ring per sequence, which
-// has token p at p % TAPS. A sequence starts from zero, whatever its memory holds.
+// has token p at p % TAPS. A sequence starts from zero, whatever its memory holds. S for all
+// heads and layers together with the rings is what we call a sequence's state.
 constant constexpr int CELL = 128, TAPS = 4, SHARED = DELTA_VALUES / DELTA_KEYS;
 constant constexpr int CHANNELS = (2 * DELTA_KEYS + DELTA_VALUES) * CELL;  // queries first
 constant constexpr int QUADS = CELL / 4;  // a lane has one of them in most kernels
 using Four = vec<T, 4>;
+
+// What a step does with the state of a sequence, see ulm_state in engine.h.
+struct Use { int state, from, keep_at, keep_in; };
 
 // The inputs of a token and of those before it, oldest first.
 struct Recent {
@@ -1291,7 +1295,7 @@ kernel void delta_one(device const T* inputs [[buffer(0)]],     // [token][CHANN
                       device const float2* decay [[buffer(5)]], // [head]
                       device const int* pos [[buffer(6)]],
                       device const int* seq [[buffer(7)]],
-                      device const int* state_of [[buffer(8)]],  // [sequence]
+                      device const Use* uses [[buffer(8)]],      // [sequence]
                       device float4* states [[buffer(9)]],       // [state][head][CELL][QUADS]
                       device const T* norm [[buffer(10)]],
                       device const T* gate [[buffer(11)]],       // [token][head][CELL]
@@ -1301,7 +1305,7 @@ kernel void delta_one(device const T* inputs [[buffer(0)]],     // [token][CHANN
                       uint sgs [[simdgroups_per_threadgroup]],
                       uint lane [[thread_index_in_simdgroup]],
                       threadgroup float4* shared [[threadgroup(0)]]) {
-  const int head = tg.x, tok = tg.y, p = pos[tok], state = state_of[seq[tok]];
+  const int head = tg.x, tok = tg.y, p = pos[tok], state = uses[seq[tok]].state;
   threadgroup float4 *query = shared, *key = query + QUADS, *value = key + QUADS;
   threadgroup float4 *y = value + QUADS, *match = y + QUADS;
   if (sg == 0) {
@@ -1347,14 +1351,14 @@ kernel void delta_one(device const T* inputs [[buffer(0)]],     // [token][CHANN
 // other, as delta_run reads it: [head][tokens of the step]. First, everything that a token
 // can work out by itself. One simdgroup per token and query.
 kernel void delta_inputs(device const T* inputs [[buffer(0)]],
-                         device const T* ring [[buffer(1)]],
+                         device T* ring [[buffer(1)]],
                          device const T* conv [[buffer(2)]],
                          device const T* a [[buffer(3)]],
                          device const T* b [[buffer(4)]],
                          device const float2* decay [[buffer(5)]],
                          device const int* pos [[buffer(6)]],
                          device const int* seq [[buffer(7)]],
-                         device const int* state_of [[buffer(8)]],
+                         device const Use* uses [[buffer(8)]],
                          device half4* keys [[buffer(9)]],  // [..][2][QUADS], queries first
                          device Four* values [[buffer(10)]],  // [..][QUADS]
                          device Gate* gates [[buffer(11)]],
@@ -1362,8 +1366,8 @@ kernel void delta_inputs(device const T* inputs [[buffer(0)]],
                          uint2 tg [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_simdgroup]]) {
   const int key_head = tg.x, tok = tg.y;
-  const Recent recent(inputs, ring + ulong(state_of[seq[tok]]) * TAPS * CHANNELS, tok, pos[tok],
-                      seq);
+  const Use use = uses[seq[tok]];
+  const Recent recent(inputs, ring + ulong(use.state) * TAPS * CHANNELS, tok, pos[tok], seq);
   float4 q, k;
   const float match = query_key(recent, conv, key_head, lane, q, k);
   keys += (key_head * tokens + tok) * 2 * QUADS + lane;
@@ -1375,6 +1379,13 @@ kernel void delta_inputs(device const T* inputs [[buffer(0)]],
     values[at * QUADS + lane] = Four(recent.mix(conv, (2 * DELTA_KEYS + head) * CELL + lane * 4));
     const int from = tok * DELTA_VALUES + head;
     if (lane == 0) gates[at] = make_gate(a[from], b[from], decay[head], match);
+  }
+  if (pos[tok] + 1 != use.keep_at) return;
+  // Whoever goes on from here needs the last inputs too.
+  for (int i = 1; i < TAPS; i++) {
+    if (!recent.exists[i]) continue;
+    device T* to = ring + (ulong(use.keep_in) * TAPS + (pos[tok] + 1 + i) % TAPS) * CHANNELS;
+    for (int j = 0; j < SHARED; j++) remember(recent.from[i], to, key_head * SHARED + j, lane);
   }
 }
 
@@ -1389,13 +1400,15 @@ kernel void delta_run(device float4* states [[buffer(0)]],
                       device const int2* runs [[buffer(5)]],  // first token, count
                       device const int* pos [[buffer(6)]],
                       device const int* seq [[buffer(7)]],
-                      device const int* state_of [[buffer(8)]],
+                      device const Use* uses [[buffer(8)]],
                       constant int& tokens [[buffer(12)]],
                       uint2 tg [[threadgroup_position_in_grid]],
                       uint lane [[thread_index_in_simdgroup]]) {
   const int head = tg.x / (CELL / 8), row = tg.x % (CELL / 8) * 8 + lane / 4, part = lane % 4 * 8;
   const int first = runs[tg.y].x, count = runs[tg.y].y;
-  states += ((ulong(state_of[seq[first]]) * DELTA_VALUES + head) * CELL + row) * QUADS + part;
+  const Use use = uses[seq[first]];
+  const int keep = use.keep_at - pos[first] - 1;  // the token after which S is also kept
+  states += ((ulong(use.state) * DELTA_VALUES + head) * CELL + row) * QUADS + part;
   keys += (head / SHARED * tokens + first) * 2 * QUADS + part;
   gates += head * tokens + first;
   const int at = (head * tokens + first) * CELL + row;
@@ -1424,6 +1437,11 @@ kernel void delta_run(device float4* states [[buffer(0)]],
 #pragma clang loop unroll(full)
     for (int j = 0; j < 8; j++) s[j] += step * k[j];
     if (part == 0) y[at + t * CELL] = T(factor * sums.y + d * g.match);
+    if (t == keep) {
+      device float4* to = states + long(use.keep_in - use.state) * (DELTA_VALUES * CELL * QUADS);
+#pragma clang loop unroll(full)
+      for (int j = 0; j < 8; j++) to[j] = factor * s[j];
+    }
   }
 #pragma clang loop unroll(full)
   for (int j = 0; j < 8; j++) states[j] = factor * s[j];
@@ -1439,7 +1457,7 @@ kernel void delta_gate(device const Four* y [[buffer(0)]],
                        device T* ring [[buffer(5)]],
                        device const int* pos [[buffer(6)]],
                        device const int* seq [[buffer(7)]],
-                       device const int* state_of [[buffer(8)]],
+                       device const Use* uses [[buffer(8)]],
                        constant int& tokens [[buffer(12)]],
                        uint2 tg [[threadgroup_position_in_grid]],
                        uint lane [[thread_index_in_simdgroup]]) {
@@ -1448,7 +1466,7 @@ kernel void delta_gate(device const Four* y [[buffer(0)]],
   ((device Four*)(out + at))[lane] = finish_head(mine, norm, gate + at, lane);
   const int later = tok + TAPS - 1;
   if (later >= tokens || seq[later] != seq[tok]) {
-    ring += (ulong(state_of[seq[tok]]) * TAPS + pos[tok] % TAPS) * CHANNELS;
+    ring += (ulong(uses[seq[tok]].state) * TAPS + pos[tok] % TAPS) * CHANNELS;
     remember(inputs + tok * CHANNELS, ring, head, lane);
   }
 }

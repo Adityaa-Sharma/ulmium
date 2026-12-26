@@ -1,6 +1,6 @@
 """KV block pool with reference counts and prefix reuse."""
 
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 
 
 class BlockPool:
@@ -15,6 +15,7 @@ class BlockPool:
         self._refs = [0] * count
         self._key_of = {}  # block -> key
         self._block_of = {}  # key -> (block, prefix id)
+        self._after = Counter()  # prefix id -> known blocks that continue it
         self._next_id = 0
 
     @property
@@ -28,6 +29,9 @@ class BlockPool:
         key = self._key_of.pop(block, None)
         if key is not None:
             del self._block_of[key]
+            self._after[key[0]] -= 1
+            if not self._after[key[0]]:
+                del self._after[key[0]]
         self._refs[block] = 1
         return block
 
@@ -51,7 +55,12 @@ class BlockPool:
         self._next_id += 1
         self._block_of[key] = (block, self._next_id)
         self._key_of[block] = key
+        self._after[parent] += 1
         return self._next_id
+
+    def continues(self, prefix: int) -> bool:
+        """Whether it knows a full block after this prefix."""
+        return prefix in self._after
 
     def lookup(self, parent: int, tokens: tuple) -> tuple[int, int] | None:
         """Takes a reference to a block that holds tokens after parent.

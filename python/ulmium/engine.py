@@ -13,6 +13,7 @@ BLOCK_TOKENS = 32
 MAX_IN_FLIGHT = 3  # ULM_SLOTS
 MIN_CONTEXT = 256  # with less than this, a model does not load on its own
 CELL, TAPS = 128, 4  # the size of a head in linear attention, and of its convolution
+KEPT_STATES = 4  # for the starts of later requests, if there is room
 GB = 2**30
 
 
@@ -186,7 +187,7 @@ def plan_memory(
 
     room, tables, block (one KV block), kv (the size asked for) and state (of one sequence)
     are in bytes. Returns the KV blocks, the context they leave, whether the tables fit, and
-    how many sequences can have a state at the same time.
+    the number of states.
     """
     most = math.ceil(context / BLOCK_TOKENS)
     room -= state  # nothing runs without one
@@ -196,7 +197,7 @@ def plan_memory(
     free = room - tables if int8 else room
     more = 0
     if state:  # more sequences also need more of the KV cache, so both get half of the rest
-        more = min(seqs - 1, max(0, free - needed) // 2 // state)
+        more = min(seqs - 1 + KEPT_STATES, max(0, free - needed) // 2 // state)
         free -= more * state
     if kv is not None:
         return kv // block, context, int8, 1 + more
@@ -459,7 +460,8 @@ class Model:
     ) -> int:
         """Submits a step and returns its slot. See ulm_submit for the arguments.
 
-        Without states, each sequence uses the one with its own number.
+        states has a tuple like ulm_state for every sequence. Without it, each uses the
+        state with its own number.
         """
         arrays = [np.ascontiguousarray(a, dtype=np.int32) for a in (tokens, pos, seq, tables)]
         rows = np.asarray(out_rows, dtype=np.int32)
@@ -467,8 +469,8 @@ class Model:
         samples = np.empty(len(rows), dtype=[("temperature", "f4"), ("seed", "u4")])
         samples["temperature"], samples["seed"] = temperatures, seeds
         tokens, pos, seq, tables = arrays
-        states = np.arange(len(tables)) if states is None else np.asarray(states)
-        states = np.ascontiguousarray(states, dtype=np.int32)
+        states = [(i, -1, 0, 0) for i in range(len(tables))] if states is None else states
+        states = np.array(states, dtype=np.int32).reshape(-1, 4)
         if (
             not len(tokens) == len(pos) == len(seq)
             or tables.shape[1:] != (self.config.max_blocks,)

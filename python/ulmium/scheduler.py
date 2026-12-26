@@ -4,15 +4,22 @@ Each step takes the next token of every running request, then fills what is left
 of the token budget with prompt tokens. Steps are submitted before the previous
 one has finished: the GPU feeds sampled tokens to the next step by itself, so it
 does not idle while Python catches up.
+
+Models with linear attention also have a state per request, which only knows the position
+that it has reached. To start from what an earlier request has computed takes a copy of its
+state from there. So copies are kept at the end of each prompt, for the next turn of a chat,
+and where two requests turned out to have a common start.
 """
 
 import random
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 
 import numpy as np
 
 from .blocks import BlockPool
+
+STATE_GAP = 4  # keep a state if that can save a later request this many blocks of tokens
 
 
 @dataclass(eq=False)
@@ -35,7 +42,9 @@ class Request:
     pos: int = field(default=0, init=False)  # tokens whose KV has been submitted
     pending: int = field(default=0, init=False)  # samples submitted but not yet read
     blocks: list[int] = field(default_factory=list, init=False)
-    state: int = field(default=-1, init=False)  # place of its state, with linear attention
+    state: int = field(default=-1, init=False)  # number of its state, with linear attention
+    copy_from: int = field(default=-1, init=False)  # a kept state that it goes on from
+    keep_at: list[int] = field(default_factory=list, init=False)  # where to keep its own
     published: int = field(default=0, init=False)
     prefix: int = field(default=0, init=False)  # pool id of the published blocks
     source: tuple = field(default=(-1, 0), init=False)  # step and row of the last sample
@@ -86,7 +95,9 @@ class Scheduler:
         self.in_flight = in_flight
         self.pool = BlockPool(c.blocks)
         self.has_states = c.states > 0  # models with linear attention
-        self.states = list(range(c.states))  # those that no request uses
+        self.states = list(range(c.states))  # those that nothing uses
+        self.kept = OrderedDict()  # prefix id -> state after it, last used last
+        self.copied = set()  # states that the next step copies from
         self.waiting: deque[Request] = deque()
         self.running: list[Request] = []
         self.steps: deque[Step] = deque()
@@ -136,6 +147,7 @@ class Scheduler:
 
     def _submit(self) -> bool:
         batch: list[tuple[Request, int]] = []
+        self.copied.clear()
         # Requests that are generating go first, so that prompts do not stall them.
         ready = [(r, self._remaining(r)) for r in self.running]
         ready = [(r, n) for r, n in ready if n > 0]
@@ -144,7 +156,7 @@ class Scheduler:
         prompt = self._prompt_budget([n for _, n in ready])
         for request, n in ready:
             one = n == 1
-            n = min(n, room if one else min(room, prompt))
+            n = self._until_kept(request, min(n, room if one else min(room, prompt)))
             if n and request in self.running and self._reserve(request, n, batch):
                 batch.append((request, n))
                 room -= n
@@ -155,10 +167,12 @@ class Scheduler:
             request = self.waiting[0]
             if request.pending or (not request.embed and generating >= self.max_outputs):
                 break
-            if self.has_states and not self.states:
-                break
+            if self.has_states:
+                request.state = self._take_state()
+                if request.state < 0:
+                    break
             self._reuse_prefix(request)
-            n = min(self._remaining(request), budget)
+            n = self._until_kept(request, min(self._remaining(request), budget))
             needed = self._blocks_for(len(request.tokens)) - len(request.blocks)
             # Leave each running request room to grow, or it would be preempted.
             if needed > self.pool.free - len(self.running) and self.running:
@@ -166,8 +180,6 @@ class Scheduler:
                 break
             self.waiting.popleft()
             self.running.append(request)
-            if self.has_states:
-                request.state = self.states.pop()
             generating += not request.embed
             if not self._reserve(request, n, batch):
                 break
@@ -230,6 +242,8 @@ class Scheduler:
         self._release(request)
         request.pos = request.published = 0
         request.prefix = 0
+        request.copy_from = -1
+        request.keep_at = []
 
     def _release(self, request: Request):
         """Steps run in order, so the next one can already use what a request gives back."""
@@ -239,32 +253,81 @@ class Scheduler:
             self.states.append(request.state)
             request.state = -1
 
+    def _take_state(self) -> int:
+        """Returns the number of a free state, or -1. Kept ones have to go for it."""
+        if not self.states:
+            for prefix, state in self.kept.items():
+                if state not in self.copied:
+                    self.states.append(self.kept.pop(prefix))
+                    break
+        return self.states.pop() if self.states else -1
+
     def _reuse_prefix(self, request: Request):
-        if self.has_states:  # a prefix would also need the state after it
-            return
-        size = self.block_tokens
+        size, tokens = self.block_tokens, request.tokens
+        blocks, prefix = [], 0
+        usable = 0  # blocks
         # At least one token must run to produce logits.
-        while request.pos + size < len(request.tokens):
-            tokens = tuple(request.tokens[request.pos : request.pos + size])
-            found = self.pool.lookup(request.prefix, tokens)
+        while (len(blocks) + 1) * size < len(tokens):
+            start = len(blocks) * size
+            found = self.pool.lookup(prefix, tuple(tokens[start : start + size]))
             if found is None:
                 break
-            block, request.prefix = found
-            request.blocks.append(block)
-            request.pos += size
-            request.published += 1
+            block, prefix = found
+            blocks.append(block)
+            if not self.has_states or prefix in self.kept:
+                usable, request.prefix = len(blocks), prefix
+        request.blocks = blocks[:usable]
+        request.pos, request.published = usable * size, usable
+        if self.has_states:
+            self.pool.release(blocks[usable:])
+            self._plan_states(request, len(blocks), prefix)
         if not request.output:
             request.cached_tokens = request.pos
 
-    def _publish(self, request: Request):
-        if self.has_states:
-            return
+    def _plan_states(self, request: Request, known: int, prefix: int):
+        """Decides where a request's state comes from and where to keep it.
+
+        The KV cache knows this many blocks that it starts with, up to prefix.
+        """
+        if request.pos:
+            request.copy_from = self.kept[request.prefix]
+            self.kept.move_to_end(request.prefix)
+            self.copied.add(request.copy_from)
+        before = request.published
+        # If another request went on differently from there, more may do so.
+        places = [known] if self.pool.continues(prefix) else []
+        for blocks in [*places, (len(request.tokens) - 1) // self.block_tokens]:
+            if blocks >= before + STATE_GAP:
+                request.keep_at.append(blocks * self.block_tokens)
+                before = blocks
+
+    def _until_kept(self, request: Request, n: int) -> int:
+        """A step can keep one state of a request, so it ends there if the next is close."""
+        if len(request.keep_at) > 1 and request.keep_at[1] <= request.pos + n:
+            return request.keep_at[0] - request.pos
+        return n
+
+    def _publish(self, request: Request, keep_at: int = 0, kept: int = -1):
+        """Lets others use a request's full blocks, and what its state was after keep_at."""
         size = self.block_tokens
         while (request.published + 1) * size <= min(request.pos, len(request.tokens)):
             i = request.published
             tokens = tuple(request.tokens[i * size : (i + 1) * size])
             request.prefix = self.pool.publish(request.blocks[i], request.prefix, tokens)
             request.published += 1
+            if request.published * size == keep_at:
+                if request.prefix in self.kept:  # another request was as fast
+                    self.states.append(self.kept.pop(request.prefix))
+                self.kept[request.prefix] = kept
+
+    def _use_state(self, request: Request, n: int) -> tuple[int, int, int, int]:
+        """What a step with n tokens of a request does with its state, see ulm_state."""
+        source, request.copy_from = request.copy_from, -1
+        at, to = 0, -1
+        if request.keep_at and request.keep_at[0] <= request.pos + n:
+            at = request.keep_at.pop(0)
+            to = self._take_state()
+        return request.state, source, at if to >= 0 else 0, to
 
     def _launch(self, batch):
         total = sum(n for _, n in batch)
@@ -274,6 +337,7 @@ class Scheduler:
         tables = np.zeros((len(batch), self.max_blocks), np.int32)
         rows, temperatures, seeds, outputs = [], [], [], []
         hidden_rows, embeds = [], []
+        states = [self._use_state(r, n) for r, n in batch]
         at = 0
         for i, (r, n) in enumerate(batch):
             end = at + n
@@ -296,14 +360,13 @@ class Scheduler:
                 seeds.append(r.rng.getrandbits(32))
                 outputs.append(r)
             at = end
-        states = [r.state for r, _ in batch]
         slot = self.model.submit(
             tokens, pos, seq, tables, rows, temperatures, seeds, hidden_rows, states
         )
         self.steps.append(Step(slot, outputs, embeds, total))
         self.step_id += 1
-        for r, _ in batch:
-            self._publish(r)
+        for (r, _), (_, _, keep_at, kept) in zip(batch, states):
+            self._publish(r, keep_at, kept)
         for r in embeds:
             self.running.remove(r)
             self._release(r)

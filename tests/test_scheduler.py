@@ -68,7 +68,14 @@ class FakeModel:
     def submit(self, tokens, pos, seq, tables, rows, temperatures, seeds, hidden_rows, states):
         c = self.config
         assert len(states) == len(tables)
-        assert not c.states or len(set(states)) == len(states)
+        if c.states:
+            used = [use[0] for use in states] + [use[3] for use in states if use[2]]
+            sources = {use[1] for use in states} - {-1}
+            assert len(set(used)) == len(used) and not sources & set(used)
+            assert all(0 <= i < c.states for i in used)
+            for own, source, _, _ in states:
+                if source >= 0:
+                    self.states[own] = self.states[source]
         assert 0 < len(tokens) <= c.max_tokens
         assert len(tables) <= c.max_tokens and len(rows) <= c.max_outputs
         assert len(self.flight) < 3
@@ -77,16 +84,19 @@ class FakeModel:
         for t, p, s in zip(tokens, pos, seq):
             self.kv[tables[s][p // c.block_tokens], p % c.block_tokens] = t
             if c.states:
-                before = self.states[states[s]] if p else []
+                own, _, keep_at, keep_in = states[s]
+                before = self.states[own] if p else []
                 assert len(before) == p
-                self.states[states[s]] = [*before, t]
+                self.states[own] = [*before, t]
+                if keep_at == p + 1:
+                    self.states[keep_in] = self.states[own]
 
         def read(row):
             p, table = pos[row], tables[seq[row]]
             found = [self.kv[table[i // c.block_tokens], i % c.block_tokens] for i in range(p + 1)]
             assert -1 not in found
             # A sequence can only be read after its last token, which has gone into the state.
-            assert not c.states or self.states[states[seq[row]]] == found
+            assert not c.states or self.states[states[seq[row]][0]] == found
             return next_token([int(t) for t in found])
 
         out = [read(row) for row in rows]
@@ -122,7 +132,7 @@ def run(scheduler, requests):
 def assert_no_leak(scheduler):
     c = scheduler.model.config
     assert scheduler.pool.free == c.blocks
-    assert sorted(scheduler.states) == list(range(c.states))
+    assert sorted([*scheduler.states, *scheduler.kept.values()]) == list(range(c.states))
 
 
 @pytest.mark.parametrize("in_flight", [1, 2, 3])
@@ -344,31 +354,85 @@ def test_cpu_sampling_respects_top_k_and_top_p():
     assert {sample_cpu(logits, p) for _ in range(200)} == {0, 1}
 
 
-@pytest.mark.parametrize("seed", range(20))
+@pytest.mark.parametrize("seed", range(40))
 def test_states_of_linear_attention(seed):
     """More requests than states, too few KV blocks, embeddings and cancelled requests."""
     rng = random.Random(seed)
-    model = FakeModel(blocks=rng.randint(16, 40), max_tokens=rng.choice([8, 32]), states=5)
+    states = rng.randint(1, 8)
+    model = FakeModel(blocks=rng.randint(16, 60), max_tokens=rng.choice([8, 64]), states=states)
     scheduler = Scheduler(model, rng.randint(1, 3))
+    starts = [[rng.randrange(VOCAB) for _ in range(30)] for _ in range(3)]
     requests = []
-    for _ in range(40):
-        prompt = [rng.randrange(3) for _ in range(rng.randint(1, 30))]  # with common prefixes
+    for _ in range(60):
+        start = rng.choice(starts)[: rng.choice([0, 20, 30])]
+        prompt = start + [rng.randrange(VOCAB) for _ in range(rng.randint(1, 30))]
         embed = DIM if rng.random() < 0.2 else 0
         requests.append(Request(prompt, rng.randint(1, 20), embed=embed))
-        scheduler.add(requests[-1])
-    while scheduler.busy:
+    waiting = list(requests)
+    while scheduler.busy or waiting:
+        for _ in range(rng.choice([0, 0, 0, 1, 5])):
+            if waiting:
+                scheduler.add(waiting.pop())
         scheduler.step()
-        assert len(scheduler.running) <= 5
-        if rng.random() < 0.05:
-            scheduler.cancel(rng.choice(requests))
+        assert len(scheduler.running) <= states
+        added = requests[len(waiting) :]
+        if added and rng.random() < 0.02:
+            scheduler.cancel(rng.choice(added))
     for r in requests:
-        assert r.cached_tokens == 0
         if r.finish_reason == "cancelled":
             assert r.output == expected(r.prompt, len(r.output))
         elif r.embed:
             np.testing.assert_array_equal(r.vector, expected_vector(r.prompt))
         else:
             assert r.output == expected(r.prompt, r.max_tokens)
+    assert states < 6 or any(r.cached_tokens for r in requests)
+    assert_no_leak(scheduler)
+
+
+def test_a_chat_goes_on_from_its_last_state():
+    model = FakeModel(blocks=256, max_blocks=64, states=3)
+    scheduler = Scheduler(model)
+    first = Request([5] * 50, 10)
+    run(scheduler, [first])
+    assert first.cached_tokens == 0
+    # The state is kept at the last full block of the prompt that leaves a token to run.
+    second = Request(first.prompt + first.output + [7] * 30, 10)
+    run(scheduler, [second])
+    assert second.cached_tokens == 48
+    again = Request(second.prompt, 10)
+    run(scheduler, [again])
+    assert again.cached_tokens == (len(second.prompt) - 1) // 4 * 4
+    for r in (first, second, again):
+        assert r.output == expected(r.prompt, 10)
+    assert_no_leak(scheduler)
+
+
+def test_a_common_start_is_kept_once_two_requests_have_it():
+    model = FakeModel(blocks=256, max_blocks=64, max_tokens=128, states=8)
+    scheduler = Scheduler(model)
+    system = list(range(42))  # 10 full blocks and a bit
+    cached = []
+    for i in range(4):
+        r = Request([*system, *[100 + i] * 20], 5)
+        run(scheduler, [r])
+        assert r.output == expected(r.prompt, 5)
+        cached.append(r.cached_tokens)
+    assert cached == [0, 0, 40, 40]
+    # The second one had to stop there, because a step can keep one state of a request.
+    assert [n for n in model.sizes if n > 1] == [62, 40, 22, 22, 22]
+    assert_no_leak(scheduler)
+
+
+def test_running_requests_come_before_kept_states():
+    model = FakeModel(blocks=256, max_blocks=32, states=2)
+    scheduler = Scheduler(model)
+    chats = [Request([i] * 40, 30) for i in range(2)]
+    run(scheduler, [chats[0]])
+    assert len(scheduler.kept) == 1
+    run(scheduler, [Request([9] * 40, 30), Request([8] * 40, 30)])
+    assert not scheduler.kept
+    run(scheduler, [chats[1]])
+    assert [r.output for r in chats] == [expected(r.prompt, 30) for r in chats]
     assert_no_leak(scheduler)
 
 
@@ -391,7 +455,8 @@ def test_memory_plan():
     assert plan(250, 100, 3200, 4, 200) == (200, 3200, False, 1)
 
     # Every request needs a state, and more of them share what one context leaves.
-    assert plan(1000, 100, 3200, 4, state=50) == (400, 3200, True, 4)
+    assert plan(1000, 100, 3200, 4, state=50) == (400, 3200, True, 8)
+    assert plan(3000, 100, 3200, 4, state=50) == (400, 3200, True, 8)
     assert plan(650, 100, 3200, 32, state=50) == (300, 3200, True, 5)
     assert plan(250, 100, 3200, 4, state=50) == (100, 3200, True, 1)
     assert plan(240, 100, 3200, 4, state=50) == (190, 3200, False, 1)

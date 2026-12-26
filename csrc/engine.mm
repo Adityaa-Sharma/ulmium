@@ -108,6 +108,7 @@ struct Slot {
   id<MTLBuffer> singles, runs;  // how attention splits the step
   id<MTLBuffer> states, stretches;  // of each sequence, for linear attention
   int n_out = 0, n_hidden = 0, n_singles = 0, n_runs = 0, n_stretches = 0;
+  bool keeps_state = false;
 };
 
 // From this many tokens, tiles beat matrix-vector products: kTensorThreshold for
@@ -661,6 +662,23 @@ void encode_attention(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, i
   encode_queries(m, e, l, s);
 }
 
+// Copies states of linear attention to where sequences go on from them.
+void encode_copies(ulm_engine* m, id<MTLBlitCommandEncoder> e,
+                   const std::vector<ulm_state>& copies) {
+  const uint64_t cells = m->c.delta_values * kCell, keys = 2 * m->c.delta_keys * kCell;
+  const uint64_t state = cells * kCell * sizeof(float), ring = kTaps * (keys + cells) * 2;
+  for (const Layer& l : m->layers) {
+    if (l.kind >= 0) continue;
+    for (const ulm_state& s : copies) {
+      [e copyFromBuffer:l.states sourceOffset:s.from * state
+               toBuffer:l.states destinationOffset:s.state * state size:state];
+      [e copyFromBuffer:l.ring sourceOffset:s.from * ring
+               toBuffer:l.ring destinationOffset:s.state * ring size:ring];
+    }
+  }
+  [e endEncoding];
+}
+
 // Linear attention, from x to a.
 void encode_delta(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, int n) {
   const int heads = m->c.delta_values;
@@ -674,7 +692,7 @@ void encode_delta(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, int n
   encode_linear(m, e, l.rate, m->x, m->rates, n);
   barrier(e);
 
-  const bool alone = s.n_stretches == n;  // one token per sequence
+  const bool alone = s.n_stretches == n && !s.keeps_state;  // one token per sequence
   [e setComputePipelineState:alone ? m->delta_one : m->delta_inputs];
   bind(e, 0, inputs);
   bind(e, 1, l.ring);
@@ -1305,7 +1323,7 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
       s.seq = m->allocate(n * 4);
       s.singles = m->allocate(n * 4);
       s.runs = m->allocate(n * 8);
-      s.states = m->allocate(n * 4);
+      s.states = m->allocate(n * sizeof(ulm_state));
       s.stretches = m->allocate(n * 8);
       s.tables = m->allocate((uint64_t)c.max_tokens * c.max_blocks * 4);
       s.out_rows = m->allocate(c.max_outputs * 4);
@@ -1552,7 +1570,7 @@ int ulm_finalize(ulm_engine* m) {
 int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, const int32_t* seq,
               int n_seqs, const int32_t* tables, int n_out, const int32_t* out_rows,
               const ulm_sample* samples, int n_hidden, const int32_t* hidden_rows,
-              const int32_t* states) {
+              const ulm_state* states) {
   @autoreleasepool {
     const ulm_config& c = m->c;
     if (n < 1 || n > c.max_tokens || n_seqs < 1 || n_seqs > c.max_tokens || n_out < 0 ||
@@ -1575,13 +1593,24 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
     for (int i = 0; i < n_hidden; i++)
       if (hidden_rows[i] < 0 || hidden_rows[i] >= n) return fail("hidden row out of range");
     std::vector<int32_t> stretches;  // first token and count of every sequence
+    std::vector<ulm_state> copies;
+    bool keeps = false;
     if (c.delta_values) {
+      if (!states) return fail("this model needs states");
       std::vector<bool> taken(c.states), seen(n_seqs);
+      const auto take = [&](int state) {
+        const bool free = state >= 0 && state < c.states && !taken[state];
+        if (free) taken[state] = true;
+        return free;
+      };
       for (int i = 0; i < n_seqs; i++) {
-        if (!states || states[i] < 0 || states[i] >= c.states || taken[states[i]])
-          return fail("every sequence needs a state of its own");
-        taken[states[i]] = true;
+        if (!take(states[i].state)) return fail("every sequence needs a state of its own");
+        if (states[i].keep_at && !take(states[i].keep_in)) return fail("cannot keep a state there");
+        if (states[i].from >= 0) copies.push_back(states[i]);
+        keeps |= states[i].keep_at != 0;
       }
+      for (const ulm_state& copy : copies)
+        if (copy.from >= c.states || taken[copy.from]) return fail("cannot copy that state");
       for (int i = 0, end; i < n; i = end) {
         for (end = i + 1; end < n && seq[end] == seq[i]; end++)
           if (pos[end] != pos[end - 1] + 1) return fail("a sequence skips a position");
@@ -1601,7 +1630,8 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
     memcpy(s.out_rows.contents, out_rows, n_out * 4);
     memcpy(s.samples.contents, samples, n_out * sizeof(ulm_sample));
     memcpy(s.hidden_rows.contents, hidden_rows, n_hidden * 4);
-    if (c.delta_values) memcpy(s.states.contents, states, n_seqs * 4);
+    if (c.delta_values) memcpy(s.states.contents, states, n_seqs * sizeof(ulm_state));
+    s.keeps_state = keeps;
     memcpy(s.stretches.contents, stretches.data(), stretches.size() * 4);
     s.n_stretches = (int)stretches.size() / 2;
     s.n_out = n_out;
@@ -1622,6 +1652,7 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
     }
 
     id<MTLCommandBuffer> commands = [m->queue commandBufferWithUnretainedReferences];
+    if (!copies.empty()) encode_copies(m, [commands blitCommandEncoder], copies);
     Encoder e = [commands computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     encode_step(m, e, s, m->slots[m->previous_slot].out, n);
     [e endEncoding];

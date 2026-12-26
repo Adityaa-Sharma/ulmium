@@ -17,7 +17,9 @@ text models, mixtures of experts among them, and Qwen3 embedding models, from 4-
 - **Packed steps.** A step is a flat list of tokens from any mix of requests.
   Prompt and decode tokens run together without padding.
 - **Paged KV cache.** KV memory is split into 32-token blocks. Requests that start
-  with the same text share blocks, so a repeated system prompt is computed once.
+  with the same text share blocks, so a repeated system prompt is computed once. Linear
+  attention, as in Qwen3.5, has a state per request instead. Copies of it are kept at the
+  end of prompts and after common starts, if there is memory for them.
 - **8-bit prompt math.** On chips with neural accelerators, prompts to 4-bit models are
   read with activations rounded to 8 bits. The weights stay exact. In our tests this made
   perplexity 0.1 to 0.2% worse. `--no-int8` turns it off.
@@ -90,7 +92,5 @@ and text-embeddings-inference.
 
 - Reranking models, and embedding models that average their tokens
 - The smallest Gemma 4 models (E2B and E4B), and images and sound
-- Sharing the start of a text between requests to Qwen3.5 and later models. Their linear
-  attention keeps a state per request instead of keys and values
 - GGUF files
 - Structured output and tool call parsing

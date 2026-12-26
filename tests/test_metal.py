@@ -730,7 +730,7 @@ def test_sequences_come_and_go(loaded):
     masks, got = [[] for _ in prompts], [{} for _ in prompts]
     waiting, places = list(range(len(prompts))), {0: None, 1: None, 2: None}
     tables = np.concatenate([table(model, *b) for b in ((4, 1), (7, 3), (0, 6))])
-    states = np.array([5, 0, 3])
+    states = [5, 0, 3]
     while waiting or any(i is not None for i in places.values()):
         parts, most = [], rng.choice([1, 1, 3, 40])
         for place, i in places.items():
@@ -752,7 +752,7 @@ def test_sequences_come_and_go(loaded):
             rows,
             [0] * len(parts),
             [0] * len(parts),
-            states=states[[place for place, _, _ in parts]],
+            states=[(states[place], -1, 0, 0) for place, _, _ in parts],
         )
         model.wait(slot, len(parts))
         for k, (place, i, pos) in enumerate(parts):
@@ -1005,17 +1005,97 @@ def test_bad_step_is_refused(loaded):
 def test_bad_states_are_refused(tmp_path):
     make(tmp_path, "hybrid")
     model = Model(tmp_path, max_context=256, max_seqs=3, max_tokens=128, kv_gb=0.05)
-    assert model.config.states == 3
+    assert model.config.states >= 3
     two = np.concatenate([table(model, 0), table(model, 1)])
     good = [[1, 2, 3], [0, 1, 0], [0, 0, 1], two, [], [], []]
-    model.wait(model.submit(*good, states=[2, 0]), 0)
-    for states in ([0, 3], [0, -1], [1, 1]):
+    model.wait(model.submit(*good, states=[(2, -1, 0, 0), (0, 1, 0, 0)]), 0)
+    for own in (100, -1, 1):
         with pytest.raises(RuntimeError, match="needs a state of its own"):
-            model.submit(*good, states=states)
+            model.submit(*good, states=[(1, -1, 0, 0), (own, -1, 0, 0)])
+    for keep_in in (100, -1, 0, 1):
+        with pytest.raises(RuntimeError, match="cannot keep"):
+            model.submit(*good, states=[(0, -1, 0, 0), (1, -1, 1, keep_in)])
+    for source in (100, 0, 1):
+        with pytest.raises(RuntimeError, match="cannot copy"):
+            model.submit(*good, states=[(0, -1, 0, 0), (1, source, 0, 0)])
     with pytest.raises(RuntimeError, match="skips a position"):
         model.submit([1, 2, 3], [0, 2, 0], *good[2:])
     with pytest.raises(RuntimeError, match="do not follow each other"):
         model.submit([1, 2, 3], [0, 0, 1], [0, 1, 0], *good[3:])
+    model.close()
+
+
+@pytest.mark.parametrize("keep_at", [1, 2, 3, 4, 32, 33, 34, 64])
+@pytest.mark.parametrize("case", ["hybrid-bfloat", "hybrid-24-heads"])
+def test_kept_states(tmp_path, path, case, keep_at):
+    """Two sequences go on from a state that a third one passed, which goes on as well."""
+    checkpoint = make(tmp_path, case)
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05, **path)
+    rng = np.random.default_rng(8)
+    first, others = rng.integers(0, VOCAB, 70), rng.integers(0, VOCAB, (2, 40))
+
+    def step(sequences, states):
+        """sequences has the tokens, first position and KV blocks of each."""
+        counts = [len(tokens) for tokens, _, _ in sequences]
+        slot = model.submit(
+            np.concatenate([tokens for tokens, _, _ in sequences]),
+            np.concatenate([np.arange(start, start + len(t)) for t, start, _ in sequences]),
+            np.repeat(np.arange(len(sequences)), counts),
+            np.concatenate([table(model, *blocks) for _, _, blocks in sequences]),
+            np.cumsum(counts) - 1,
+            [0] * len(sequences),
+            [0] * len(sequences),
+            states=states,
+        )
+        model.wait(slot, len(sequences))
+        return [model.logits(slot, i) for i in range(len(sequences))]
+
+    def check(got, tokens, large):
+        want, near = checkpoint.forward(tokens)[-1], None
+        if model.uses_int8 and large:
+            near = checkpoint.forward(tokens, np.ones(len(tokens), bool))[-1]
+        close(got, want, near)
+
+    # The kept state needs inputs from the step before when it is kept soon after a start.
+    if keep_at > 1:
+        step([(first[: keep_at - 1], 0, (0, 1, 2))], [(4, -1, 0, 0)])
+    rest = first[keep_at - 1 :]
+    got = step([(rest, keep_at - 1, (0, 1, 2))], [(4, -1, keep_at, 6)])[0]
+    check(got, first, True)
+    # Both write their own KV after the common start, so each has blocks of its own there.
+    # Those are filled again by a run of the same start.
+    sequences = []
+    for i, tokens in enumerate(others):
+        blocks = (3 + 4 * i, 4 + 4 * i, 5 + 4 * i, 6 + 4 * i)
+        step([(first[:keep_at], 0, blocks)], [(i, -1, 0, 0)])
+        sequences.append((tokens, keep_at, blocks))
+    got = step([(t[:1], start, b) for t, start, b in sequences], [(5, 6, 0, 0), (2, 6, 0, 0)])
+    for logits, tokens in zip(got, others):
+        check(logits, np.concatenate([first[:keep_at], tokens[:1]]), True)
+    got = step([(t[1:], start + 1, b) for t, start, b in sequences], [(5, -1, 0, 0), (2, -1, 0, 0)])
+    for logits, tokens in zip(got, others):
+        check(logits, np.concatenate([first[:keep_at], tokens]), True)
+    model.close()
+
+
+def test_a_chat_goes_on_from_a_kept_state(tmp_path):
+    make(tmp_path, "hybrid")
+    model = Model(tmp_path, max_context=256, max_seqs=2, max_tokens=128, kv_gb=0.05, int8=False)
+    rng = np.random.default_rng(9)
+    prompt = rng.integers(0, VOCAB, 170).tolist()
+
+    def answer(scheduler, prompt):
+        request = Request(prompt, 20)
+        scheduler.add(request)
+        while scheduler.busy:
+            scheduler.step()
+        return request
+
+    scheduler = Scheduler(model)
+    turn = prompt + answer(scheduler, prompt).output + [1, 2, 3]
+    second = answer(scheduler, turn)
+    assert second.cached_tokens == 160
+    assert second.output == answer(Scheduler(model), turn).output
     model.close()
 
 
