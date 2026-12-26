@@ -43,7 +43,7 @@ Ulmium is ahead in every row. At batch 1 with the 4B model the decode speeds are
 
 ## 8-bit prompts
 
-In steps of 64 tokens or more, Ulmium rounds the activations of 4-bit models to 8 bits,
+In steps of more than 32 tokens, Ulmium rounds the activations of 4-bit models to 8 bits,
 because the neural accelerators multiply 8-bit integers faster. `--no-int8` turns it off.
 
 | Model | Batch | Prompt | Prefill, 16-bit | Prefill, 8-bit | Change | Total, 16-bit | Total, 8-bit |
@@ -63,12 +63,12 @@ because the neural accelerators multiply 8-bit integers faster. `--no-int8` turn
 
 What it costs:
 
-- **Quality.** Perplexity over 16,000 tokens of prose and 16,000 of code rose by 0.14%
-  for the 0.6B model and 0.12% for the 4B model, with a standard error of about 0.1%. The largest change was 0.31%, for
-  prose with the 4B model. The weights are not rounded.
-- **Memory.** 29 MB more for the 0.6B model and 228 MB more for the 4B model.
-- **Repeatability.** Only whole blocks of 64 tokens in a step are rounded. So an answer at
-  temperature 0 can differ a little depending on which other requests share its steps.
+- **Quality.** Perplexity over 16,000 tokens of prose and 16,000 of code rose by 0.12%
+  for the 0.6B model and 0.17% for the 4B model, with a standard error of about 0.1%. The
+  largest change was 0.35%, for prose with the 4B model. The weights are not rounded.
+- **Memory.** 33 MB more for the 0.6B model and 237 MB more for the 4B model.
+- **Repeatability.** Steps of up to 32 tokens are not rounded. So an answer at temperature 0
+  can differ a little depending on how many tokens of other requests share its steps.
 - **Embeddings.** On the texts below, vectors made with and without it had an average cosine
   similarity of 0.999. The lowest of 1056 was 0.998.
 

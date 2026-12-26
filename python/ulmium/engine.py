@@ -97,7 +97,7 @@ class Model:
     ):
         """tensor=False keeps to the kernels for GPUs without neural accelerators.
 
-        int8 rounds activations to 8 bits in steps of 64 tokens or more, which only the
+        int8 rounds activations to 8 bits in steps of more than 32 tokens, which only the
         accelerators can do. Prompts are read faster, with slightly different results.
         """
         self._handle = None

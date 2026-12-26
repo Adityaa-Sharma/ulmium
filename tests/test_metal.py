@@ -200,7 +200,7 @@ def path(request):
 
 def rounded(model, n):
     """Which rows of a step with n tokens the engine rounds to 8 bits, if any."""
-    return np.arange(n) < n // 64 * 64 if model.uses_int8 else None
+    return np.full(n, n > 32) if model.uses_int8 else None
 
 
 @pytest.fixture(params=CASES.values(), ids=CASES.keys())
