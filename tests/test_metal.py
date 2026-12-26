@@ -550,7 +550,9 @@ def test_broken_accelerator_kernels_are_reported(tmp_path, monkeypatch, capfd):
 
 def test_another_register_layout_is_reported(tmp_path, monkeypatch, capfd):
     """If a macOS update moves the accelerators' registers, prompts must stay right."""
-    checkpoint = Checkpoint(tmp_path, *CASES["qwen3-4bit"])
+    # Models this narrow normally use qmm_direct, so this is the only test of qmm_tensor8
+    # and qmm_tensor16. The wide MLP has enough groups for all the simdgroups of a tile.
+    checkpoint = Checkpoint(tmp_path, *CASES["qwen3-wide"])
 
     def move(source):
         expected = "i / (rows / 2) * 16"
