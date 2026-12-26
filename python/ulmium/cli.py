@@ -1,4 +1,4 @@
-"""Command line: ulmium serve | generate | bench."""
+"""Command line: ulmium serve | generate | bench | image."""
 
 import argparse
 import json
@@ -102,6 +102,19 @@ def bench(args, llm):
         )
 
 
+def image(args):
+    from .images import ImageModel, write_png
+
+    try:
+        width, height = (int(n) for n in args.size.lower().split("x"))
+    except ValueError:
+        raise ValueError("--size must look like 1024x1024") from None
+    model = ImageModel(args.model, int8=args.int8)
+    pixels = model.generate(args.prompt, height, width, args.steps, args.seed)
+    write_png(args.output, pixels)
+    print(f"{args.output}: {model.seconds['total']:.1f} s")
+
+
 def main():
     parser = argparse.ArgumentParser(prog="ulmium")
     commands = parser.add_subparsers(required=True)
@@ -145,7 +158,27 @@ def main():
     p.add_argument("--repeat", type=int, default=3)
     p.add_argument("--json", action="store_true")
 
+    p = commands.add_parser("image", help="make an image from text")
+    p.set_defaults(image=True)
+    p.add_argument("model", help="FLUX.2 klein 4B or Z-Image-Turbo: a folder or Hugging Face id")
+    p.add_argument("prompt")
+    p.add_argument("-o", "--output", default="image.png", help="the PNG file to write")
+    p.add_argument("--size", default="1024x1024", help="width x height, in multiples of 16")
+    p.add_argument("--steps", type=int, help="default: what the model was made for")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument(
+        "--no-int8",
+        dest="int8",
+        action="store_false",
+        help="use 16-bit instead of 8-bit activations: slower, a little more exact",
+    )
+
     args = parser.parse_args()
+    if hasattr(args, "image"):
+        try:
+            return image(args)
+        except (EngineError, ValueError) as error:
+            sys.exit(f"error: {error}")
     try:
         llm = LLM(
             args.model,

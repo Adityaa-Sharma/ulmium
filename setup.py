@@ -14,13 +14,15 @@ PACKAGE = ROOT / "python" / "ulmium"
 
 class Build(build_py):
     def run(self):
-        shutil.copy(ROOT / "csrc" / "kernels.metal", PACKAGE / "kernels.metal")
+        for name in ("kernels.metal", "diffusion.metal"):
+            shutil.copy(ROOT / "csrc" / name, PACKAGE / name)
         if sys.platform == "darwin":  # elsewhere only the pure Python parts work
             subprocess.check_call(
                 ["clang++", "-std=c++20", "-O3", "-fobjc-arc", "-Wall", "-shared", "-fPIC"]
                 + ["-arch", "arm64", "-mmacosx-version-min=14.0"]
                 + ["-framework", "Metal", "-framework", "Foundation"]
-                + [str(ROOT / "csrc" / "engine.mm"), "-o", str(PACKAGE / "libengine.dylib")]
+                + [str(ROOT / "csrc" / name) for name in ("engine.mm", "gpu.mm")]
+                + ["-o", str(PACKAGE / "libengine.dylib")]
             )
         super().run()
 

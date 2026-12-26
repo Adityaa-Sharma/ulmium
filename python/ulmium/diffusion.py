@@ -1,0 +1,349 @@
+"""What the image models share: reading their weights and listing the operations of a step.
+
+csrc/diffusion.metal has the kernels and says how things lie in memory.
+"""
+
+import os
+from pathlib import Path
+
+import numpy as np
+
+from .engine import EngineError, read_header
+from .gpu import Gpu, GpuError, Memory, Program
+
+HERE = Path(__file__).parent
+GROUP, ROWS, SGS = 64, 16, 8
+PAD = ROWS * SGS  # tokens are padded to a multiple of this
+STRIP = 8
+# In the order of their numbers in diffusion.metal.
+CONSTANTS = (
+    "IN OUT GOAL STRIDE TOKENS TO_GROUPS TO_FIRST SPLIT NORM ADDS WIDTH PAIRED NORMED CAUSAL SHARE "
+    "TAPS UP LOUD"
+).split()
+HEADS, STREAM, PLAIN = 0, 1, 2  # what products are for
+LAYER, RMS = 1, 2  # norms
+
+
+def padded(tokens):
+    return -(-tokens // PAD) * PAD
+
+
+class Linear:
+    """A quantized matrix, in the order that the kernels want."""
+
+    def __init__(self, inputs, outputs, weights, table):
+        self.inputs, self.outputs = inputs, outputs
+        self.weights, self.table = weights, table
+
+    def rows(self, first, count):
+        """Some of the outputs, by themselves."""
+        n = self.inputs
+        return Linear(
+            n,
+            count,
+            self.weights[first * n : (first + count) * n],
+            self.table[first * n // 16 : (first + count) * n // 16],
+        )
+
+
+class Checkpoint:
+    """The tensors of a folder of safetensors files."""
+
+    def __init__(self, path: Path):
+        self.tensors = {}
+        for file in sorted(path.glob("*.safetensors")):
+            header, start = read_header(file)
+            for name, t in header.items():
+                first, end = t["data_offsets"]
+                self.tensors[name] = file, start + first, end - first, t["dtype"], t["shape"]
+        if not self.tensors:
+            raise EngineError(f"no safetensors files in {path}")
+
+    def __contains__(self, name):
+        return name in self.tensors
+
+    def shape(self, name):
+        return self._find(name)[4]
+
+    def kind(self, name):
+        return self._find(name)[3]
+
+    def size(self, name):
+        return self._find(name)[2]
+
+    def quantized(self, name):
+        return name + ".scales" in self
+
+    def matrix(self, name):
+        """The outputs and inputs of a matrix. Quantized bytes may be stored in words."""
+        if not self.quantized(name):
+            outputs, inputs = self.shape(name + ".weight")
+            return outputs, inputs
+        outputs, groups = self.shape(name + ".scales")
+        if self._find(name + ".weight")[2] != outputs * groups * GROUP:
+            raise EngineError(f"{name} is not quantized to 8 bits in groups of {GROUP}")
+        return outputs, groups * GROUP
+
+    def _find(self, name):
+        if name not in self.tensors:
+            raise EngineError(f"missing tensor {name}")
+        return self.tensors[name]
+
+    def read_into(self, name, memory: Memory):
+        file, start, size, _, _ = self._find(name)
+        with open(file, "rb", buffering=0) as f:
+            f.seek(start)
+            to = memoryview(memory.array(np.uint8))[:size]
+            while len(to):
+                n = f.readinto(to)
+                if not n:
+                    raise EngineError(f"{file} ends too early")
+                to = to[n:]
+
+    def read(self, name) -> np.ndarray:
+        """A tensor as 32-bit floats."""
+        file, start, size, kind, shape = self._find(name)
+        with open(file, "rb") as f:
+            f.seek(start)
+            raw = f.read(size)
+        if kind == "BF16":
+            a = (np.frombuffer(raw, np.uint16).astype(np.uint32) << 16).view(np.float32)
+        elif kind in ("F16", "F32"):
+            a = np.frombuffer(raw, {"F16": np.float16, "F32": np.float32}[kind]).astype(np.float32)
+        else:
+            raise EngineError(f"cannot read {name}, which is {kind}")
+        return a.reshape(shape)
+
+    def rows(self, name, rows) -> np.ndarray:
+        """Some rows of a matrix, as 32-bit floats."""
+        outputs, inputs = self.matrix(name)
+        file, start, _, kind, _ = self._find(name + ".weight")
+        if not self.quantized(name):
+            stored = {"BF16": np.uint16, "F16": np.float16, "F32": np.float32}[kind]
+            values = np.memmap(file, stored, "r", start, (outputs, inputs))[rows]
+            if kind == "BF16":
+                values = (values.astype(np.uint32) << 16).view(np.float32)
+            return values.astype(np.float32)
+        weights = np.memmap(file, np.uint8, "r", start, (outputs, inputs))[rows]
+        scales, biases = (self.read(f"{name}.{x}")[rows] for x in ("scales", "biases"))
+        weights = weights.reshape(len(rows), -1, GROUP).astype(np.float32)
+        return (weights * scales[..., None] + biases[..., None]).reshape(len(rows), inputs)
+
+
+class Unsupported(EngineError):
+    """This computer has no GPU that can run these models."""
+
+
+class Kernels:
+    """The GPU with diffusion.metal, and the operations that models are made of."""
+
+    def __init__(self, int8: bool = True):
+        """int8 rounds activations to 8 bits, which is faster and a little less exact."""
+        try:
+            self.gpu = Gpu()
+        except GpuError as e:
+            raise Unsupported(str(e)) from None
+        if not self.gpu.has_accelerators:
+            raise Unsupported(
+                "image models need a GPU with neural accelerators (M5 or later) and macOS 26.4"
+            )
+        source = (HERE / "diffusion.metal").read_text()
+
+        def library(exact, code):
+            return self.gpu.compile(
+                f"#define EXACT {exact}\ntypedef {code} Code;\n#line 1\n" + source
+            )
+
+        self.exact = library(1, "half")
+        self.fast = library(0, "int8_t") if int8 else self.exact
+        self._staging = {}
+        self.ones = self.floats(np.ones(16384))
+        self.zeros = self.floats(np.zeros(16384))
+        wrong = self.gpu.memory(32 * 4)
+        for lib in {self.exact, self.fast}:
+            p = Program()
+            p.add(self.gpu.pipeline(lib, "layout_check"), [wrong], [], (1,), 32)
+            self.gpu.run(p)
+            if wrong.array(np.uint32).any():
+                raise EngineError("this GPU orders its registers in a way we do not know yet")
+
+    def floats(self, array):
+        return self.gpu.put(np.asarray(array, np.float32))
+
+    def code_bytes(self, lib):
+        return 2 if lib == self.exact else 1
+
+    def codes(self, tokens, width, lib):
+        """Memory for the input of a product: the activations and their scales and sums."""
+        n = padded(tokens) * width
+        return self.gpu.memory(n * self.code_bytes(lib)), self.gpu.memory(n // GROUP * 8)
+
+    def _pipeline(self, lib, name, **constants):
+        values = [constants.get(c, 1 if c in ("SPLIT", "SHARE") else 0) for c in CONSTANTS]
+        return self.gpu.pipeline(lib, name, *values)
+
+    def load(self, checkpoint: Checkpoint, name) -> Linear:
+        """Reads a matrix. What is not quantized to 8 bits yet will be, in groups of 64."""
+        outputs, inputs = checkpoint.matrix(name)
+        if inputs % GROUP or outputs % 64:
+            raise EngineError(f"{name} is {outputs} x {inputs}, and we need multiples of 64")
+        size = inputs * outputs
+        parts = [f"{name}.{x}" for x in ("weight", "scales", "biases")]
+        kernel = "arrange"
+        if not checkpoint.quantized(name):
+            parts, kernel = parts[:1], "quantize_" + checkpoint.kind(parts[0])
+        staging = [self._stage(i, checkpoint.size(part)) for i, part in enumerate(parts)]
+        for part, memory in zip(parts, staging, strict=True):
+            checkpoint.read_into(part, memory)
+        l = Linear(inputs, outputs, self.gpu.memory(size), self.gpu.memory(size // 16))
+        p = Program()
+        pipeline = self._pipeline(self.exact, kernel, IN=inputs, OUT=outputs)
+        # One threadgroup per output, with a thread for each of its groups.
+        p.add(pipeline, [*staging, l.weights, l.table], [], (1, outputs), inputs // GROUP)
+        self.gpu.run(p)
+        return l
+
+    def _stage(self, i, size):
+        """Memory to read files into, which the next matrix uses again."""
+        if i not in self._staging or self._staging[i].size < size:
+            if i in self._staging:
+                self._staging[i].free()
+            self._staging[i] = self.gpu.memory(size)
+        return self._staging[i]
+
+    def loaded(self):
+        """Lets go of the memory that loading needed."""
+        for m in self._staging.values():
+            m.free()
+        self._staging.clear()
+
+    def copy(self, p, source, to, count):
+        """Copies floats, 4 per thread."""
+        threads = 1024
+        groups = -(-count // (4 * threads))
+        p.add(self._pipeline(self.exact, "copy"), [source, to], [count // 4], (groups,), threads)
+
+    # Operations. Tokens are counted from `first`, which must be a multiple of 16.
+
+    def prepare(
+        self, p, lib, width, tokens, stream, scale, shift, codes, norm=0, eps=0.0, made=None,
+        gate=None, first=0, wait=True,
+    ):  # fmt: skip
+        """codes = norm(stream) * scale + shift. Before that, stream += norm(made) * gate."""
+        sgs = -(-width // 512)
+        pipeline = self._pipeline(lib, "prepare", IN=width, NORM=norm, ADDS=int(made is not None))
+        code, step = codes
+        memory = [
+            stream[first * width * 4 :],
+            scale,
+            shift,
+            code[first * width * self.code_bytes(lib) :],
+            step[first * width // GROUP * 8 :],
+            made[first * width * 4 :] if made else self.zeros,
+            gate if gate else self.zeros,
+        ]
+        bits = int(np.array(eps, np.float32).view(np.int32))
+        p.add(pipeline, memory, [bits], (tokens,), 32 * sgs, (max(16, sgs * 4),), wait)
+
+    @staticmethod
+    def _tiles(tokens, outputs):
+        columns, rows = outputs // 64, -(-tokens // PAD)
+        strip = STRIP if columns % STRIP == 0 else columns
+        return [strip, rows, tokens], (columns * rows,)
+
+    def _inputs(self, lib, codes, width, first):
+        code, step = codes
+        return [
+            code[first * width * self.code_bytes(lib) :],
+            step[first * width // GROUP * 8 :],
+        ]
+
+    def product(self, p, lib, linear, tokens, codes, to, goal, gate=None, first=0, wait=True, **k):
+        """Multiplies codes by a matrix.
+
+        For HEADS, `to` gets heads of STRIDE elements with room for TOKENS tokens. For STREAM,
+        the result times gate is added to `to`. For the others gate is a bias.
+        """
+        width, outputs = linear.inputs, linear.outputs
+        pipeline = self._pipeline(lib, "product", IN=width, OUT=outputs, GOAL=goal, **k)
+        constants, groups = self._tiles(tokens, outputs)
+        offset = first * (k["STRIDE"] * 2 if goal == HEADS else outputs * 4)
+        gate = gate or (self.ones if goal == STREAM else self.zeros)
+        memory = [*self._inputs(lib, codes, width, first), linear.weights, linear.table]
+        p.add(pipeline, [*memory, to[offset:], gate], constants, groups, 32 * SGS, (), wait)
+
+    def gated_mlp(self, p, lib, gate, up, tokens, codes, to, to_width, to_first=0, first=0,
+                  wait=True):  # fmt: skip
+        """Fills groups of codes from to_first on with silu(gate) * up."""
+        k = {"TO_GROUPS": to_width // GROUP, "TO_FIRST": to_first}
+        pipeline = self._pipeline(lib, "gated_mlp", IN=gate.inputs, OUT=gate.outputs, **k)
+        constants, groups = self._tiles(tokens, gate.outputs)
+        memory = [
+            *self._inputs(lib, codes, gate.inputs, first),
+            gate.weights, gate.table, up.weights, up.table,
+            *self._inputs(lib, to, to_width, first),
+        ]  # fmt: skip
+        p.add(pipeline, memory, constants, groups, 32 * SGS, (), wait)
+
+    def rotate(self, p, lib, width, heads, stride, tokens, values, norm, turns, to, paired=True,
+               eps=0.0, first=0, wait=True):  # fmt: skip
+        """Normalizes heads if there is a norm, rotates them by position and rounds them."""
+        pipeline = self._pipeline(
+            lib, "rotate", WIDTH=width, PAIRED=int(paired), NORMED=int(norm is not None)
+        )
+        code, scales = to
+        memory = [
+            values[first * width * 2 :], norm or self.ones, turns[first * width * 4 :],
+            code[first * width * self.code_bytes(lib) :], scales[first * 4 :],
+        ]  # fmt: skip
+        constants = [stride, round(eps * 1e9)]
+        p.add(pipeline, memory, constants, (tokens, heads), 32, (), wait)
+
+    def attention(self, p, lib, width, heads, tokens, stride, q, k, v, to, to_width, share=1,
+                  causal=False, keys=None, loud=0, first=0, wait=True):  # fmt: skip
+        """Fills the first groups of codes with what the heads of `tokens` tokens make."""
+        split = max(1, width // 128)
+        sgs = 16 if split == 1 else split
+        name = "attention64" if width == 64 else "attention128"
+        pipeline = self._pipeline(
+            lib, name, WIDTH=width, SPLIT=split, SHARE=share, CAUSAL=int(causal), LOUD=loud,
+            TO_GROUPS=to_width // GROUP,
+        )  # fmt: skip
+        if split == 1:
+            sgs = min(sgs, self.gpu.threads(pipeline) // 32)
+        constants = [stride, stride, keys or tokens, tokens]
+        shared = 2 * sgs * 4096 if split > 1 else 16
+        groups = (-(-tokens // (sgs // split * ROWS)), heads)
+        code = first * width * self.code_bytes(lib)
+        memory = [
+            q[0][code:], q[1][first * 4 :], k[0][code:], k[1][first * 4 :],
+            v[first * width * 2 :], *self._inputs(lib, to, to_width, first),
+        ]  # fmt: skip
+        p.add(pipeline, memory, constants, groups, 32 * sgs, (shared,), wait)
+
+
+def turns(positions, sizes, theta) -> np.ndarray:
+    """The cosine and sine by which each pair of a head's elements is rotated.
+
+    positions has a row per token and a column per axis, and sizes the elements for each.
+    """
+    parts = []
+    for axis, size in enumerate(sizes):
+        speed = 1.0 / theta ** (np.arange(0, size, 2) / size)
+        parts.append(np.outer(np.asarray(positions)[:, axis], speed))
+    angles = np.concatenate(parts, 1)
+    return np.stack([np.cos(angles), np.sin(angles)], -1).astype(np.float32)
+
+
+def wave(t, size=256) -> np.ndarray:
+    """The usual embedding of points in time, cosines first."""
+    speed = np.exp(-np.log(10000.0) * np.arange(size // 2) / (size // 2))
+    angles = np.outer(t, speed)
+    return np.concatenate([np.cos(angles), np.sin(angles)], 1).astype(np.float32)
+
+
+def silu(x):
+    return x / (1 + np.exp(-x))
+
+
+PROFILE = bool(os.environ.get("ULMIUM_PROFILE"))
