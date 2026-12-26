@@ -262,6 +262,8 @@ class Checkpoint:
         text += b" " * ((offset - 8 - len(text)) % 16)
         path.write_bytes(len(text).to_bytes(8, "little") + text + data)
 
+    tied = np.False_  # tokens of the last call of route that could have got other experts
+
     def forward(self, tokens, rounded=None):
         w = self.w
         out = self.hidden(tokens, rounded) @ w.get("lm_head", w["model.embed_tokens"]).T
@@ -278,16 +280,19 @@ class Checkpoint:
 
         h = w["model.embed_tokens"][tokens] * (np.sqrt(DIM) if self.gemma else 1)
         self.trace = [h]  # what went into every layer, and what came out of the last
+        self.settled = [np.ones(len(h), bool)]  # tokens whose experts so far were no close call
         for i in range(len(self.attention)):
             p = f"model.layers.{i}."
             a = self.attend(norm(h, w[p + "input_layernorm"]), i, linear)
             if self.gemma:
                 h = self.gemma_mlps(h + norm(a, w[p + "post_attention_layernorm"]), p, linear)
                 self.trace.append(h)
+                self.settled.append(self.settled[-1] & ~self.tied)
                 continue
             h = h + a
             h = h + self.mlps(norm(h, w[p + "post_attention_layernorm"]), p, linear)
             self.trace.append(h)
+            self.settled.append(self.settled[-1] & ~self.tied)
         return norm(h, w["model.norm"])
 
     def attend(self, x, layer, linear):
@@ -373,7 +378,12 @@ class Checkpoint:
     def route(self, x, layer):
         """The best experts of every token and how much each counts. Never in 8 bits."""
         _, score = self.small(x @ self.w[layer + self.router].T)  # the engine stores 16 bits
-        best = np.argsort(-score, axis=1, kind="stable")[:, : self.chosen]
+        order = np.argsort(-score, axis=1, kind="stable")
+        best = order[:, : self.chosen]
+        # With the last one chosen and the next this close, rounding may swap them.
+        last, following = np.take_along_axis(score, order[:, self.chosen - 1 :][:, :2], 1).T
+        step = 2.0 ** (-7 if self.kind == "BF16" else -10) * np.abs(last)
+        self.tied = last - following < 2 * step
         shares = np.exp(np.take_along_axis(score, best, 1) - score.max(1, keepdims=True))
         shares /= shares.sum(1, keepdims=True)
         if self.gemma:
@@ -960,8 +970,9 @@ def test_hidden_states(loaded, n):
         near = checkpoint.trace
     checkpoint.hidden(tokens)
     assert got.shape == (LAYERS + 1, n, DIM)
-    for layer, want in enumerate(checkpoint.trace):
-        close(got[layer], want, near[layer])
+    for i, (want, rows) in enumerate(zip(checkpoint.trace, checkpoint.settled)):
+        if rows.any():
+            close(got[i][rows], want[rows], None if near[i] is None else near[i][rows])
     # Nothing is left behind for the next request.
     assert llm.scheduler.pool.free == model.config.blocks
     request = Request(tokens.tolist(), 1)
