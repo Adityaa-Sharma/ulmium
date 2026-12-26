@@ -40,7 +40,7 @@ struct File {
 struct Linear {
   Span weight, scales, biases;
   int in = 0, out = 0;
-  id<MTLComputePipelineState> qmv = nil, qmm = nil;
+  id<MTLComputePipelineState> qmv[4] = {}, qmm = nil;  // qmv for 1, 2, 3 and 4 tokens
   // Neural accelerator kernels: tiles of 8, 16 and 32 tokens, and 2x2 tiles of 32.
   id<MTLComputePipelineState> group_sums = nil, tile[3] = {}, block = nil;
   int parts[3] = {};  // simdgroups per tile
@@ -67,9 +67,12 @@ struct Slot {
   int n_out = 0, n_hidden = 0, n_singles = 0, n_runs = 0;
 };
 
-// From this many tokens, tiling beats one matrix-vector product per token.
-constexpr int kTensorThreshold = 3;
-constexpr int kMatrixThreshold = 15;
+// From this many tokens, tiles beat matrix-vector products: kTensorThreshold for
+// qmm_tensor, kDirectThreshold for qmm_direct, kMatrixThreshold without accelerators.
+constexpr int kTensorThreshold = 5, kDirectThreshold = 4, kMatrixThreshold = 21;
+// Narrower models than this use qmm_direct for steps of up to kDirectTokens tokens. On an
+// M6 it is 3 to 4% faster per step at a width of 1024, but up to 4% slower at 2560.
+constexpr int kDirectWidth = 2048, kDirectTokens = 16;
 // Attention takes this many consecutive tokens of a sequence as one tile.
 constexpr int kRun = 32, kMinRun = 8;
 
@@ -128,6 +131,7 @@ struct ulm_engine {
   // read, and what mlp_int8 makes for the down projection.
   id<MTLBuffer> rounded, steps, mlp_rounded, mlp_steps;
   bool tensor = false, has_accelerators = false;
+  bool direct = false;     // small tiles need no group sums
   int share = 1;           // query heads per attention threadgroup
   int attention_sgs = 16;  // simdgroups per attention threadgroup
   Slot slots[ULM_SLOTS];
@@ -185,16 +189,20 @@ struct ulm_engine {
         !find(name + ".biases", l.biases))
       return false;
     if (out % 8) return true;  // the kernels cannot make it, so it only embeds tokens
-    l.qmv = pipeline("qmv", in, out);
-    if (!l.qmv) return false;
-    if (max_threads(l.qmv) < 64) {
-      fail("this GPU runs too few threads per threadgroup");
-      return false;
+    const char* small[] = {"qmv1", "qmv2", "qmv3", "qmv4"};
+    for (int i = 0; i < 4; i++) {
+      l.qmv[i] = pipeline(small[i], in, out);
+      if (!l.qmv[i]) return false;
+      if (max_threads(l.qmv[i]) < 64) {
+        fail("this GPU runs too few threads per threadgroup");
+        return false;
+      }
     }
     if (out % 32 == 0 && tensor) {
       l.group_sums = pipeline("group_sums", in, out);
       if (!l.group_sums) return false;
-      const char* names[] = {"qmm_tensor8", "qmm_tensor16", "qmm_tensor32"};
+      const char* names[] = {direct ? "qmm_direct8" : "qmm_tensor8",
+                             direct ? "qmm_direct16" : "qmm_tensor16", "qmm_tensor32"};
       for (int i = 0; i < 3; i++) {
         // With fewer threads or less memory than that, fewer simdgroups share a tile.
         for (int parts = MIN(kParts[i], in / c.group);; parts /= 2) {
@@ -266,7 +274,9 @@ void start_refresh(ulm_engine* m) API_AVAILABLE(macos(15.0)) {
 // The encoder is concurrent, so this is where one stage waits for the last.
 void barrier(Encoder e) { [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
 
-bool uses_tensor(const Linear& l, int n) { return l.group_sums && n >= kTensorThreshold; }
+bool uses_tensor(ulm_engine* m, const Linear& l, int n) {
+  return l.group_sums && n >= (m->direct ? kDirectThreshold : kTensorThreshold);
+}
 
 // A step uses the 8-bit products for all of its tokens or for none.
 bool uses_int8(ulm_engine* m, int n) { return m->rounded && n >= kInt8Threshold; }
@@ -283,7 +293,7 @@ void encode_round(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, i
 // Prepares the input of the linear layers that read it next. Returns whether they
 // must wait for it.
 bool encode_sums(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, int n) {
-  if (!uses_tensor(l, n)) return false;
+  if (!uses_tensor(m, l, n) || (m->direct && n <= kDirectTokens)) return false;
   if (l.int8 && uses_int8(m, n)) {
     encode_round(m, e, l, in, n);
     return true;
@@ -348,22 +358,31 @@ void encode_linear(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, 
                    int n) {
   if (l.int8 && uses_int8(m, n)) return encode_int8(e, l, m->rounded, m->steps, out, n);
   const bool matrix = l.qmm && n >= kMatrixThreshold;
-  [e setComputePipelineState:matrix ? l.qmm : l.qmv];
   bind(e, 0, l.weight);
   bind(e, 1, l.scales);
   bind(e, 2, l.biases);
-  if (uses_tensor(l, n)) return encode_tiles(m, e, l, in, out, n);
-  bind(e, 3, in);
-  bind(e, 4, out);
+  if (uses_tensor(m, l, n)) return encode_tiles(m, e, l, in, out, n);
   if (matrix) {
+    [e setComputePipelineState:l.qmm];
+    bind(e, 3, in);
+    bind(e, 4, out);
     [e setBytes:&n length:sizeof n atIndex:5];
     [e setThreadgroupMemoryLength:32 * 32 * 4 atIndex:0];
     [e setThreadgroupMemoryLength:32 * 32 * 4 atIndex:1];
     [e dispatchThreadgroups:MTLSizeMake(l.out / 32, (n + 31) / 32, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
   } else {
-    [e dispatchThreadgroups:MTLSizeMake(l.out / 8, n, 1)
-        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    // Fours first. Two tokens are faster with a product each.
+    const int outs[4] = {1, 4, 2, 2}, tokens[4] = {1, 1, 3, 4};
+    for (int done = 0; done < n;) {
+      const int i = MIN(n - done, 4) - 1, count = i == 3 ? (n - done) / 4 : i == 1 ? 2 : 1;
+      [e setComputePipelineState:l.qmv[i]];
+      [e setBuffer:in offset:(uint64_t)done * l.in * 2 atIndex:3];
+      [e setBuffer:out offset:(uint64_t)done * l.out * 2 atIndex:4];
+      [e dispatchThreadgroups:MTLSizeMake(l.out / (2 * outs[i]), count, 1)
+          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+      done += tokens[i] * count;
+    }
   }
 }
 
@@ -707,8 +726,10 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const float
     m->sums = m->allocate(MAX(n, outputs) * (widest / c.group) * sizeof(float));
     // q, k and v share one rounded input, so k and v must also have whole tiles of 64
     // outputs. The other matrices always do.
-    const bool fits = c.bits == 4 && c.group == 64 && c.kv_heads * c.head_dim % 64 == 0;
-    if (tensor && c.int8 && fits &&
+    const bool fits = c.bits == 4 && c.group == 64;
+    m->direct = tensor && fits && c.dim < kDirectWidth &&
+                slots_match(m, "direct_check", "small-batch", "ones that need group sums");
+    if (tensor && c.int8 && fits && c.kv_heads * c.head_dim % 64 == 0 &&
         slots_match(m, "slot_check", "8-bit prompt", "16-bit ones")) {
       m->rounded = m->allocate(n * widest);
       m->steps = m->allocate(n * (widest / c.group) * 2 * sizeof(float));
@@ -917,7 +938,7 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
       return fail("step is empty or too large");
     m->last_step = now();
     if (m->resting.exchange(false)) set_refresh(m);
-    if (n_out && !m->head.qmv) return fail("this model cannot generate text");
+    if (n_out && !m->head.qmv[0]) return fail("this model cannot generate text");
     // An index outside its table would make the GPU write to arbitrary memory.
     for (int i = 0; i < n; i++) {
       if (tokens[i] >= c.vocab || tokens[i] < -c.max_outputs) return fail("token id out of range");
