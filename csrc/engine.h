@@ -6,8 +6,20 @@
 extern "C" {
 #endif
 
+#define ULM_KINDS 2
+
+// The attention of some layers of a model.
 typedef struct {
-  int32_t vocab, dim, hidden, layers, heads, kv_heads, head_dim;
+  int32_t kv_heads, head_dim;
+  int32_t window;         // tokens that a token attends to, itself included, or 0 for all
+  int32_t shared_values;  // the keys, before their norm and rotation, are also the values
+  int32_t rotary;         // head elements that are rotated by position, from the first on
+} ulm_attention;
+
+typedef struct {
+  ulm_attention attention[ULM_KINDS];
+  int32_t kinds;  // how many of these the model has
+  int32_t vocab, dim, hidden, layers, heads;
   int32_t bits, group, qk_norm, bfloat;
   int32_t block_tokens;  // tokens per KV block
   int32_t blocks;        // KV blocks in the pool
@@ -16,9 +28,17 @@ typedef struct {
   int32_t max_outputs;   // sampled outputs per step
   int32_t tensor;        // use the neural accelerators when the GPU has them
   int32_t int8;          // round activations to 8 bits in large steps on them
-  int32_t experts;       // experts per layer, or 0 for a plain MLP. hidden is their size
+  int32_t experts;       // experts per layer, or 0
   int32_t chosen;        // experts that each token goes through
+  int32_t expert_hidden; // hidden is the size of the plain MLP, or 0 if there are only experts
+  int32_t router_bits;   // weight bits of the matrix that picks the experts
+  int32_t gemma;         // Gemma's norms, scales, attention scores and activation function
+  int32_t gated;         // queries come with a gate for what attention makes of them
+  int32_t delta_keys;    // query and key heads of linear attention, or 0
+  int32_t delta_values;  // its value heads
+  int32_t states;        // sequences that can have a state for it at the same time
   float eps;
+  float softcap;         // limit of the logits, or 0
 } ulm_config;
 
 typedef struct {
@@ -26,44 +46,58 @@ typedef struct {
   uint32_t seed;
 } ulm_sample;
 
+// What a step does with a sequence's state for linear attention.
+typedef struct {
+  int32_t state;    // the sequence's own, which starts again at position 0
+  int32_t from;     // a state to copy there before the step, or -1
+  int32_t keep_at;  // after this many tokens of the sequence, its state is also written to
+  int32_t keep_in;  // this one. 0 for never
+} ulm_state;
+
 typedef struct ulm_engine ulm_engine;
 
 // Functions that return int give 0 on success. ulm_error() describes the last
 // failure on this thread.
 const char* ulm_error(void);
 
-ulm_engine* ulm_create(const ulm_config* config, const char* kernel_source, const float* inv_freq);
+// layer_kinds has the index of each layer's attention, or -1 for linear attention. inv_freq
+// has head_dim / 2 rotary frequencies for every kind, one after the other.
+ulm_engine* ulm_create(const ulm_config* config, const char* kernel_source,
+                       const int32_t* layer_kinds, const float* inv_freq);
 void ulm_destroy(ulm_engine* e);
 
-// Maps a safetensors file whose tensor data starts at data_start. Returns its
-// index, or -1.
+// Adds a safetensors file whose tensor data starts at data_start. Returns its index, or -1.
 int ulm_add_file(ulm_engine* e, const char* path, uint64_t data_start);
-// Names a tensor at an offset from data_start.
-int ulm_set_tensor(ulm_engine* e, const char* name, int file, uint64_t offset);
-// Checks that every weight is present and compiles the pipelines.
+// Names a tensor of size bytes at an offset from data_start.
+int ulm_set_tensor(ulm_engine* e, const char* name, int file, uint64_t offset, uint64_t size);
+// Loads the tensors, checks that every weight is present and compiles the pipelines.
 int ulm_finalize(ulm_engine* e);
 
 // Submits a step without waiting for it. tokens[i] < 0 means output -1-tokens[i]
 // of the step submitted just before. tables is [n_seqs][max_blocks]. out_rows
 // lists the tokens to sample after, and hidden_rows the tokens whose hidden state
 // to keep. At most ULM_SLOTS steps can be in flight.
+// With linear attention, a sequence's tokens must follow each other, and there is one of
+// states for every sequence. A step can use a state for one purpose only, but copy from the
+// same one several times.
 // Returns a slot for ulm_wait, or -1.
 #define ULM_SLOTS 3
 int ulm_submit(ulm_engine* e, int n, const int32_t* tokens, const int32_t* pos, const int32_t* seq,
               int n_seqs, const int32_t* tables, int n_out, const int32_t* out_rows,
-              const ulm_sample* samples, int n_hidden, const int32_t* hidden_rows);
+              const ulm_sample* samples, int n_hidden, const int32_t* hidden_rows,
+              const ulm_state* states);
 // Waits for a step and copies its sampled tokens. gpu_seconds may be null.
 int ulm_wait(ulm_engine* e, int slot, int32_t* out, double* gpu_seconds);
-// Raw logits of a finished step, [n_out][vocab] in the model's type. Valid until
-// the slot is used again.
+// Raw logits of a finished step, [n_out][vocab] in the model's type, before the softcap.
+// Valid until the slot is used again.
 const uint16_t* ulm_logits(ulm_engine* e, int slot);
 // The hidden states a finished step kept, after the final norm: [n_hidden][dim].
 const uint16_t* ulm_hidden(ulm_engine* e, int slot);
 
 // Multiplies n tokens [n][in] by one matrix of the first layer, such as "q", the way a
-// step of n tokens does. y is [n][out]. "mlp" runs the whole MLP, and "gate" and "up" keep
-// 16-bit activations as they are only rounded there. With experts, "router" is the only
-// other matrix of an MLP. For tests, with no step in flight.
+// step of n tokens does. y is [n][out]. "mlp" runs the whole plain MLP and "experts" the
+// router and the experts. "gate" and "up" keep 16-bit activations as they are only rounded
+// there. For tests, with no step in flight.
 int ulm_multiply(ulm_engine* e, const char* name, const uint16_t* x, int n, uint16_t* y);
 
 // Whether the kernels for the neural accelerators are in use.

@@ -15,6 +15,8 @@ from ulmium.scheduler import Request, Scheduler
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="needs Metal")
 
 VOCAB, DIM, HIDDEN, LAYERS, HEAD_DIM = 256, 128, 320, 2, 64
+SOFTCAP = 100.0  # of Gemma's logits, which come to 100 without it
+CELL = 128  # elements of a head in linear attention
 
 
 def bfloat(a):
@@ -31,6 +33,14 @@ def to_int8(x):
     groups = x.reshape(len(x), -1, 64)
     step = np.abs(groups).max(-1, keepdims=True) / 127
     return (np.rint(groups / np.where(step > 0, step, 1)) * step).reshape(x.shape)
+
+
+def norm(x, weight=1):
+    return x / np.sqrt((x**2).mean(-1, keepdims=True) + 1e-6) * weight
+
+
+def sigmoid(x):
+    return 1 / (1 + np.exp(-x))
 
 
 class Checkpoint:
@@ -51,36 +61,65 @@ class Checkpoint:
         hidden=HIDDEN,
         experts=0,
         chosen=0,
+        attention=None,
+        gemma=False,
     ):
+        """attention has KV heads, head size, window and whether the keys are also the values
+        for each layer. Layers without a window share all of these, and so do the others.
+
+        With experts, hidden is their size. In Gemma, a plain MLP runs beside them.
+        """
         self.rng = np.random.default_rng(bits)
         self.qk_norm, self.bits, self.group, self.kind = qk_norm, bits, group, kind
         self.heads, self.kv_heads = heads, kv_heads
-        self.experts, self.chosen = experts, chosen
+        self.experts, self.chosen, self.gemma = experts, chosen, gemma
+        self.plain, self.router, self.stack = "mlp.", "mlp.gate", "mlp.switch_mlp."
+        self.rotary = 1.0  # how much of a head is rotated
+        if gemma:
+            self.router, self.stack = "router.proj", "experts.switch_glu."
+        self.attention = attention or [(kv_heads, HEAD_DIM, 0, False)] * LAYERS
         self.w, self.raw, self.middle = {}, {}, {}
         self.linear("model.embed_tokens", vocab, DIM, 1.0)
         if not tied:
             self.linear("lm_head", vocab, DIM, 1.0)
         self.vector("model.norm", DIM)
-        for i in range(LAYERS):
+        for i, (keys, head_dim, _, shared) in enumerate(self.attention):
             p = f"model.layers.{i}."
             self.vector(p + "input_layernorm", DIM)
             self.vector(p + "post_attention_layernorm", DIM)
-            self.linear(p + "self_attn.q_proj", heads * HEAD_DIM, DIM)
-            self.linear(p + "self_attn.k_proj", kv_heads * HEAD_DIM, DIM)
-            self.linear(p + "self_attn.v_proj", kv_heads * HEAD_DIM, DIM)
-            self.linear(p + "self_attn.o_proj", DIM, heads * HEAD_DIM)
-            mlp, count, gain = p + "mlp.", (), None
+            self.linear(p + "self_attn.q_proj", heads * head_dim, DIM)
+            self.linear(p + "self_attn.k_proj", keys * head_dim, DIM)
+            if not shared:
+                self.linear(p + "self_attn.v_proj", keys * head_dim, DIM)
+            self.linear(p + "self_attn.o_proj", DIM, heads * head_dim)
+            mlps = []
             if experts:
                 # With scores this far apart, a token's last experts get almost no weight.
                 # Rounding decides which of them come in, so that must not matter much.
-                self.linear(p + "mlp.gate", experts, DIM, 6 / np.sqrt(DIM))
-                mlp, count, gain = p + "mlp.switch_mlp.", (experts,), 1 / np.sqrt(hidden)
-            self.linear(mlp + "gate_proj", hidden, DIM, count=count)
-            self.linear(mlp + "up_proj", hidden, DIM, count=count)
-            self.linear(mlp + "down_proj", DIM, hidden, gain, count)
+                self.bits = 8 if gemma else bits
+                self.linear(p + self.router, experts, DIM, 6 / np.sqrt(DIM))
+                self.bits = bits
+                mlps.append((p + self.stack, hidden, 1 / np.sqrt(hidden), (experts,)))
+            if gemma or not experts:
+                mlps.append((p + "mlp.", HIDDEN if experts else hidden, None, ()))
+            for mlp, size, gain, count in mlps:
+                self.linear(mlp + "gate_proj", size, DIM, count=count)
+                self.linear(mlp + "up_proj", size, DIM, count=count)
+                self.linear(mlp + "down_proj", DIM, size, gain, count)
             if qk_norm:
-                self.vector(p + "self_attn.q_norm", HEAD_DIM, sharpness)
-                self.vector(p + "self_attn.k_norm", HEAD_DIM)
+                self.vector(p + "self_attn.q_norm", head_dim, sharpness)
+                self.vector(p + "self_attn.k_norm", head_dim)
+            if gemma:
+                self.vector(p + "pre_feedforward_layernorm", DIM)
+                self.vector(p + "post_feedforward_layernorm", DIM)
+            if gemma and experts:
+                self.vector(p + "pre_feedforward_layernorm_2", DIM)
+                self.vector(p + "post_feedforward_layernorm_1", DIM)
+                self.vector(p + "post_feedforward_layernorm_2", DIM)
+                self.vector(p + "router.scale", DIM, np.sqrt(DIM), "")
+                self.vector(p + "router.per_expert_scale", experts, suffix="")
+            if gemma:  # these two bytes keep what follows from being aligned to four
+                self.vector(p + "layer_scalar", 1, 0.8, "")
         self.cfg = {
             "model_type": "qwen3" if qk_norm else "llama",
             "hidden_size": DIM,
@@ -107,8 +146,54 @@ class Checkpoint:
                 "decoder_sparse_step": 1,
                 "mlp_only_layers": [],
             }
+        if attention:
+            self.cfg["layer_types"] = [
+                "sliding_attention" if window else "full_attention" for _, _, window, _ in attention
+            ]
+            for keys, head_dim, window, shared in attention:
+                if window:
+                    self.cfg |= {"num_key_value_heads": keys, "head_dim": head_dim}
+                    self.cfg["sliding_window"] = window
+                else:
+                    self.cfg |= {"num_global_key_value_heads": keys, "global_head_dim": head_dim}
+                    if gemma:
+                        self.cfg["attention_k_eq_v"] = shared
+        if gemma:
+            self.make_gemma()
         (path / "config.json").write_text(json.dumps(self.cfg))
         self.save(path / "model.safetensors")
+
+    def make_gemma(self):
+        text, quant = self.cfg, self.cfg.pop("quantization")
+        del text["rope_theta"]
+        text |= {
+            "model_type": "gemma4_text",
+            "final_logit_softcapping": SOFTCAP,
+            "rope_parameters": {
+                "sliding_attention": {"rope_type": "default", "rope_theta": 1e4},
+                "full_attention": {
+                    "rope_type": "proportional",
+                    "rope_theta": 1e6,
+                    "partial_rotary_factor": 0.25,
+                },
+            },
+        }
+        if self.experts:
+            text |= {
+                "enable_moe_block": True,
+                "intermediate_size": HIDDEN,
+                "top_k_experts": text.pop("num_experts_per_tok"),
+            }
+            routers = [f"language_model.model.layers.{i}.{self.router}" for i in range(LAYERS)]
+            quant |= {name: {"bits": 8, "group_size": self.group} for name in routers}
+        self.nest("gemma4", text, quant)
+
+    def nest(self, model_type, text, quant):
+        """Makes this the text part of a model that also reads images."""
+        self.cfg = {"model_type": model_type, "text_config": text, "quantization": quant}
+        self.raw = {f"language_model.{name}": a for name, a in self.raw.items()}
+        # Tensors of the part for images are not ours to read.
+        self.raw["vision_tower.patches.weight"] = ("F32", np.zeros((3, 5), np.float32))
 
     def small(self, a):
         """Rounds to the checkpoint's float type. Returns stored and float32 values."""
@@ -118,10 +203,10 @@ class Checkpoint:
         stored = a.astype(np.float16)
         return stored, stored.astype(np.float32)
 
-    def vector(self, name, size, gain=1.0):
+    def vector(self, name, size, gain=1.0, suffix=".weight"):
         values = gain * self.rng.uniform(0.5, 1.5, size)
         stored, value = self.small(values.astype(np.float32))
-        self.raw[name + ".weight"] = (self.kind, stored)
+        self.raw[name + suffix] = (self.kind, stored)
         self.w[name] = value
 
     def linear(self, name, out, width, gain=None, count=()):
@@ -157,73 +242,247 @@ class Checkpoint:
 
     def forward(self, tokens, rounded=None):
         w = self.w
-        return self.hidden(tokens, rounded) @ w.get("lm_head", w["model.embed_tokens"]).T
+        out = self.hidden(tokens, rounded) @ w.get("lm_head", w["model.embed_tokens"]).T
+        return SOFTCAP * np.tanh(out / SOFTCAP) if self.gemma else out
 
     def hidden(self, tokens, rounded=None):
         """rounded marks the tokens whose activations the engine rounds to 8 bits."""
-        w, n, heads, kv_heads = self.w, len(tokens), self.heads, self.kv_heads
-
-        def norm(x, weight):
-            return x / np.sqrt((x**2).mean(-1, keepdims=True) + 1e-6) * weight
-
-        angle = np.arange(n)[:, None] * inverse_frequencies(self.cfg, HEAD_DIM)
-        cos, sin = np.cos(angle)[:, None], np.sin(angle)[:, None]
-
-        def rope(x):
-            a, b = x[..., : HEAD_DIM // 2], x[..., HEAD_DIM // 2 :]
-            return np.concatenate([a * cos - b * sin, a * sin + b * cos], -1)
+        w = self.w
 
         def linear(x, name, rows=slice(None), expert=...):
             if rounded is not None:
                 x = np.where(np.asarray(rounded)[rows, None], to_int8(x), x)
             return x @ w[name][expert].T
 
-        h = w["model.embed_tokens"][tokens]
-        for i in range(LAYERS):
+        h = w["model.embed_tokens"][tokens] * (np.sqrt(DIM) if self.gemma else 1)
+        for i in range(len(self.attention)):
             p = f"model.layers.{i}."
-            x = norm(h, w[p + "input_layernorm"])
-            q = linear(x, p + "self_attn.q_proj").reshape(n, heads, HEAD_DIM)
-            k = linear(x, p + "self_attn.k_proj").reshape(n, kv_heads, HEAD_DIM)
-            v = linear(x, p + "self_attn.v_proj").reshape(n, kv_heads, HEAD_DIM)
-            if self.qk_norm:
-                q = norm(q, w[p + "self_attn.q_norm"])
-                k = norm(k, w[p + "self_attn.k_norm"])
-            q, k = rope(q), rope(k)
-            k, v = (np.repeat(a, heads // kv_heads, axis=1) for a in (k, v))
-            score = np.einsum("ihd,jhd->hij", q, k) / np.sqrt(HEAD_DIM)
-            score[:, np.triu(np.ones((n, n), bool), 1)] = -np.inf
-            score = np.exp(score - score.max(-1, keepdims=True))
-            score /= score.sum(-1, keepdims=True)
-            a = np.einsum("hij,jhd->ihd", score, v).reshape(n, -1)
-            h = h + linear(a, p + "self_attn.o_proj")
-            h = h + self.mlp(norm(h, w[p + "post_attention_layernorm"]), p + "mlp.", linear)
+            a = self.attend(norm(h, w[p + "input_layernorm"]), i, linear)
+            if self.gemma:
+                h = self.gemma_mlps(h + norm(a, w[p + "post_attention_layernorm"]), p, linear)
+                continue
+            h = h + a
+            h = h + self.mlps(norm(h, w[p + "post_attention_layernorm"]), p, linear)
         return norm(h, w["model.norm"])
 
-    def mlp(self, x, prefix, linear):
+    def attend(self, x, layer, linear):
+        w, n, heads, p = self.w, len(x), self.heads, f"model.layers.{layer}.self_attn."
+        kv_heads, head_dim, window, shared = self.attention[layer]
+
+        def rope(x):
+            half = int(head_dim * self.rotary) // 2
+            if self.gemma:
+                freq = (1e4 if window else 1e6) ** (-np.arange(half) / half)
+                freq[half if window else half // 4 :] = 0
+            else:
+                freq = inverse_frequencies(self.cfg.get("text_config", self.cfg), head_dim)[:half]
+            angle = np.arange(n)[:, None] * freq
+            cos, sin = np.cos(angle)[:, None], np.sin(angle)[:, None]
+            a, b, rest = np.split(x, [half, 2 * half], axis=-1)
+            return np.concatenate([a * cos - b * sin, a * sin + b * cos, rest], -1)
+
+        q = linear(x, p + "q_proj").reshape(n, heads, -1)
+        k = linear(x, p + "k_proj").reshape(n, kv_heads, head_dim)
+        v = k
+        if not shared:
+            v = linear(x, p + "v_proj").reshape(n, kv_heads, head_dim)
+        if self.gemma:
+            v = norm(v)
+        q, gate = q[..., :head_dim], q[..., head_dim:]
+        if self.qk_norm:
+            q, k = norm(q, w[p + "q_norm"]), norm(k, w[p + "k_norm"])
+        q, k = rope(q), rope(k)
+        k, v = (np.repeat(a, heads // kv_heads, axis=1) for a in (k, v))
+        score = np.einsum("ihd,jhd->hij", q, k) / (1 if self.gemma else np.sqrt(head_dim))
+        behind = np.arange(n)[:, None] - np.arange(n)
+        score[:, (behind < 0) | (behind >= (window or n))] = -np.inf
+        score = np.exp(score - score.max(-1, keepdims=True))
+        score /= score.sum(-1, keepdims=True)
+        a = np.einsum("hij,jhd->ihd", score, v)
+        if gate.size:
+            a = a * sigmoid(gate)
+        return linear(a.reshape(n, -1), p + "o_proj")
+
+    def gemma_mlps(self, h, layer, linear):
+        w = self.w
+        out = self.mlp(norm(h, w[layer + "pre_feedforward_layernorm"]), layer, linear)
+        if self.experts:
+            x = norm(h, w[layer + "pre_feedforward_layernorm_2"])
+            router_x = norm(h, w[layer + "router.scale"]) / np.sqrt(DIM)
+            mixed = self.mixture(x, router_x, layer, linear)
+            out = norm(out, w[layer + "post_feedforward_layernorm_1"])
+            out = out + norm(mixed, w[layer + "post_feedforward_layernorm_2"])
+        h = h + norm(out, w[layer + "post_feedforward_layernorm"])
+        return h * w[layer + "layer_scalar"]
+
+    def mlps(self, x, layer, linear):
+        return self.mixture(x, x, layer, linear) if self.experts else self.mlp(x, layer, linear)
+
+    def mlp(self, x, layer, linear):
         """linear(x, name, rows, expert) multiplies these rows of the step by a matrix."""
+        return self.gated(x, slice(None), layer + self.plain, linear)
 
-        def swiglu(rows, prefix, expert=...):
-            g = linear(x[rows], prefix + "gate_proj", rows, expert)
-            u = linear(x[rows], prefix + "up_proj", rows, expert)
-            _, inner = self.small(g / (1 + np.exp(-g)) * u)  # the engine stores 16 bits
-            return linear(inner, prefix + "down_proj", rows, expert)
+    def gated(self, x, rows, prefix, linear, expert=...):
+        g = linear(x[rows], prefix + "gate_proj", rows, expert)
+        u = linear(x[rows], prefix + "up_proj", rows, expert)
+        if self.gemma:  # GELU
+            g = g * (1 + np.tanh(np.sqrt(2 / np.pi) * (g + 0.044715 * g**3))) / 2
+        else:
+            g = g / (1 + np.exp(-g))
+        _, inner = self.small(g * u)  # the engine stores 16 bits
+        return linear(inner, prefix + "down_proj", rows, expert)
 
-        if not self.experts:
-            return swiglu(slice(None), prefix)
-        best, shares = self.route(x, prefix)
+    def mixture(self, x, router_x, layer, linear):
+        best, shares = self.route(router_x, layer)
         out = np.zeros_like(x)
         for expert in np.unique(best):
             rows, k = np.nonzero(best == expert)
-            y = swiglu(rows, prefix + "switch_mlp.", expert)
+            y = self.gated(x, rows, layer + self.stack, linear, expert)
             out[rows] += shares[rows, k][:, None] * y
         return out
 
-    def route(self, x, prefix):
+    def route(self, x, layer):
         """The best experts of every token and how much each counts. Never in 8 bits."""
-        _, score = self.small(x @ self.w[prefix + "gate"].T)  # the engine stores 16 bits
+        _, score = self.small(x @ self.w[layer + self.router].T)  # the engine stores 16 bits
         best = np.argsort(-score, axis=1, kind="stable")[:, : self.chosen]
         shares = np.exp(np.take_along_axis(score, best, 1) - score.max(1, keepdims=True))
-        return best, shares / shares.sum(1, keepdims=True)
+        shares /= shares.sum(1, keepdims=True)
+        if self.gemma:
+            shares *= self.w[layer + "router.per_expert_scale"][best]
+        return best, shares
+
+
+class Hybrid(Checkpoint):
+    """Qwen3.5 and later models: most layers have linear attention, and the others a gate."""
+
+    def __init__(self, path, kind="F16", values=8, keys=4, full=1, heads=2, experts=0):
+        """The layer called full has ordinary attention. With experts, every token also goes
+        through a shared one."""
+        self.rng = np.random.default_rng(0)
+        self.qk_norm, self.bits, self.group, self.kind = True, 4, 64, kind
+        self.heads, self.values, self.keys, self.rotary = heads, values, keys, 0.25
+        self.experts, self.chosen, self.gemma = experts, 8, False
+        self.plain = "mlp.shared_expert." if experts else "mlp."
+        self.router, self.stack = "mlp.gate", "mlp.switch_mlp."
+        self.attention = [(1, 256, 0, False) if i == full else None for i in range(LAYERS)]
+        self.w, self.raw, self.middle = {}, {}, {}
+        self.linear("model.embed_tokens", VOCAB, DIM, 1.0)
+        self.linear("lm_head", VOCAB, DIM, 1.0)
+        self.vector("model.norm", DIM)
+        for i in range(LAYERS):
+            p = f"model.layers.{i}."
+            self.vector(p + "input_layernorm", DIM)
+            self.vector(p + "post_attention_layernorm", DIM)
+            if i == full:
+                self.linear(p + "self_attn.q_proj", 2 * heads * 256, DIM)
+                self.linear(p + "self_attn.k_proj", 256, DIM)
+                self.linear(p + "self_attn.v_proj", 256, DIM)
+                self.linear(p + "self_attn.o_proj", DIM, heads * 256)
+                self.vector(p + "self_attn.q_norm", 256)
+                self.vector(p + "self_attn.k_norm", 256)
+            else:
+                self.make_linear_attention(p + "linear_attn.")
+            if experts:
+                self.bits = 8
+                self.linear(p + "mlp.gate", experts, DIM, 6 / np.sqrt(DIM))
+                self.linear(p + "mlp.shared_expert_gate", 1, DIM)
+                self.bits = 4
+            mlps = [(self.plain, 192, ())] + [(self.stack, 64, (experts,))] * (experts > 0)
+            for mlp, size, count in mlps:
+                self.linear(p + mlp + "gate_proj", size, DIM, count=count)
+                self.linear(p + mlp + "up_proj", size, DIM, count=count)
+                self.linear(p + mlp + "down_proj", DIM, size, count=count)
+        text = {
+            "model_type": "qwen3_5_text",
+            "hidden_size": DIM,
+            "num_hidden_layers": LAYERS,
+            "layer_types": ["full_attention" if a else "linear_attention" for a in self.attention],
+            "num_attention_heads": heads,
+            "num_key_value_heads": 1,
+            "head_dim": 256,
+            "rope_parameters": {
+                "rope_type": "default",
+                "rope_theta": 100000.0,
+                "partial_rotary_factor": self.rotary,
+            },
+            "linear_num_value_heads": values,
+            "linear_num_key_heads": keys,
+            "linear_value_head_dim": CELL,
+            "linear_key_head_dim": CELL,
+            "linear_conv_kernel_dim": 4,
+            "vocab_size": VOCAB,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 1024,
+            "tie_word_embeddings": False,
+        }
+        quant = {"bits": 4, "group_size": 64}
+        if experts:
+            text |= {
+                "model_type": "qwen3_5_moe_text",
+                "num_experts": experts,
+                "num_experts_per_tok": self.chosen,
+                "moe_intermediate_size": 64,
+                "shared_expert_intermediate_size": 192,
+            }
+            for name in ("gate", "shared_expert_gate"):
+                for i in range(LAYERS):
+                    name_in_file = f"language_model.model.layers.{i}.mlp.{name}"
+                    quant[name_in_file] = {"bits": 8, "group_size": 64}
+        else:
+            text["intermediate_size"] = 192
+        self.nest(text["model_type"].removesuffix("_text"), text, quant)
+        (path / "config.json").write_text(json.dumps(self.cfg))
+        self.save(path / "model.safetensors")
+
+    def make_linear_attention(self, p):
+        inputs = (2 * self.keys + self.values) * CELL
+        self.linear(p + "in_proj_qkv", inputs, DIM)
+        self.linear(p + "in_proj_z", self.values * CELL, DIM)
+        self.linear(p + "in_proj_a", self.values, DIM)
+        self.linear(p + "in_proj_b", self.values, DIM)
+        self.linear(p + "out_proj", DIM, self.values * CELL)
+        self.vector(p + "norm", CELL)
+        for name, values in {
+            "conv1d.weight": self.rng.normal(size=(inputs, 4, 1)) * 0.6,
+            "dt_bias": self.rng.uniform(-7, -1, self.values),
+        }.items():
+            stored, self.w[p + name] = self.small(values.astype(np.float32))
+            self.raw[p + name] = (self.kind, stored)
+        speed = np.log(self.rng.uniform(1, 16, self.values)).astype(np.float32)
+        self.w[p + "A_log"], self.raw[p + "A_log"] = speed, ("F32", speed)
+
+    def attend(self, x, layer, linear):
+        """Linear attention, one token after the other."""
+        if self.attention[layer]:
+            return super().attend(x, layer, linear)
+        w, n, p = self.w, len(x), f"model.layers.{layer}.linear_attn."
+        inputs = linear(x, p + "in_proj_qkv")
+        padded = np.concatenate([np.zeros((3, inputs.shape[1])), inputs])
+        mixed = sum(padded[i : n + i] * w[p + "conv1d.weight"][:, i, 0] for i in range(4))
+        mixed = (mixed * sigmoid(mixed)).reshape(n, -1, CELL)
+        q, k, v = np.split(mixed, [self.keys, 2 * self.keys], axis=1)
+        q, k = (a / np.sqrt((a**2).sum(-1, keepdims=True) + 1e-6) for a in (q, k))
+        q, k = (np.repeat(a, self.values // self.keys, axis=1) for a in (q / np.sqrt(CELL), k))
+        # The matrices of these two are never read in 8 bits.
+        forget = np.log1p(np.exp(x @ w[p + "in_proj_a"].T + w[p + "dt_bias"]))
+        fade = np.exp(-np.exp(w[p + "A_log"]) * forget)
+        rate = sigmoid(x @ w[p + "in_proj_b"].T)
+        state, y = np.zeros((self.values, CELL, CELL)), np.zeros((n, self.values, CELL))
+        for t in range(n):
+            state *= fade[t][:, None, None]
+            wrong = v[t][..., None] - state @ k[t][..., None]
+            state += rate[t][:, None, None] * wrong * k[t][:, None]
+            y[t] = (state @ q[t][..., None])[..., 0]
+        z = linear(x, p + "in_proj_z").reshape(y.shape)
+        y = norm(y, w[p + "norm"]) * z * sigmoid(z)
+        return linear(y.reshape(n, -1), p + "out_proj")
+
+    def mlps(self, x, layer, linear):
+        out = super().mlps(x, layer, linear)
+        if self.experts:
+            share = sigmoid(x @ self.w[layer + "mlp.shared_expert_gate"].T)
+            out = out + share * self.mlp(x, layer, linear)
+        return out
 
 
 CASES = {
@@ -248,6 +507,55 @@ CASES = {
 }
 
 
+def two_kinds(attention, gemma=False, heads=4, sharpness=1.0, kind="BF16", mlp=(HIDDEN, 0, 0)):
+    """mlp has its hidden size, the experts and how many of them each token uses."""
+    return (4, True, kind, True, 64, heads, 2, sharpness, VOCAB, *mlp, attention, gemma)
+
+
+# Windows shorter than a KV block of 32, of one more, and longer than every prompt, next to
+# layers without one. Then Gemma 4, whose heads of 256 and 512 elements take several
+# simdgroups. Its scores are not scaled down, so its queries are smaller here. Most are in
+# half, as bfloat rounds too coarsely where these random weights nearly cancel out.
+CASES |= {
+    "window-7": two_kinds([(2, 64, 7, False), (2, 64, 0, False)]),
+    "window-33": two_kinds([(2, 64, 0, False), (1, 128, 33, False)]),
+    "window-32-4-heads": two_kinds([(1, 128, 32, False)] * 2),
+    "window-1": two_kinds([(4, 64, 1, False), (2, 128, 0, False)]),
+    "window-300": two_kinds([(2, 128, 300, False), (2, 64, 0, False)]),
+    "heads-256": two_kinds([(4, 256, 0, False)] * 2),
+    "heads-512": two_kinds([(1, 512, 0, False)] * 2),
+    "gemma-window-20": two_kinds([(2, 256, 20, False), (1, 512, 0, True)], True, 4, 0.1, "F16"),
+    "gemma-window-33": two_kinds([(4, 256, 33, False), (2, 512, 0, True)], True, sharpness=0.1),
+    "gemma-window-300": two_kinds([(2, 256, 300, False), (2, 512, 0, True)], True, 4, 0.1, "F16"),
+    "gemma-window-40-sharp": two_kinds(
+        [(2, 256, 40, False), (2, 512, 0, True)], True, 8, 0.5, "F16"
+    ),
+    "gemma-mixture": two_kinds(
+        [(2, 256, 20, False), (1, 512, 0, True)], True, 4, 0.1, "BF16", (128, 16, 8)
+    ),
+    "gemma-128-experts": two_kinds(
+        [(1, 512, 0, True), (2, 256, 40, False)], True, 4, 0.1, "F16", (64, 128, 8)
+    ),
+}
+
+
+# One, two and three states per key. 32 heads get another kernel for how much they forget.
+HYBRIDS = {
+    "hybrid": {},
+    "hybrid-bfloat": {"kind": "BF16", "full": 0, "heads": 8},
+    "hybrid-8-keys": {"keys": 8, "heads": 6},
+    "hybrid-24-heads": {"values": 24, "keys": 8},
+    "hybrid-32-heads": {"values": 32, "keys": 16},
+    "hybrid-mixture": {"experts": 16},
+}
+
+
+def make(path, case):
+    if case in HYBRIDS:
+        return Hybrid(path, **HYBRIDS[case])
+    return Checkpoint(path, *CASES[case])
+
+
 @pytest.fixture(params=["int8", "tensor", "simd"])
 def path(request):
     """Runs a test on the neural accelerators, with activations rounded to 8 bits in
@@ -260,9 +568,9 @@ def rounded(model, n):
     return np.full(n, n > 32) if model.uses_int8 else None
 
 
-@pytest.fixture(params=CASES.values(), ids=CASES.keys())
+@pytest.fixture(params=[*CASES, *HYBRIDS])
 def loaded(request, tmp_path, path):
-    checkpoint = Checkpoint(tmp_path, *request.param)
+    checkpoint = make(tmp_path, request.param)
     model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05, **path)
     if path["tensor"] and not model.has_accelerators:
         model.close()
@@ -290,10 +598,14 @@ def close(got, want, near=None):
 
 def matrices(checkpoint):
     """What ulm_multiply calls the matrices of a layer. test_mlp covers the experts."""
-    mlp = {a: f"mlp.{a}_proj" for a in ("gate", "up", "down")}
-    if checkpoint.experts:
-        mlp = {"router": "mlp.gate"}
-    return {a: f"self_attn.{a}_proj" for a in "qkvo"} | mlp
+    names = {a: f"self_attn.{a}_proj" for a in "qkvo"}
+    if checkpoint.attention[0] is None:
+        names = {"inputs": "qkv", "head_gate": "z", "fade": "a", "rate": "b"}
+        names = {a: f"linear_attn.in_proj_{name}" for a, name in names.items()}
+        names["o"] = "linear_attn.out_proj"
+    names |= {a: f"{checkpoint.plain}{a}_proj" for a in ("gate", "up", "down")}
+    names["router"] = checkpoint.router
+    return {a: name for a, name in names.items() if f"model.layers.0.{name}" in checkpoint.w}
 
 
 @pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 7, 8, 9, 16, 20, 32, 63, 64, 65, 100, 128])
@@ -309,7 +621,7 @@ def test_multiply(loaded, n):
         stored, x = checkpoint.small(x.astype(np.float32))
         got = run(model, checkpoint.kind, name, stored, len(w))
         want = x @ w.T
-        exact = name in ("gate", "up", "router")  # see test_mlp for the first two
+        exact = name in ("gate", "up", "router", "fade", "rate")  # see test_mlp for the first two
         rows = None if exact else rounded(model, n)
         if rows is not None and rows.any():
             # The rounding error only meets the part of a weight above the 8th level.
@@ -337,7 +649,6 @@ def test_mlp(loaded, n):
     codes = groups * 127 / np.abs(groups).max(-1, keepdims=True)
     x[(np.abs(codes % 1 - 0.5) < 1e-4).reshape(x.shape)] = 0
     stored, x = checkpoint.small(x)
-    got = run(model, checkpoint.kind, "mlp", stored, DIM)
     mask = rounded(model, n)
 
     # The engine rounds with exact sums, which adds back the error's share of the bias.
@@ -349,9 +660,15 @@ def test_mlp(loaded, n):
         middle = np.repeat(checkpoint.middle[name][expert], checkpoint.group, axis=-1).T
         return x @ w + (near - x) @ (w - middle)
 
-    want = checkpoint.mlp(x, "model.layers.0.mlp.", linear)
-    error = np.abs(got - want).max(1) / np.abs(want).max(1)
-    assert error.max() < 0.01, f"relative error {error.max():.4f}"
+    wants = {}
+    if f"model.layers.0.{checkpoint.plain}up_proj" in checkpoint.w:
+        wants["mlp"] = checkpoint.mlp(x, "model.layers.0.", linear)
+    if checkpoint.experts:
+        wants["experts"] = checkpoint.mixture(x, x, "model.layers.0.", linear)
+    for name, want in wants.items():
+        got = run(model, checkpoint.kind, name, stored, DIM)
+        error = np.abs(got - want).max(1) / np.abs(want).max(1)
+        assert error.max() < 0.01, f"{name}: relative error {error.max():.4f}"
 
 
 def table(model, *blocks):
@@ -404,6 +721,52 @@ def test_sequences_do_not_mix(loaded, lengths):
         close(model.logits(slot, i), checkpoint.forward(prompt)[-1], near)
 
 
+def test_sequences_come_and_go(loaded):
+    """Sequences start and end while others go on, with one token per step or with many, and
+    take over the KV blocks and states of those that have ended."""
+    checkpoint, model = loaded
+    rng = np.random.default_rng(7)
+    prompts = [rng.integers(0, VOCAB, n) for n in (3, 60, 17, 40, 1, 33, 64)]
+    masks, got = [[] for _ in prompts], [{} for _ in prompts]
+    waiting, places = list(range(len(prompts))), {0: None, 1: None, 2: None}
+    tables = np.concatenate([table(model, *b) for b in ((4, 1), (7, 3), (0, 6))])
+    states = [5, 0, 3]
+    while waiting or any(i is not None for i in places.values()):
+        parts, most = [], rng.choice([1, 1, 3, 40])
+        for place, i in places.items():
+            if i is None and waiting:
+                i = places[place] = waiting.pop(0)
+            if i is not None and rng.random() < 0.8:
+                start = len(masks[i])
+                pos = np.arange(start, min(start + rng.integers(1, most + 1), len(prompts[i])))
+                parts.append((place, i, pos))
+        if not parts:
+            continue
+        counts = [len(pos) for _, _, pos in parts]
+        rows = np.cumsum(counts) - 1
+        slot = model.submit(
+            np.concatenate([prompts[i][pos] for _, i, pos in parts]),
+            np.concatenate([pos for _, _, pos in parts]),
+            np.repeat(np.arange(len(parts)), counts),
+            tables[[place for place, _, _ in parts]],
+            rows,
+            [0] * len(parts),
+            [0] * len(parts),
+            states=[(states[place], -1, 0, 0) for place, _, _ in parts],
+        )
+        model.wait(slot, len(parts))
+        for k, (place, i, pos) in enumerate(parts):
+            masks[i] += [model.uses_int8 and rows[-1] >= 32] * len(pos)
+            got[i][pos[-1]] = model.logits(slot, k)
+            if pos[-1] == len(prompts[i]) - 1:
+                places[place] = None
+    for prompt, mask, logits in zip(prompts, masks, got):
+        want = checkpoint.forward(prompt)
+        near = checkpoint.forward(prompt, np.array(mask)) if any(mask) else None
+        for i, row in logits.items():
+            close(row, want[i], None if near is None else near[i])
+
+
 @pytest.mark.parametrize("value", [0.0, 1e-38, np.inf, np.nan])
 def test_int8_extremes(tmp_path, value):
     """Rounding neither divides by zero nor hides a value that is not finite."""
@@ -431,21 +794,21 @@ def test_int8_extremes(tmp_path, value):
 
 
 @pytest.mark.parametrize("offset", [1, 4])
-@pytest.mark.parametrize("case", ["qwen3-4bit", "mixture-4bit"])
+@pytest.mark.parametrize("case", ["qwen3-4bit", "mixture-4bit", "hybrid-mixture"])
 def test_unaligned_file(tmp_path, case, offset):
     """The GPU can read tensors in place from a multiple of 4 bytes, but not from others."""
-    checkpoint = Checkpoint(tmp_path, *CASES[case])
+    checkpoint = make(tmp_path, case)
     checkpoint.save(tmp_path / "model.safetensors", offset)
     model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05)
     check_steps(checkpoint, model, (1, 45, 100))
     model.close()
 
 
-@pytest.mark.parametrize("case", ["qwen3-sharp-f16"])
+@pytest.mark.parametrize("case", ["qwen3-sharp-f16", "gemma-window-40-sharp", "hybrid"])
 def test_unused_rows_decide_nothing(tmp_path, case):
     """The prompt kernel's tiles have 16 rows. Those past the last token hold what an earlier
     step left, and the same step must give the same bits whatever that is."""
-    Checkpoint(tmp_path, *CASES[case])
+    make(tmp_path, case)
     model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05)
 
     def step(n, seed):
@@ -639,6 +1002,103 @@ def test_bad_step_is_refused(loaded):
         model.submit([0], [0], [0], table(model, 0), [], [], [], hidden_rows=[1])
 
 
+def test_bad_states_are_refused(tmp_path):
+    make(tmp_path, "hybrid")
+    model = Model(tmp_path, max_context=256, max_seqs=3, max_tokens=128, kv_gb=0.05)
+    assert model.config.states >= 3
+    two = np.concatenate([table(model, 0), table(model, 1)])
+    good = [[1, 2, 3], [0, 1, 0], [0, 0, 1], two, [], [], []]
+    model.wait(model.submit(*good, states=[(2, -1, 0, 0), (0, 1, 0, 0)]), 0)
+    for own in (100, -1, 1):
+        with pytest.raises(RuntimeError, match="needs a state of its own"):
+            model.submit(*good, states=[(1, -1, 0, 0), (own, -1, 0, 0)])
+    for keep_in in (100, -1, 0, 1):
+        with pytest.raises(RuntimeError, match="cannot keep"):
+            model.submit(*good, states=[(0, -1, 0, 0), (1, -1, 1, keep_in)])
+    for source in (100, 0, 1):
+        with pytest.raises(RuntimeError, match="cannot copy"):
+            model.submit(*good, states=[(0, -1, 0, 0), (1, source, 0, 0)])
+    with pytest.raises(RuntimeError, match="skips a position"):
+        model.submit([1, 2, 3], [0, 2, 0], *good[2:])
+    with pytest.raises(RuntimeError, match="do not follow each other"):
+        model.submit([1, 2, 3], [0, 0, 1], [0, 1, 0], *good[3:])
+    model.close()
+
+
+@pytest.mark.parametrize("keep_at", [1, 2, 3, 4, 32, 33, 34, 64])
+@pytest.mark.parametrize("case", ["hybrid-bfloat", "hybrid-24-heads"])
+def test_kept_states(tmp_path, path, case, keep_at):
+    """Two sequences go on from a state that a third one passed, which goes on as well."""
+    checkpoint = make(tmp_path, case)
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05, **path)
+    rng = np.random.default_rng(8)
+    first, others = rng.integers(0, VOCAB, 70), rng.integers(0, VOCAB, (2, 40))
+
+    def step(sequences, states):
+        """sequences has the tokens, first position and KV blocks of each."""
+        counts = [len(tokens) for tokens, _, _ in sequences]
+        slot = model.submit(
+            np.concatenate([tokens for tokens, _, _ in sequences]),
+            np.concatenate([np.arange(start, start + len(t)) for t, start, _ in sequences]),
+            np.repeat(np.arange(len(sequences)), counts),
+            np.concatenate([table(model, *blocks) for _, _, blocks in sequences]),
+            np.cumsum(counts) - 1,
+            [0] * len(sequences),
+            [0] * len(sequences),
+            states=states,
+        )
+        model.wait(slot, len(sequences))
+        return [model.logits(slot, i) for i in range(len(sequences))]
+
+    def check(got, tokens, large):
+        want, near = checkpoint.forward(tokens)[-1], None
+        if model.uses_int8 and large:
+            near = checkpoint.forward(tokens, np.ones(len(tokens), bool))[-1]
+        close(got, want, near)
+
+    # The kept state needs inputs from the step before when it is kept soon after a start.
+    if keep_at > 1:
+        step([(first[: keep_at - 1], 0, (0, 1, 2))], [(4, -1, 0, 0)])
+    rest = first[keep_at - 1 :]
+    got = step([(rest, keep_at - 1, (0, 1, 2))], [(4, -1, keep_at, 6)])[0]
+    check(got, first, True)
+    # Both write their own KV after the common start, so each has blocks of its own there.
+    # Those are filled again by a run of the same start.
+    sequences = []
+    for i, tokens in enumerate(others):
+        blocks = (3 + 4 * i, 4 + 4 * i, 5 + 4 * i, 6 + 4 * i)
+        step([(first[:keep_at], 0, blocks)], [(i, -1, 0, 0)])
+        sequences.append((tokens, keep_at, blocks))
+    got = step([(t[:1], start, b) for t, start, b in sequences], [(5, 6, 0, 0), (2, 6, 0, 0)])
+    for logits, tokens in zip(got, others):
+        check(logits, np.concatenate([first[:keep_at], tokens[:1]]), True)
+    got = step([(t[1:], start + 1, b) for t, start, b in sequences], [(5, -1, 0, 0), (2, -1, 0, 0)])
+    for logits, tokens in zip(got, others):
+        check(logits, np.concatenate([first[:keep_at], tokens]), True)
+    model.close()
+
+
+def test_a_chat_goes_on_from_a_kept_state(tmp_path):
+    make(tmp_path, "hybrid")
+    model = Model(tmp_path, max_context=256, max_seqs=2, max_tokens=128, kv_gb=0.05, int8=False)
+    rng = np.random.default_rng(9)
+    prompt = rng.integers(0, VOCAB, 170).tolist()
+
+    def answer(scheduler, prompt):
+        request = Request(prompt, 20)
+        scheduler.add(request)
+        while scheduler.busy:
+            scheduler.step()
+        return request
+
+    scheduler = Scheduler(model)
+    turn = prompt + answer(scheduler, prompt).output + [1, 2, 3]
+    second = answer(scheduler, turn)
+    assert second.cached_tokens == 160
+    assert second.output == answer(Scheduler(model), turn).output
+    model.close()
+
+
 def change_kernels(tmp_path, monkeypatch, change):
     """Makes the engine load a changed copy of its kernels."""
     package = tmp_path / "package"
@@ -687,12 +1147,14 @@ def test_another_register_layout_is_reported(tmp_path, monkeypatch, capfd):
     model.close()
 
 
-def test_fewer_threads_are_enough(tmp_path, monkeypatch, capfd):
+@pytest.mark.parametrize("case", ["qwen3-4bit", "hybrid"])
+def test_fewer_threads_are_enough(tmp_path, monkeypatch, capfd, case):
     """Another GPU may allow a kernel fewer threads than it was written for."""
-    checkpoint = Checkpoint(tmp_path, *CASES["qwen3-4bit"])
+    checkpoint = make(tmp_path, case)
 
     def limit(source):
-        for name in ("qmm_tensor", "qmm_direct", "qmm_int8", "mlp_int8", "prompt_attention"):
+        names = "qmm_tensor qmm_direct qmm_int8 mlp_int8 prompt_attention delta_one"
+        for name in names.split():
             kernel = f"kernel void {name}("
             assert source.count(kernel) == 1
             source = source.replace(kernel, f"[[max_total_threads_per_threadgroup(32)]] {kernel}")
@@ -707,7 +1169,7 @@ def test_fewer_threads_are_enough(tmp_path, monkeypatch, capfd):
     assert "too few threads for the prompt attention kernels" in error
     assert "too few threads for the 8-bit prompt kernels" in error
     assert model.uses_tensor and not model.uses_int8
-    check_steps(checkpoint, model, (40, 43, 51, 67, 100))
+    check_steps(checkpoint, model, (40, 41, 44, 52, 67, 100))
     model.close()
 
 
