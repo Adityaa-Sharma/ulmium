@@ -3,6 +3,7 @@
 import ctypes as C
 import json
 import math
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +11,8 @@ import numpy as np
 HERE = Path(__file__).parent
 BLOCK_TOKENS = 32
 MAX_IN_FLIGHT = 3  # ULM_SLOTS
+MIN_CONTEXT = 256  # with less than this, a model does not load on its own
+GB = 2**30
 
 
 class Config(C.Structure):
@@ -71,6 +74,33 @@ def inverse_frequencies(cfg: dict, head_dim: int) -> np.ndarray:
     elif kind != "default":
         raise EngineError(f"unsupported rope scaling: {kind}")
     return freq.astype(np.float32)
+
+
+def scratch_bytes(c: Config) -> int:
+    """How much the engine allocates besides the weights, their tables and the KV cache."""
+    rows, outputs = c.max_tokens + 64, c.max_outputs + 32  # both are rounded up
+    q, kv = c.heads * c.head_dim, c.kv_heads * c.head_dim
+    widest = max(c.dim, c.hidden, q)
+    half = 3 * c.dim + 3 * q + 2 * kv + 2 * c.hidden + MAX_IN_FLIGHT * c.dim
+    rounding = widest + c.hidden + 12 * widest // c.group + 8 * c.hidden // c.group
+    step = rows * (28 + 4 * c.max_blocks) + 2 * outputs * c.vocab
+    return rows * (2 * half + rounding) + 2 * outputs * c.dim + MAX_IN_FLIGHT * step
+
+
+def plan_memory(room: int, tables: int, block: int, context: int, seqs: int, kv: int | None):
+    """Splits what the weights leave free between the KV cache and the 8-bit tables.
+
+    room, tables, block (one KV block) and kv (the size asked for) are in bytes. Returns
+    the KV blocks, the context they leave, and whether the tables fit.
+    """
+    most = math.ceil(context / BLOCK_TOKENS)
+    if kv is not None:
+        return kv // block, context, tables <= room - kv
+    # A whole context is worth more than faster prompts.
+    int8 = tables <= room - block * most
+    free = room - tables if int8 else room
+    blocks = max(0, min(free, 4 * GB, block * most * seqs) // block)
+    return blocks, min(context, blocks * BLOCK_TOKENS), int8
 
 
 def read_header(path: Path) -> tuple[dict, int]:
@@ -152,23 +182,7 @@ class Model:
 
         lib = self._lib = _library()
         self.max_context = min(max_context, cfg.get("max_position_embeddings") or max_context)
-        max_blocks = math.ceil(self.max_context / BLOCK_TOKENS)
         block_bytes = 4 * cfg["num_hidden_layers"] * kv_heads * head_dim * BLOCK_TOKENS
-        if kv_gb is None:
-            # Weights, KV and scratch must share the GPU budget with everything else.
-            weights = sum(f.stat().st_size for f in files)
-            if tensor and int8 and bits == 4 and group == 64:
-                weights += weights // 8  # tables for the 8-bit product
-            kv_bytes = max(0, lib.ulm_memory_budget() * 0.6 - weights)
-            kv_bytes = min(kv_bytes, 4 * 2**30, block_bytes * max_blocks * max_seqs)
-        else:
-            kv_bytes = kv_gb * 2**30
-        blocks = int(kv_bytes // block_bytes)
-        if blocks < max_blocks:
-            raise EngineError(
-                f"the KV cache fits {blocks * BLOCK_TOKENS} tokens but the context is "
-                f"{self.max_context}: lower the context or raise the KV size"
-            )
         self.bfloat = types == {"BF16"}
         self.config = Config(
             vocab=vocab,
@@ -183,14 +197,22 @@ class Model:
             qk_norm=kind == "qwen3",
             bfloat=self.bfloat,
             block_tokens=BLOCK_TOKENS,
-            blocks=blocks,
-            max_blocks=max_blocks,
+            max_blocks=math.ceil(self.max_context / BLOCK_TOKENS),
             max_tokens=max_tokens,
             max_outputs=max_seqs,
             tensor=tensor,
             int8=int8,
             eps=cfg["rms_norm_eps"],
         )
+        weights = sum(f.stat().st_size for f in files)
+        tables = 0
+        if tensor and int8 and bits == 4 and group == 64:
+            tables = 4 * sum(
+                math.prod(v["shape"])
+                for k, v in tensors.items()
+                if k.startswith("model.layers.") and k.endswith("_proj.scales")
+            )
+        self._plan(weights, tables, block_bytes, max_seqs, kv_gb)
         source = (HERE / "kernels.metal").read_bytes()
         freq = inverse_frequencies(cfg, head_dim)
         self._handle = lib.ulm_create(C.byref(self.config), source, freq.ctypes.data)
@@ -208,6 +230,40 @@ class Model:
         self.uses_tensor = bool(lib.ulm_uses_tensor(self._handle))
         self.uses_int8 = bool(lib.ulm_uses_int8(self._handle))
         self.has_accelerators = bool(lib.ulm_has_accelerators(self._handle))
+
+    def _plan(self, weights, tables, block_bytes, max_seqs, kv_gb):
+        """Sizes the KV cache, and says what had to give if the model is large."""
+        c, asked = self.config, self.max_context
+        budget = self._lib.ulm_memory_budget()
+        # Other programs draw with the GPU too, so they keep a tenth.
+        room = budget * 9 // 10 - weights - scratch_bytes(c)
+        kv = None if kv_gb is None else int(kv_gb * GB)
+        c.blocks, self.max_context, fits = plan_memory(
+            room, tables, block_bytes, asked, max_seqs, kv
+        )
+        if kv is None and self.max_context < min(asked, MIN_CONTEXT):
+            raise EngineError(
+                f"this model is too large: its weights take {weights / GB:.1f} GB, and the GPU "
+                f"should use at most {budget * 0.9 / GB:.1f} GB"
+            )
+        if kv is not None and c.blocks < c.max_blocks:
+            raise EngineError(
+                f"the KV cache fits {c.blocks * BLOCK_TOKENS} tokens but the context is "
+                f"{asked}: lower the context or raise the KV size"
+            )
+        c.max_blocks = math.ceil(self.max_context / BLOCK_TOKENS)
+        if not fits:
+            c.int8 = False
+            print(
+                f"ulmium: no room for the tables of the 8-bit prompt kernels ({tables / GB:.1f} GB), "
+                "using the 16-bit ones",
+                file=sys.stderr,
+            )
+        if self.max_context < asked:
+            print(
+                f"ulmium: memory for {self.max_context} tokens of context, not {asked}",
+                file=sys.stderr,
+            )
 
     @staticmethod
     def _check_shapes(tensors, dim, hidden, vocab, heads, kv_heads, head_dim, bits, group):

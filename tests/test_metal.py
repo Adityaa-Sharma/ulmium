@@ -1,6 +1,7 @@
 """Compares the Metal engine with a plain NumPy implementation on tiny random models."""
 
 import json
+import math
 import shutil
 import sys
 
@@ -8,7 +9,7 @@ import numpy as np
 import pytest
 
 from ulmium import engine
-from ulmium.engine import Model, inverse_frequencies
+from ulmium.engine import EngineError, Model, _library, inverse_frequencies, scratch_bytes
 from ulmium.scheduler import Request, Scheduler
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="needs Metal")
@@ -397,6 +398,34 @@ def test_unused_rows_decide_nothing(tmp_path, case):
             results.add(step(n, 100))
         assert len(results) == 1, f"{len(results)} different results for {n} tokens"
     model.close()
+
+
+def test_little_memory(tmp_path, monkeypatch, capfd):
+    """A model that nearly fills the GPU's memory loads with less, and says so."""
+    checkpoint = Checkpoint(tmp_path, *CASES["qwen3-4bit"])
+    options = {"max_context": 1024, "max_seqs": 8, "max_tokens": 64}
+    big = Model(tmp_path, **options)
+    assert big.max_context == 1024 and not capfd.readouterr().err
+    c, block = big.config, 4 * LAYERS * 2 * HEAD_DIM * 32
+    needed = scratch_bytes(c) + (tmp_path / "model.safetensors").stat().st_size
+    big.close()
+
+    def load(kv_blocks, **more):
+        library = _library()
+        budget = math.ceil((needed + kv_blocks * block) / 0.9) + 2
+        monkeypatch.setattr(library, "ulm_memory_budget", lambda: budget)
+        monkeypatch.setattr("ulmium.engine._library", lambda: library)
+        return Model(tmp_path, **options | more)
+
+    model = load(10.5)
+    assert model.max_context == 320 and not model.uses_int8
+    error = capfd.readouterr().err
+    assert "memory for 320 tokens of context, not 1024" in error
+    assert "using the 16-bit ones" in error
+    check_steps(checkpoint, model, (45, 100))
+    model.close()
+    with pytest.raises(EngineError, match="too large"):
+        load(5)
 
 
 def test_narrow_keys(tmp_path, monkeypatch):
