@@ -138,7 +138,7 @@ constexpr int kInt8Threshold = 33;
 // other steps with 16-bit products and 64 with 8-bit ones.
 constexpr int kPairs[3] = {1, 4, 64};
 // Outputs of a threadgroup of expert_in and expert_out for such a tile.
-constexpr int kInnerOuts[3] = {2, 4, 64}, kOuterOuts[3] = {8, 4, 64};
+constexpr int kInnerOuts[3] = {2, 8, 64}, kOuterOuts[3] = {8, 8, 64};
 
 // Simdgroups that share one tile of 8, 16 or 32 tokens. More of them read the weights
 // faster, until their sums no longer fit in the 32 KB of threadgroup memory.

@@ -1110,7 +1110,7 @@ kernel void expert_in(device const uchar* gate [[buffer(0)]],
                                              lane});
 }
 template [[host_name("expert_in1")]] kernel decltype(expert_in<1, 1>) expert_in<1, 1>;
-template [[host_name("expert_in4")]] kernel decltype(expert_in<4, 2>) expert_in<4, 2>;
+template [[host_name("expert_in4")]] kernel decltype(expert_in<4, 4>) expert_in<4, 4>;
 
 // The down product. y is [pair][OUT].
 template <int OUTS>
@@ -1153,7 +1153,7 @@ kernel void expert_out(device const uchar* w [[buffer(0)]],
                                              lane});
 }
 template [[host_name("expert_out1")]] kernel decltype(expert_out<1, 4>) expert_out<1, 4>;
-template [[host_name("expert_out4")]] kernel decltype(expert_out<4, 2>) expert_out<4, 2>;
+template [[host_name("expert_out4")]] kernel decltype(expert_out<4, 4>) expert_out<4, 4>;
 
 // Adds up what the experts of a token made, one thread for 4 values.
 kernel void expert_sum(device const packed_vec<T, 4>* y [[buffer(0)]],
