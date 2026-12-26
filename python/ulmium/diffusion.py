@@ -183,6 +183,13 @@ class Kernels:
         values = [constants.get(c, int(c in ONE)) for c in CONSTANTS]
         return self.gpu.pipeline(lib, name, *values)
 
+    @staticmethod
+    def _threads(linear):
+        """Threadgroups and their size, for a thread per output and group of its inputs."""
+        groups = linear.inputs // GROUP
+        size = next(n for n in range(min(groups, 512), 0, -1) if groups % n == 0)
+        return (groups // size, linear.outputs), size
+
     def load(self, checkpoint: Checkpoint, name) -> Linear:
         """Reads a matrix. What is not quantized to 8 bits yet will be, in groups of 64."""
         outputs, inputs = checkpoint.matrix(name)
@@ -199,8 +206,7 @@ class Kernels:
         l = Linear(inputs, outputs, self.gpu.memory(size), self.gpu.memory(size // 16))
         p = Program()
         pipeline = self._pipeline(self.exact, kernel, IN=inputs, OUT=outputs)
-        # One threadgroup per output, with a thread for each of its groups.
-        p.add(pipeline, [*staging, l.weights, l.table], [], (1, outputs), inputs // GROUP)
+        p.add(pipeline, [*staging, l.weights, l.table], [], *self._threads(l))
         self.gpu.run(p)
         return l
 
@@ -213,7 +219,7 @@ class Kernels:
         )
         p = Program()
         pipeline = self._pipeline(self.exact, "quantize_F32", IN=inputs, OUT=outputs)
-        p.add(pipeline, [source, l.weights, l.table], [], (1, outputs), inputs // GROUP)
+        p.add(pipeline, [source, l.weights, l.table], [], *self._threads(l))
         self.gpu.run(p)
         source.free()
         return l

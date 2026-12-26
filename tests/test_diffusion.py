@@ -5,10 +5,18 @@ import json
 import numpy as np
 import pytest
 
-from ulmium.diffusion import Checkpoint, Kernels, Unsupported
+from ulmium.diffusion import PLAIN, Checkpoint, Kernels, Unsupported, padded
+from ulmium.gpu import GpuError, Program
 
 DIM, WIDTH, HIDDEN = 256, 128, 768
 rng = np.random.default_rng(0)
+START = rng.bit_generator.state
+
+
+@pytest.fixture(autouse=True)
+def same_numbers():
+    """Every test gets the same random numbers, whichever tests ran before it."""
+    rng.bit_generator.state = START
 
 
 def bf16(a):
@@ -267,7 +275,7 @@ def test_image_decoder(kernels, tmp_path, last):
         x = run_conv("conv_out", silu(run_norm("conv_norm_out", x)))
         error = off(decoder(latents), x)
         print("error", error)
-        assert error < 0.02
+        assert error < 0.03  # the weights of convolutions have 8 bits
 
 
 def test_flux2_transformer(kernels, tmp_path):
@@ -454,3 +462,21 @@ def test_zimage_transformer(kernels, tmp_path):
         error = off(model.step(step, latents), -x)
         print("error", error)
         assert error < (0.05 if kernels.fast != kernels.exact else 0.02)
+
+
+def test_wide_matrix(kernels):
+    """A row with more groups than a threadgroup has threads, as in the connector of LTX-2.3."""
+    weights = rng.normal(size=(64, 1100 * 64)).astype(np.float32)
+    x = rng.normal(size=(3, weights.shape[1])).astype(np.float32)
+    linear, made = kernels.quantize(weights), kernels.gpu.memory(padded(3) * 64 * 4)
+    p = Program()
+    kernels.product(p, kernels.exact, linear, 3, kernels.rounded(x), made, PLAIN)
+    kernels.gpu.run(p)
+    assert off(made.array(np.float32, padded(3), 64)[:3], x @ weights.T) < 0.02
+
+
+def test_too_many_threads(kernels):
+    p, memory = Program(), kernels.gpu.memory(64)
+    p.add(kernels._pipeline(kernels.exact, "copy"), [memory, memory], [0], (1,), 5000)
+    with pytest.raises(GpuError):
+        kernels.gpu.run(p)

@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from test_diffusion import Files, kernels, layer_norm, off, rng, silu  # noqa: F401
+from test_diffusion import Files, kernels, layer_norm, off, rng, same_numbers, silu  # noqa: F401
 from ulmium import ltx, sound, video
 from ulmium.diffusion import Checkpoint, wave
 

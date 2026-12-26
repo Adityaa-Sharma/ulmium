@@ -167,6 +167,7 @@ int ulm_gpu_run(ulm_gpu* g, const int64_t* p, int64_t length, double* seconds, i
   @autoreleasepool {
     std::vector<id<MTLCommandBuffer>> all;
     id<MTLComputeCommandEncoder> e = nil;
+    bool too_large = false;
     const int64_t* end = p + length;
     const auto finish = [&] {
       if (!e) return;
@@ -197,6 +198,8 @@ int ulm_gpu_run(ulm_gpu* g, const int64_t* p, int64_t length, double* seconds, i
       }
       const int memories = (int)*p++;
       for (int i = 0; i < memories; i++) [e setThreadgroupMemoryLength:*p++ atIndex:i];
+      // Metal would skip the operation without telling anyone.
+      too_large |= p[3] > (int64_t)g->pipelines[pipeline].maxTotalThreadsPerThreadgroup;
       [e dispatchThreadgroups:MTLSizeMake(p[0], p[1], p[2])
           threadsPerThreadgroup:MTLSizeMake(p[3], 1, 1)];
       p += 4;
@@ -208,6 +211,7 @@ int ulm_gpu_run(ulm_gpu* g, const int64_t* p, int64_t length, double* seconds, i
     }
     for (id<MTLCommandBuffer> c : all)
       if (c.error) return fail("the GPU failed: " + describe(c.error));
+    if (too_large) return fail("a threadgroup has too many threads");
     return (int)all.size();
   }
 }
