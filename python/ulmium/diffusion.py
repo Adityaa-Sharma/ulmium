@@ -17,9 +17,10 @@ STRIP = 8
 # In the order of their numbers in diffusion.metal.
 CONSTANTS = (
     "IN OUT GOAL STRIDE TOKENS TO_GROUPS TO_FIRST SPLIT NORM ADDS WIDTH PAIRED NORMED CAUSAL SHARE "
-    "TAPS UP LOUD WHOLE STILL GATED REPEAT WIDER LONGER SUMMED"
+    "TAPS UP LOUD WHOLE STILL GATED REPEAT WIDER LONGER SUMMED DILATION"
 ).split()
-ONE = "SPLIT", "SHARE", "UP", "WIDER", "LONGER", "SUMMED"  # these are 1 if nobody sets them
+# These are 1 if nobody sets them, and the others 0.
+ONE = "SPLIT", "SHARE", "UP", "WIDER", "LONGER", "SUMMED", "STRIDE", "DILATION"
 HEADS, STREAM, PLAIN = 0, 1, 2  # what products are for
 LAYER, RMS = 1, 2  # norms
 

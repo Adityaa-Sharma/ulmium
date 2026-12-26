@@ -862,6 +862,162 @@ kernel void to_tokens(device const half* from [[buffer(0)]],
       *(device const float4*)(shift + first);
 }
 
+// ---------------------------------------------------------------- sound
+
+// Errors in sound are easy to hear, so these kernels round nothing to 8 bits. Sound lies so:
+//   maps     [sample][channels], in 32 bits, with channels padded to a multiple of 64
+//   codes    [group][EDGE + sample + EDGE][64], where the edges are zeros
+//   steps    [group][EDGE + sample + EDGE], only a scale
+//   weights  [outputs / 64][group][tap][64 outputs][64], in half precision
+constant int DILATION [[function_constant(25)]];  // samples between the taps
+constant constexpr int EDGE = 32;
+
+// A thread does 4 channels, and half a simdgroup a group of 64.
+kernel void round_sound(device const float* from [[buffer(0)]],
+                        device half* codes [[buffer(1)]],
+                        device float* steps [[buffer(2)]],
+                        constant int& samples [[buffer(3)]],
+                        uint2 tg [[threadgroup_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+  const int x = tg.x * 2 + lane / 16, line = samples + 2 * EDGE;
+  if (x >= line) return;
+  float4 v = 0;
+  const int sample = x - EDGE, first = lane % 16 * 4;
+  if (sample >= 0 && sample < samples)
+    v = *(device const float4*)(from + ulong(sample) * IN + tg.y * GROUP + first);
+  float top = max(max(abs(v.x), abs(v.y)), max(max(abs(v.z), abs(v.w)), 1e-30f));
+#pragma clang loop unroll(full)
+  for (int bit = 1; bit < 16; bit *= 2) top = max(top, simd_shuffle_xor(top, bit));
+  const ulong at = ulong(tg.y) * line + x;
+  *(device half4*)(codes + at * GROUP + first) = half4(v * (1024 / top));
+  if (lane % 16 == 0) steps[at] = top / 1024;
+}
+
+// With STRIDE above 1 this is a transposed convolution: each of the STRIDE output samples after
+// an input has its own part of the taps. A simdgroup makes 16 of those that have the same part.
+kernel void convolve_sound(device half* codes [[buffer(0)]],
+                           device const float* steps [[buffer(1)]],
+                           device half* weights [[buffer(2)]],
+                           device const float* bias [[buffer(3)]],
+                           device float* to [[buffer(4)]],
+                           constant int* c [[buffer(5)]],  // samples, padding of a transposed one
+                           uint3 tg [[threadgroup_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+  using X = tensor<device half, extents<int, GROUP, ROWS>, tensor_inline>;
+  using W = tensor<device half, extents<int, GROUP, 64>, tensor_inline>;
+  Product product;
+  const int x = (tg.x * SGS + sg) * ROWS, samples = c[0], line = samples + 2 * EDGE;
+  if (x >= samples) return;
+  const int part = tg.y, out = tg.z * 64;
+  const uint row = lane_row(lane), col = lane_col(lane);
+  weights += ulong(out) * (IN * TAPS);
+  float4 acc[8];
+#pragma clang loop unroll(full)
+  for (int k = 0; k < 8; k++) acc[k] = 0;
+  for (int t = 0; t < TAPS; t++) {
+    int shift = (t - TAPS / 2) * DILATION;
+    if (STRIDE > 1) {
+      if ((part + c[1] - t) % STRIDE != 0) continue;
+      shift = (part + c[1] - t) / STRIDE;
+    }
+    for (int g = 0; g < IN / GROUP; g++) {
+      const long from = long(g) * line + EDGE + x + shift;
+      // The last tile may reach beyond a group, into zeros or a part of the next that nobody uses.
+      X a(codes + from * GROUP, extents<int, GROUP, ROWS>());
+      W w(weights + long(g * TAPS + t) * 64 * GROUP, extents<int, GROUP, 64>());
+      auto y = product.template get_destination_cooperative_tensor<X, W, float>();
+      product.run(a, w, y);
+      const float step[2] = {steps[from + row], steps[from + row + 8]};
+#pragma clang loop unroll(full)
+      for (int k = 0; k < 8; k++)
+        acc[k] += float4(y[4 * k], y[4 * k + 1], y[4 * k + 2], y[4 * k + 3]) * step[k % 2];
+    }
+  }
+#pragma clang loop unroll(full)
+  for (int k = 0; k < 8; k++) {
+    const int sample = x + row + k % 2 * 8, o = out + col + k / 2 * 16;
+    if (sample >= samples) continue;
+    device float4* v = (device float4*)(to + (ulong(sample) * STRIDE + part) * OUT + o);
+    const float4 sum = acc[k] + *(device const float4*)(bias + o);
+    *v = ADDS ? *v + sum : sum;
+  }
+}
+
+// The activation function x + sin(ax)^2 / b, at twice as many samples to keep out frequencies
+// that are too high. This makes the samples, and the next kernel filters them. A thread does 4
+// channels.
+kernel void snake(device const float* from [[buffer(0)]],
+                  device const float* a [[buffer(1)]],
+                  device const float* b [[buffer(2)]],  // 1 / b
+                  device const float* filter [[buffer(3)]],
+                  device float* to [[buffer(4)]],
+                  constant int& samples [[buffer(5)]],
+                  uint tg [[threadgroup_position_in_grid]],
+                  uint tid [[thread_index_in_threadgroup]],
+                  uint threads [[threads_per_threadgroup]]) {
+  const int columns = IN / 4, first = tid % columns * 4;
+  const int x = tg * (threads / columns) + tid / columns;
+  if (x >= samples * 2) return;
+  float4 v = 0;
+  // Every other sample is 0, also where the last one would repeat.
+  for (int j = 0; j < 12; j++) {
+    const int at = x + j - 6;
+    if ((at > 0 && at % 2 == 1) || at >= samples * 2) continue;
+    v += filter[j] * *(device const float4*)(from + ulong(max(at, 0) / 2) * IN + first);
+  }
+  v *= 2;
+  const float4 s = sin(*(device const float4*)(a + first) * v);
+  *(device float4*)(to + ulong(x) * IN + first) = v + *(device const float4*)(b + first) * s * s;
+}
+
+kernel void halve(device const float* from [[buffer(0)]],
+                  device const float* filter [[buffer(1)]],
+                  device float* to [[buffer(2)]],
+                  constant int& samples [[buffer(3)]],
+                  uint tg [[threadgroup_position_in_grid]],
+                  uint tid [[thread_index_in_threadgroup]],
+                  uint threads [[threads_per_threadgroup]]) {
+  const int columns = IN / 4, first = tid % columns * 4;
+  const int x = tg * (threads / columns) + tid / columns;
+  if (x >= samples) return;
+  float4 v = 0;
+  for (int j = 0; j < 12; j++) {
+    const int at = clamp(x * 2 + j - 5, 0, samples * 2 - 1);
+    v += filter[j] * *(device const float4*)(from + ulong(at) * IN + first);
+  }
+  *(device float4*)(to + ulong(x) * IN + first) = v;
+}
+
+// to = from * scale, or that added to it.
+kernel void add_sound(device const float4* from [[buffer(0)]],
+                      device float4* to [[buffer(1)]],
+                      constant int* c [[buffer(2)]],  // values / 4, 1 / scale
+                      uint i [[thread_position_in_grid]]) {
+  if (int(i) >= c[0]) return;
+  const float4 v = from[i] / float(c[1]);
+  to[i] = ADDS ? to[i] + v : v;
+}
+
+// Puts the weights of these convolutions in order. As quantize_taps, but in half precision.
+template <typename T>
+kernel void arrange_taps(device const T* weights [[buffer(0)]],
+                         device half* tiles [[buffer(1)]],
+                         constant int* c [[buffer(2)]],
+                         uint2 p [[thread_position_in_grid]]) {
+  const int group = p.x / TAPS, tap = p.x % TAPS, out = p.y;
+  const ulong to = (ulong(out / 64) * (IN / GROUP * TAPS) + p.x) * 64 + out % 64;
+  for (int i = 0; i < GROUP; i++) {
+    const int in = group * GROUP + i;
+    const bool real = out < c[0] && in < c[1];
+    tiles[to * GROUP + i] = real ? half(weights[(ulong(out) * TAPS + tap) * c[1] + in]) : 0.0h;
+  }
+}
+template [[host_name("arrange_taps_F32")]] kernel decltype(arrange_taps<float>)
+    arrange_taps<float>;
+template [[host_name("arrange_taps_BF16")]] kernel decltype(arrange_taps<bfloat>)
+    arrange_taps<bfloat>;
+
 // ---------------------------------------------------------------- loading
 
 // Puts quantized weights of a checkpoint in the order above. One thread per output and group.

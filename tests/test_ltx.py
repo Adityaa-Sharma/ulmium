@@ -3,7 +3,7 @@
 import numpy as np
 
 from test_diffusion import Files, kernels, layer_norm, off, rng, silu  # noqa: F401
-from ulmium import ltx, video
+from ulmium import ltx, sound, video
 from ulmium.diffusion import Checkpoint, wave
 
 VIDEO, AUDIO, HEADS = 4096, 2048, 32
@@ -349,3 +349,95 @@ def test_audio_decoder(kernels, tmp_path):  # noqa: F811
     got = video.AudioDecoder(kernels, Checkpoint(tmp_path))(latents)
     print(off(got, want), got.shape)
     assert got.shape == want.shape == (17, 64, 2) and off(got, want) < 0.03
+
+
+class Sounds(Files):
+    def convolution(self, name, outputs, taps, inputs, bias=True):
+        w = rng.normal(size=(outputs, taps, inputs)) / (taps * inputs) ** 0.5
+        self.vector(name + ".weight", w)
+        if bias:
+            self.vector(name + ".bias", 0.1 * rng.normal(size=outputs))
+
+    def activation(self, at, channels):
+        self.vector(at + ".act.alpha", 0.3 * rng.normal(size=channels))
+        self.vector(at + ".act.beta", 0.3 * rng.normal(size=channels))
+        for x in ("upsample.filter", "downsample.lowpass.filter"):
+            self.vector(f"{at}.{x}", rng.uniform(0, 1 / 6, (1, 12, 1)))
+
+    def generator(self, root, channels, rates, sizes):
+        self.convolution(root + "conv_pre", channels, 7, 128)
+        for i, taps in enumerate(sizes):
+            self.convolution(f"{root}ups.{i}", channels // 2, taps, channels)
+            channels //= 2
+            for j, size in enumerate((3, 7, 11)):
+                at = f"{root}resblocks.{i * 3 + j}."
+                for n in "12":
+                    for d in range(3):
+                        self.convolution(f"{at}convs{n}.{d}", channels, size, channels)
+                        self.activation(f"{at}acts{n}.{d}", channels)
+        self.activation(root + "act_post", channels)
+        self.convolution(root + "conv_post", 2, 7, channels, bias=False)
+
+
+def run_generator(real, root, x, rates):
+    """x is [time][channels]."""
+
+    def convolution(name, x, dilation=1):
+        w, b = real[name + ".weight"], real.get(name + ".bias", 0)
+        reach = w.shape[1] // 2 * dilation
+        x = np.pad(x, ((reach, reach), (0, 0)))
+        views = np.lib.stride_tricks.sliding_window_view(x, 2 * reach + 1, 0)[..., ::dilation]
+        return np.einsum("tik,oki->to", views, w, optimize=True) + b
+
+    def transposed(name, x, rate):
+        w = real[name + ".weight"]
+        y = np.zeros(((len(x) - 1) * rate + w.shape[1], len(w)))
+        for i, row in enumerate(x):
+            y[i * rate : i * rate + w.shape[1]] += np.einsum("i,oki->ko", row, w)
+        cut = (w.shape[1] - rate) // 2
+        return y[cut : cut + len(x) * rate] + real[name + ".bias"]
+
+    def activation(at, x):
+        up, down = (
+            real[f"{at}.{n}"].reshape(-1) for n in ("upsample.filter", "downsample.lowpass.filter")
+        )
+        y = np.zeros((2 * len(x), x.shape[1]))
+        y[::2] = x
+        y = np.pad(y, ((6, 5), (0, 0)), "edge")
+        y = 2 * np.lib.stride_tricks.sliding_window_view(y, 12, 0) @ up
+        a, b = np.exp(real[at + ".act.alpha"]), np.exp(real[at + ".act.beta"])
+        y = y + np.sin(a * y) ** 2 / (b + 1e-9)
+        y = np.pad(y, ((5, 6), (0, 0)), "edge")
+        return np.lib.stride_tricks.sliding_window_view(y, 12, 0)[::2] @ down
+
+    x = convolution(root + "conv_pre", x)
+    for i, rate in enumerate(rates):
+        x = transposed(f"{root}ups.{i}", x, rate)
+        total = 0
+        for j in range(3):
+            y, at = x, f"{root}resblocks.{i * 3 + j}."
+            for d, dilation in enumerate((1, 3, 5)):
+                z = convolution(f"{at}convs1.{d}", activation(f"{at}acts1.{d}", y), dilation)
+                y = y + convolution(f"{at}convs2.{d}", activation(f"{at}acts2.{d}", z))
+            total = total + y / 3
+        x = total
+    return convolution(root + "conv_post", activation(root + "act_post", x))
+
+
+def test_generator(kernels, tmp_path):  # noqa: F811
+    f, rates = Sounds(), (5, 2, 6)
+    f.generator("", 192, rates, (11, 4, 12))
+    f.write(tmp_path / "sound.safetensors")
+    x = rng.normal(size=(23, 128)).astype(np.float32)
+    want = run_generator(f.real, "", x, rates)
+    got = sound.Generator(kernels, Checkpoint(tmp_path), "", rates)(x)
+    print(off(got, want), got.shape)
+    assert got.shape == want.shape and off(got, want) < 0.003
+
+
+def test_three_times():
+    t = np.arange(400) / 16000
+    x = np.stack([np.sin(2 * np.pi * hz * t) for hz in (440, 3000)])
+    y = sound.three_times(x)
+    want = np.stack([np.sin(2 * np.pi * hz * np.arange(1200) / 48000) for hz in (440, 3000)])
+    assert y.shape == want.shape and off(y[:, 60:-60], want[:, 60:-60]) < 0.01
