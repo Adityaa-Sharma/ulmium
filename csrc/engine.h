@@ -6,8 +6,21 @@
 extern "C" {
 #endif
 
+#define ULM_KINDS 2
+
+// The attention of some layers of a model.
 typedef struct {
-  int32_t vocab, dim, hidden, layers, heads, kv_heads, head_dim;
+  int32_t kv_heads, head_dim;
+  int32_t window;         // tokens that a token attends to, itself included, or 0 for all
+  int32_t shared_values;  // the keys, before their norm and rotation, are also the values
+} ulm_attention;
+
+typedef struct {
+  ulm_attention attention[ULM_KINDS];
+  int32_t kinds;       // how many of these the model has
+  int32_t value_norm;  // values go through an RMS norm without weights
+  int32_t scaled;      // attention scores are divided by the square root of head_dim
+  int32_t vocab, dim, hidden, layers, heads;
   int32_t bits, group, qk_norm, bfloat;
   int32_t block_tokens;  // tokens per KV block
   int32_t blocks;        // KV blocks in the pool
@@ -32,7 +45,10 @@ typedef struct ulm_engine ulm_engine;
 // failure on this thread.
 const char* ulm_error(void);
 
-ulm_engine* ulm_create(const ulm_config* config, const char* kernel_source, const float* inv_freq);
+// layer_kinds has the index of each layer's attention, and inv_freq the head_dim / 2 rotary
+// frequencies of every kind, one after the other.
+ulm_engine* ulm_create(const ulm_config* config, const char* kernel_source,
+                       const int32_t* layer_kinds, const float* inv_freq);
 void ulm_destroy(ulm_engine* e);
 
 // Maps a safetensors file whose tensor data starts at data_start. Returns its

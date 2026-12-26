@@ -15,14 +15,22 @@ MIN_CONTEXT = 256  # with less than this, a model does not load on its own
 GB = 2**30
 
 
+class Attention(C.Structure):
+    _fields_ = [(name, C.c_int32) for name in "kv_heads head_dim window shared_values".split()]
+
+
 class Config(C.Structure):
-    _fields_ = [
-        (name, C.c_int32)
-        for name in (
-            "vocab dim hidden layers heads kv_heads head_dim bits group qk_norm bfloat "
-            "block_tokens blocks max_blocks max_tokens max_outputs tensor int8 experts chosen"
-        ).split()
-    ] + [("eps", C.c_float)]
+    _fields_ = (
+        [("attention", Attention * 2)]
+        + [
+            (name, C.c_int32)
+            for name in (
+                "kinds value_norm scaled vocab dim hidden layers heads bits group qk_norm bfloat "
+                "block_tokens blocks max_blocks max_tokens max_outputs tensor int8 experts chosen"
+            ).split()
+        ]
+        + [("eps", C.c_float)]
+    )
 
 
 class EngineError(RuntimeError):
@@ -37,7 +45,7 @@ def _library():
     p, i, s = C.c_void_p, C.c_int, C.c_char_p
     for name, result, args in [
         ("ulm_error", s, []),
-        ("ulm_create", p, [C.POINTER(Config), s, p]),
+        ("ulm_create", p, [C.POINTER(Config), s, p, p]),
         ("ulm_destroy", None, [p]),
         ("ulm_add_file", i, [p, s, C.c_uint64]),
         ("ulm_set_tensor", i, [p, s, i, C.c_uint64]),
@@ -58,9 +66,43 @@ def _library():
     return lib
 
 
-def inverse_frequencies(cfg: dict, head_dim: int) -> np.ndarray:
+def attention_kinds(cfg: dict) -> tuple[list[str], list[Attention], list[int]]:
+    """Returns the names of a model's kinds of attention, their sizes, and each layer's kind."""
+    heads = cfg["num_attention_heads"]
+    layers = cfg.get("layer_types") or ["full_attention"] * cfg["num_hidden_layers"]
+    if len(layers) != cfg["num_hidden_layers"]:
+        raise EngineError(f"{len(layers)} layer types for {cfg['num_hidden_layers']} layers")
+    names, kinds = list(dict.fromkeys(layers)), []
+    for name in names:
+        kv_heads = cfg.get("num_key_value_heads") or heads
+        head_dim = cfg.get("head_dim") or cfg["hidden_size"] // heads
+        window, shared = 0, False
+        if name == "full_attention":
+            kv_heads = cfg.get("num_global_key_value_heads") or kv_heads
+            head_dim = cfg.get("global_head_dim") or head_dim
+            shared = bool(cfg.get("attention_k_eq_v"))
+        elif name == "sliding_attention":
+            window = cfg.get("sliding_window") or 0
+            if window < 1:
+                raise EngineError("sliding_attention layers need a sliding_window")
+        else:
+            raise EngineError(f"unsupported layer type: {name}")
+        if head_dim % 32 or heads % kv_heads:
+            raise EngineError(
+                f"{heads} heads of {head_dim} with {kv_heads} KV heads are not supported: the "
+                "size must be a multiple of 32, and the heads one of the KV heads"
+            )
+        kinds.append(Attention(kv_heads, head_dim, window, shared))
+    return names, kinds, [names.index(name) for name in layers]
+
+
+def inverse_frequencies(cfg: dict, head_dim: int, layer_type: str = "") -> np.ndarray:
     rope = cfg.get("rope_scaling") or cfg.get("rope_parameters") or {}
-    theta = cfg.get("rope_theta") or rope.get("rope_theta") or 10000.0
+    if layer_type in rope:  # every kind of attention has its own
+        rope = rope[layer_type]
+        theta = rope.get("rope_theta") or 10000.0
+    else:
+        theta = cfg.get("rope_theta") or rope.get("rope_theta") or 10000.0
     freq = 1.0 / theta ** (np.arange(0, head_dim, 2, dtype=np.float64) / head_dim)
     kind = rope.get("rope_type") or rope.get("type") or "default"
     if kind == "llama3":
@@ -71,6 +113,9 @@ def inverse_frequencies(cfg: dict, head_dim: int) -> np.ndarray:
         freq = (1 - blend) * freq / rope["factor"] + blend * freq
     elif kind == "linear":
         freq = freq / rope["factor"]
+    elif kind == "proportional":  # only the first elements of a head are rotated
+        freq = freq / rope.get("factor", 1.0)
+        freq[int(rope.get("partial_rotary_factor", 1.0) * head_dim) // 2 :] = 0
     elif kind != "default":
         raise EngineError(f"unsupported rope scaling: {kind}")
     return freq.astype(np.float32)
@@ -79,7 +124,9 @@ def inverse_frequencies(cfg: dict, head_dim: int) -> np.ndarray:
 def scratch_bytes(c: Config) -> int:
     """How much the engine allocates besides the weights, their tables and the KV cache."""
     rows, outputs = c.max_tokens + 64, c.max_outputs + 32  # both are rounded up
-    q, kv = c.heads * c.head_dim, c.kv_heads * c.head_dim
+    kinds = c.attention[: c.kinds]
+    q = c.heads * max(a.head_dim for a in kinds)
+    kv = max(a.kv_heads * a.head_dim for a in kinds)
     widest = max(c.dim, c.hidden, q)
     half = 3 * c.dim + 3 * q + 2 * kv + MAX_IN_FLIGHT * c.dim
     rounding = widest + 12 * widest // c.group
@@ -161,8 +208,8 @@ class Model:
             raise EngineError("mixed quantization is not supported yet")
 
         heads = cfg["num_attention_heads"]
-        kv_heads = cfg.get("num_key_value_heads") or heads
-        head_dim = cfg.get("head_dim") or cfg["hidden_size"] // heads
+        names, kinds, layer_kinds = attention_kinds(cfg)
+        gemma = "attention_k_eq_v" in cfg  # nobody else has it
         dim, hidden, vocab = cfg["hidden_size"], cfg["intermediate_size"], cfg["vocab_size"]
         experts = chosen = 0
         if kind == "qwen3_moe":
@@ -177,7 +224,6 @@ class Model:
         for name, size, by in [
             ("hidden_size", dim, 64),
             ("moe_intermediate_size" if experts else "intermediate_size", hidden, 64),
-            ("head_dim", head_dim, 32),
             ("num_experts", experts, 8),
         ]:
             if size % by:
@@ -199,22 +245,23 @@ class Model:
         types |= {v["dtype"] for k, v in tensors.items() if "norm" in k}
         if types not in ({"BF16"}, {"F16"}):
             raise EngineError(f"unsupported scale types {sorted(types)}")
-        self._check_shapes(
-            tensors, dim, hidden, vocab, heads, kv_heads, head_dim, experts, bits, group
-        )
+        attention = [kinds[i] for i in layer_kinds]
+        self._check_shapes(tensors, dim, hidden, vocab, heads, attention, experts, bits, group)
 
         lib = self._lib = _library()
         self.max_context = min(max_context, cfg.get("max_position_embeddings") or max_context)
-        block_bytes = 4 * cfg["num_hidden_layers"] * kv_heads * head_dim * BLOCK_TOKENS
+        block_bytes = 4 * BLOCK_TOKENS * sum(a.kv_heads * a.head_dim for a in attention)
         self.bfloat = types == {"BF16"}
         self.config = Config(
+            attention=(Attention * 2)(*kinds),
+            kinds=len(kinds),
+            value_norm=gemma,
+            scaled=not gemma,
             vocab=vocab,
             dim=dim,
             hidden=hidden,
             layers=cfg["num_hidden_layers"],
             heads=heads,
-            kv_heads=kv_heads,
-            head_dim=head_dim,
             bits=bits,
             group=group,
             qk_norm=kind != "llama",
@@ -242,8 +289,15 @@ class Model:
             )
         self._plan(weights, tables, block_bytes, max_seqs, kv_gb)
         source = (HERE / "kernels.metal").read_bytes()
-        freq = inverse_frequencies(cfg, head_dim)
-        self._handle = lib.ulm_create(C.byref(self.config), source, freq.ctypes.data)
+        freq = np.concatenate(
+            [inverse_frequencies(cfg, a.head_dim, name) for name, a in zip(names, kinds)]
+        )
+        self._handle = lib.ulm_create(
+            C.byref(self.config),
+            source,
+            (C.c_int32 * len(layer_kinds))(*layer_kinds),
+            freq.ctypes.data,
+        )
         if not self._handle:
             raise EngineError(lib.ulm_error().decode())
         for file, (header, start) in zip(files, headers):
@@ -294,15 +348,11 @@ class Model:
             )
 
     @staticmethod
-    def _check_shapes(tensors, dim, hidden, vocab, heads, kv_heads, head_dim, experts, bits, group):
+    def _check_shapes(tensors, dim, hidden, vocab, heads, attention, experts, bits, group):
         # The GPU does not check bounds, so a wrong shape must be caught here.
         sizes = {
             "embed_tokens": (vocab, dim),
             "lm_head": (vocab, dim),
-            "q_proj": (heads * head_dim, dim),
-            "k_proj": (kv_heads * head_dim, dim),
-            "v_proj": (kv_heads * head_dim, dim),
-            "o_proj": (dim, heads * head_dim),
             "gate": (experts, dim),
             "gate_proj": (hidden, dim),
             "up_proj": (hidden, dim),
@@ -310,6 +360,11 @@ class Model:
         }
         for name, info in tensors.items():
             parts = name.split(".")
+            if parts[-3:-2] == ["self_attn"] and int(parts[2]) < len(attention):
+                a = attention[int(parts[2])]
+                q, kv = heads * a.head_dim, a.kv_heads * a.head_dim
+                sizes |= {"q_proj": (q, dim), "k_proj": (kv, dim), "v_proj": (kv, dim)}
+                sizes["o_proj"] = (dim, q)
             if len(parts) < 2 or parts[-2] not in sizes:
                 continue
             out, width = sizes[parts[-2]]

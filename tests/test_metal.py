@@ -51,24 +51,30 @@ class Checkpoint:
         hidden=HIDDEN,
         experts=0,
         chosen=0,
+        attention=None,
+        gemma=False,
     ):
+        """attention has KV heads, head size, window and whether the keys are also the values
+        for each layer. Layers without a window share all of these, and so do the others."""
         self.rng = np.random.default_rng(bits)
         self.qk_norm, self.bits, self.group, self.kind = qk_norm, bits, group, kind
         self.heads, self.kv_heads = heads, kv_heads
-        self.experts, self.chosen = experts, chosen
+        self.experts, self.chosen, self.gemma = experts, chosen, gemma
+        self.attention = attention or [(kv_heads, HEAD_DIM, 0, False)] * LAYERS
         self.w, self.raw, self.middle = {}, {}, {}
         self.linear("model.embed_tokens", vocab, DIM, 1.0)
         if not tied:
             self.linear("lm_head", vocab, DIM, 1.0)
         self.vector("model.norm", DIM)
-        for i in range(LAYERS):
+        for i, (keys, head_dim, _, shared) in enumerate(self.attention):
             p = f"model.layers.{i}."
             self.vector(p + "input_layernorm", DIM)
             self.vector(p + "post_attention_layernorm", DIM)
-            self.linear(p + "self_attn.q_proj", heads * HEAD_DIM, DIM)
-            self.linear(p + "self_attn.k_proj", kv_heads * HEAD_DIM, DIM)
-            self.linear(p + "self_attn.v_proj", kv_heads * HEAD_DIM, DIM)
-            self.linear(p + "self_attn.o_proj", DIM, heads * HEAD_DIM)
+            self.linear(p + "self_attn.q_proj", heads * head_dim, DIM)
+            self.linear(p + "self_attn.k_proj", keys * head_dim, DIM)
+            if not shared:
+                self.linear(p + "self_attn.v_proj", keys * head_dim, DIM)
+            self.linear(p + "self_attn.o_proj", DIM, heads * head_dim)
             mlp, count, gain = p + "mlp.", (), None
             if experts:
                 # With scores this far apart, a token's last experts get almost no weight.
@@ -79,8 +85,8 @@ class Checkpoint:
             self.linear(mlp + "up_proj", hidden, DIM, count=count)
             self.linear(mlp + "down_proj", DIM, hidden, gain, count)
             if qk_norm:
-                self.vector(p + "self_attn.q_norm", HEAD_DIM, sharpness)
-                self.vector(p + "self_attn.k_norm", HEAD_DIM)
+                self.vector(p + "self_attn.q_norm", head_dim, sharpness)
+                self.vector(p + "self_attn.k_norm", head_dim)
         self.cfg = {
             "model_type": "qwen3" if qk_norm else "llama",
             "hidden_size": DIM,
@@ -106,6 +112,28 @@ class Checkpoint:
                 "norm_topk_prob": True,
                 "decoder_sparse_step": 1,
                 "mlp_only_layers": [],
+            }
+        if attention:
+            self.cfg["layer_types"] = [
+                "sliding_attention" if window else "full_attention" for _, _, window, _ in attention
+            ]
+            for keys, head_dim, window, shared in attention:
+                if window:
+                    self.cfg |= {"num_key_value_heads": keys, "head_dim": head_dim}
+                    self.cfg["sliding_window"] = window
+                else:
+                    self.cfg |= {"num_global_key_value_heads": keys, "global_head_dim": head_dim}
+                    if gemma:
+                        self.cfg["attention_k_eq_v"] = shared
+        if gemma:
+            del self.cfg["rope_theta"]
+            self.cfg["rope_parameters"] = {
+                "sliding_attention": {"rope_type": "default", "rope_theta": 1e4},
+                "full_attention": {
+                    "rope_type": "proportional",
+                    "rope_theta": 1e6,
+                    "partial_rotary_factor": 0.25,
+                },
             }
         (path / "config.json").write_text(json.dumps(self.cfg))
         self.save(path / "model.safetensors")
@@ -161,16 +189,21 @@ class Checkpoint:
 
     def hidden(self, tokens, rounded=None):
         """rounded marks the tokens whose activations the engine rounds to 8 bits."""
-        w, n, heads, kv_heads = self.w, len(tokens), self.heads, self.kv_heads
+        w, n, heads = self.w, len(tokens), self.heads
 
         def norm(x, weight):
             return x / np.sqrt((x**2).mean(-1, keepdims=True) + 1e-6) * weight
 
-        angle = np.arange(n)[:, None] * inverse_frequencies(self.cfg, HEAD_DIM)
-        cos, sin = np.cos(angle)[:, None], np.sin(angle)[:, None]
-
-        def rope(x):
-            a, b = x[..., : HEAD_DIM // 2], x[..., HEAD_DIM // 2 :]
+        def rope(x, window):
+            half = x.shape[-1] // 2
+            if self.gemma:
+                freq = (1e4 if window else 1e6) ** (-np.arange(half) / half)
+                freq[half if window else half // 4 :] = 0
+            else:
+                freq = inverse_frequencies(self.cfg, 2 * half)
+            angle = np.arange(n)[:, None] * freq
+            cos, sin = np.cos(angle)[:, None], np.sin(angle)[:, None]
+            a, b = x[..., :half], x[..., half:]
             return np.concatenate([a * cos - b * sin, a * sin + b * cos], -1)
 
         def linear(x, name, rows=slice(None), expert=...):
@@ -179,19 +212,24 @@ class Checkpoint:
             return x @ w[name][expert].T
 
         h = w["model.embed_tokens"][tokens]
-        for i in range(LAYERS):
+        for i, (kv_heads, head_dim, window, shared) in enumerate(self.attention):
             p = f"model.layers.{i}."
             x = norm(h, w[p + "input_layernorm"])
-            q = linear(x, p + "self_attn.q_proj").reshape(n, heads, HEAD_DIM)
-            k = linear(x, p + "self_attn.k_proj").reshape(n, kv_heads, HEAD_DIM)
-            v = linear(x, p + "self_attn.v_proj").reshape(n, kv_heads, HEAD_DIM)
+            q = linear(x, p + "self_attn.q_proj").reshape(n, heads, head_dim)
+            k = linear(x, p + "self_attn.k_proj").reshape(n, kv_heads, head_dim)
+            v = k
+            if not shared:
+                v = linear(x, p + "self_attn.v_proj").reshape(n, kv_heads, head_dim)
+            if self.gemma:
+                v = norm(v, 1)
             if self.qk_norm:
                 q = norm(q, w[p + "self_attn.q_norm"])
                 k = norm(k, w[p + "self_attn.k_norm"])
-            q, k = rope(q), rope(k)
+            q, k = rope(q, window), rope(k, window)
             k, v = (np.repeat(a, heads // kv_heads, axis=1) for a in (k, v))
-            score = np.einsum("ihd,jhd->hij", q, k) / np.sqrt(HEAD_DIM)
-            score[:, np.triu(np.ones((n, n), bool), 1)] = -np.inf
+            score = np.einsum("ihd,jhd->hij", q, k) / (1 if self.gemma else np.sqrt(head_dim))
+            behind = np.arange(n)[:, None] - np.arange(n)
+            score[:, (behind < 0) | (behind >= (window or n))] = -np.inf
             score = np.exp(score - score.max(-1, keepdims=True))
             score /= score.sum(-1, keepdims=True)
             a = np.einsum("hij,jhd->ihd", score, v).reshape(n, -1)
@@ -245,6 +283,32 @@ CASES = {
     "mixture-4bit": (4, True, "BF16", False, 64, 4, 2, 1.0, VOCAB, 192, 16, 8),
     "mixture-128-experts": (4, True, "F16", False, 64, 4, 2, 1.0, VOCAB, 128, 128, 8),
     "mixture-8bit": (8, True, "F16", False, 64, 4, 2, 1.0, VOCAB, 192, 16, 4),
+}
+
+
+def two_kinds(attention, gemma=False, heads=4, sharpness=1.0, kind="BF16"):
+    plain = (4, True, kind, True, 64, heads, 2, sharpness, VOCAB, HIDDEN, 0, 0)
+    return (*plain, attention, gemma)
+
+
+# Windows shorter than a KV block of 32, of one more, and longer than every prompt, next to
+# layers without one. Then the attention of Gemma 4, whose heads of 256 and 512 elements take
+# several simdgroups. Its scores are not scaled down, so its queries are smaller here. Most
+# are in half, as bfloat rounds too coarsely where these random weights nearly cancel out.
+CASES |= {
+    "window-7": two_kinds([(2, 64, 7, False), (2, 64, 0, False)]),
+    "window-33": two_kinds([(2, 64, 0, False), (1, 128, 33, False)]),
+    "window-32-4-heads": two_kinds([(1, 128, 32, False)] * 2),
+    "window-1": two_kinds([(4, 64, 1, False), (2, 128, 0, False)]),
+    "window-300": two_kinds([(2, 128, 300, False), (2, 64, 0, False)]),
+    "heads-256": two_kinds([(4, 256, 0, False)] * 2),
+    "heads-512": two_kinds([(1, 512, 0, False)] * 2),
+    "gemma-window-20": two_kinds([(2, 256, 20, False), (1, 512, 0, True)], True, 4, 0.1, "F16"),
+    "gemma-window-33": two_kinds([(4, 256, 33, False), (2, 512, 0, True)], True, sharpness=0.1),
+    "gemma-window-300": two_kinds([(2, 256, 300, False), (2, 512, 0, True)], True, 4, 0.1, "F16"),
+    "gemma-window-40-sharp": two_kinds(
+        [(2, 256, 40, False), (2, 512, 0, True)], True, 8, 0.5, "F16"
+    ),
 }
 
 
@@ -441,7 +505,7 @@ def test_unaligned_file(tmp_path, case, offset):
     model.close()
 
 
-@pytest.mark.parametrize("case", ["qwen3-sharp-f16"])
+@pytest.mark.parametrize("case", ["qwen3-sharp-f16", "gemma-window-40-sharp"])
 def test_unused_rows_decide_nothing(tmp_path, case):
     """The prompt kernel's tiles have 16 rows. Those past the last token hold what an earlier
     step left, and the same step must give the same bits whatever that is."""
