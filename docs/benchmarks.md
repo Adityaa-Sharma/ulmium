@@ -5,7 +5,7 @@ of memory and macOS 27.3. It was on AC power with low power mode off.
 
 | Engine | Version |
 |---|---|
-| Ulmium | commit `5ad7fcd` for text with Qwen3-0.6B and 4B |
+| Ulmium | commit `e0bce11` for text with Qwen3-0.6B and 4B, `6de4bc0` for Gemma 4, Qwen3.6 and Qwen3.8 |
 | mlx-lm | 0.32.2, with MLX 0.33.0 |
 | vLLM | 0.35.0, with vllm-metal 0.35.0 and MLX 0.32.5 |
 | llama.cpp | b13712, the official macOS arm64 release |
@@ -13,7 +13,7 @@ of memory and macOS 27.3. It was on AC power with low power mode off.
 
 Except for vLLM and the larger models, every number is the median of three rounds, and the chip rested before each
 engine's turn. Ulmium's text numbers were measured last. The mlx-lm, llama.cpp and TEI numbers
-and Ulmium's embedding numbers (commit `6a68c52`) come from earlier sessions with the same
+and Ulmium's embedding numbers (commit `9f6179e`) come from earlier sessions with the same
 settings and rests. **Bold** marks the best in a row.
 
 ## Text generation
@@ -84,24 +84,79 @@ above. Each cell lists **Ulmium / vLLM**.
 
 ## Larger models
 
-Qwen3-30B-A3B is a mixture of experts. Total seconds for the whole batch, 4-bit weights and 128
-generated tokens per request, measured on 26 December 2026:
+Total seconds for the whole batch, lower is better, with 4-bit weights and 128 generated tokens
+per request. Measured on 26 December 2026. **These are single runs**, with the chip rested before
+each one, so gaps of a few percent mean little.
 
-| Requests | Prompt | Ulmium | mlx-lm | mlx-lm, 8-bit prompts | llama.cpp |
-|---|---|---|---|---|---|
-| 1 | 128 | **1.73** | 2.13 | 1.88 | 2.06 |
-| 1 | 1024 | **2.04** | 2.45 | 2.43 | 2.67 |
-| 8 | 128 | **6.04** | 6.86 | 6.77 | 6.10 |
-| 8 | 1024 | **7.44** | 11.45 | 11.22 | 11.87 |
-| 16 | 128 | **8.97** | 11.09 | 10.95 | 10.81 |
-| 16 | 1024 | **13.97** | 19.86 | 20.25 | 22.74 |
+| Model | Requests | Prompt | Ulmium | mlx-lm | mlx-lm, 8-bit prompts | llama.cpp |
+|---|---|---|---|---|---|---|
+| Gemma 4 26B-A4B | 1 | 128 | **2.09** | 2.25 | 2.26 | 2.44 |
+| | 1 | 1024 | **2.53** | 2.99 | 2.94 | 3.21 |
+| | 8 | 128 | **5.11** | 6.13 | 6.06 | 6.42 |
+| | 8 | 1024 | **8.92** | 11.27 | 10.99 | 12.98 |
+| | 16 | 128 | **7.95** | 9.97 | 9.70 | 11.69 |
+| | 16 | 1024 | **15.71** | 20.66 | 20.56 | 25.39 |
+| Qwen3.6-35B-A3B | 1 | 128 | **1.85** | 2.05 | 2.05 | 2.85 |
+| | 1 | 1024 | **2.02** | 2.41 | 2.37 | 3.45 |
+| | 8 | 128 | **5.66** | 5.91 | 6.25 | 7.22 |
+| | 8 | 1024 | **8.44** | 10.15 | 9.94 | 13.22 |
+| | 16 | 128 | **9.08** | 9.97 | 9.85 | 12.35 |
+| | 16 | 1024 | **14.37** | 17.89 | 17.67 | 24.10 |
+| Qwen3.8-27B | 1 | 128 | **13.19** | 13.46 | 13.41 | 14.31 |
+| | 1 | 1024 | **14.82** | 16.29 | 15.40 | 17.89 |
+| | 8 | 128 | **17.82** | 20.89 | 20.12 | 23.11 |
+| | 8 | 1024 | **30.74** | 55.42 | 43.89 | 54.18 |
+| | 16 | 128 | **22.05** | 28.14 | 25.88 | 39.82 |
+| | 16 | 1024 | **51.58** | 88.95 \* | 69.19 \* | 99.37 |
+| Qwen3-30B-A3B | 1 | 128 | **1.73** | 2.13 | 1.88 | 2.06 |
+| | 1 | 1024 | **2.04** | 2.45 | 2.43 | 2.67 |
+| | 8 | 128 | **6.04** | 6.86 | 6.77 | 6.10 |
+| | 8 | 1024 | **7.44** | 11.45 | 11.22 | 11.87 |
+| | 16 | 128 | **8.97** | 11.09 | 10.95 | 10.81 |
+| | 16 | 1024 | **13.97** | 19.86 | 20.25 | 22.74 |
 
-- **These are single runs**, with the chip rested before each one, so small gaps mean little.
-  Eight requests with 128 tokens are a tie with llama.cpp, which generates faster there: 190
-  against 177 tokens per second.
-- The text of a prompt decides how many different experts a step needs, and each engine's own
-  benchmark makes its prompts. That makes this comparison less exact than the others.
-- Perplexity on 8,176 tokens of English text was 4.896 with Ulmium and 4.895 with MLX.
+\* mlx-lm ran out of GPU memory here with its default settings, so these two runs used
+`--prefill-step-size 512`.
+
+The first three models in tokens per second, as prompt reading / generation:
+
+| Model | Requests | Prompt | Ulmium | mlx-lm | mlx-lm, 8-bit prompts | llama.cpp |
+|---|---|---|---|---|---|---|
+| Gemma 4 26B-A4B | 1 | 128 | 1539 / 63 | 915 / 61 | 960 / 60 | 920 / 56 |
+| | 1 | 1024 | 3003 / 58 | 1650 / 54 | 1724 / 55 | 1389 / 52 |
+| | 8 | 128 | 3343 / 211 | 1792 / 184 | 1881 / 185 | 1434 / 180 |
+| | 8 | 1024 | 2663 / 164 | 1847 / 150 | 1958 / 150 | 1408 / 143 |
+| | 16 | 128 | 2866 / 276 | 1778 / 232 | 1881 / 238 | 1436 / 200 |
+| | 16 | 1024 | 2487 / 196 | 1800 / 177 | 1869 / 174 | 1388 / 151 |
+| Qwen3.6-35B-A3B | 1 | 128 | 1240 / 73 | 476 / 72 | 488 / 72 | 409 / 51 |
+| | 1 | 1024 | 3057 / 75 | 1770 / 70 | 1842 / 71 | 1123 / 50 |
+| | 8 | 128 | 3062 / 191 | 1613 / 194 | 1677 / 182 | 1104 / 163 |
+| | 8 | 1024 | 2404 / 190 | 1838 / 180 | 1931 / 180 | 1204 / 159 |
+| | 16 | 128 | 2491 / 242 | 1612 / 235 | 1684 / 237 | 1148 / 194 |
+| | 16 | 1024 | 2323 / 245 | 1837 / 228 | 1928 / 223 | 1237 / 189 |
+| Qwen3.8-27B | 1 | 128 | 541 / 9.8 | 236 / 9.9 | 274 / 9.9 | 209 / 9.3 |
+| | 1 | 1024 | 586 / 9.7 | 312 / 9.9 | 430 / 9.8 | 250 / 9.3 |
+| | 8 | 128 | 593 / 63 | 307 / 58 | 426 / 58 | 246 / 54 |
+| | 8 | 1024 | 571 / 59 | 223 / 55 | 332 / 53 | 241 / 51 |
+| | 16 | 128 | 560 / 109 | 285 / 98 | 427 / 97 | 249 / 65 |
+| | 16 | 1024 | 514 / 91 | 245 / 93 \* | 349 / 92 \* | 245 / 63 |
+
+- **Close calls.** mlx-lm generates slightly faster in four rows: Qwen3.8-27B with one request
+  and with 16 long prompts, and Qwen3.6-35B-A3B with eight short ones. Ulmium's totals there
+  come from reading prompts faster. Qwen3.8-27B with one short prompt (2%) and Qwen3.6-35B-A3B
+  with eight (4%) are too close to call from one run. Qwen3-30B-A3B with eight short prompts is
+  a tie with llama.cpp, which generates faster there: 190 against 177 tokens per second.
+- **Prompts.** All but Qwen3.8-27B are mixtures of experts. The text of a prompt decides how
+  many different experts a step needs, and each engine's own benchmark makes its prompts. That
+  makes this comparison less exact than the others.
+- **Memory.** Ulmium reserves its KV cache when it starts, so it takes the same amount for one
+  request as for many: 20.6 GB for Gemma 4, 24.0 for Qwen3.6-35B-A3B and 22.4 for Qwen3.8-27B.
+  mlx-lm took 15.4 to 27.1 GB, depending on the row. These models are close to the limit of
+  32 GB. In most rows of Qwen3.6-35B-A3B macOS swapped 0.4 to 2.0 GB while Ulmium ran, and up to
+  1.2 GB in one row of Gemma 4 while mlx-lm ran.
+- **Quality.** Perplexity on 8,176 tokens of English text, Ulmium against MLX: 4.896 and 4.895
+  for Qwen3-30B-A3B, 3.135 and 3.141 for Qwen3.6-35B-A3B, 3.626 and 3.622 for Qwen3.8-27B. For
+  Gemma 4 on text in its chat format it was 7.29 and 7.33.
 
 With Qwen3-14B and 16 requests of 1024 prompt tokens, Ulmium took 25.6 and 25.4 seconds in two
 runs. In one run each, mlx-lm took 39.2 in its best mode, and llama.cpp 53.0.
@@ -168,11 +223,15 @@ separate sweep, on texts that were not used for the results.
 - **Models.** Ulmium and mlx-lm used the same files, `mlx-community/Qwen3-0.6B-4bit` and
   `Qwen3-4B-4bit`. llama.cpp used Q4_0 files from `unsloth/Qwen3-0.6B-GGUF` and
   `unsloth/Qwen3-4B-GGUF`. Both formats take about 4.5 bits per weight.
+- **Larger models.** Ulmium and mlx-lm used `mlx-community/gemma-4-26b-a4b-it-4bit`,
+  `Qwen3.6-35B-A3B-4bit` and `Qwen3.8-27B-4bit`. llama.cpp used Q4_0 files of Gemma 4 and
+  Qwen3.8-27B, and `UD-Q4_K_S` for Qwen3.6-35B-A3B, which has no Q4_0. The Qwen files are from
+  `unsloth`. The 4-bit formats differ, so llama.cpp doesn't run identical weights.
 - **vLLM.** `--max-num-batched-tokens 1024` gave the best total time of 1024, 2048 and 4096
   with the 4B model and 8 prompts of 1500 tokens. `VLLM_METAL_COMPILED_MLP=1` made no
   difference, so it stayed off. Each number is the median of four runs with several requests, or six with
   one, in two rounds with the order of the servers swapped. Each server was warmed up first.
-  The rows with several requests ran at commit `7d8f24a`, before the last change to attention.
+  The rows with several requests ran at commit `4e876b7`, before the last change to attention.
 - **Embedding models.** Ulmium used `mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ`, TEI
   used `Qwen/Qwen3-Embedding-0.6B`, and llama.cpp used the 16-bit file from
   `Qwen/Qwen3-Embedding-0.6B-GGUF`. The Q4_0 file was made from it with `llama-quantize`.
