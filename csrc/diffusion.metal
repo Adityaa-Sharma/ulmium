@@ -161,7 +161,8 @@ kernel void product(device Code* codes [[buffer(0)]],
                     device float* stream [[buffer(4), function_constant(TO_STREAM)]],
                     device float* plain [[buffer(4), function_constant(TO_PLAIN)]],
                     device const float* gate [[buffer(5)]],  // or a bias
-                    constant int* c [[buffer(6)]],            // strip, rows of tiles, tokens
+                    device const float* more [[buffer(6)]],   // the gate times the bias
+                    constant int* c [[buffer(7)]],            // strip, rows of tiles, tokens
                     uint tg [[threadgroup_position_in_grid]],
                     uint sg [[simdgroup_index_in_threadgroup]],
                     uint lane [[thread_index_in_simdgroup]]) {
@@ -181,7 +182,7 @@ kernel void product(device Code* codes [[buffer(0)]],
           half4((y[k] + *(device const float4*)(gate + out)) * (1.0f / float(1 << LOUD)));
     } else if (TO_STREAM) {
       *(device float4*)(stream + ulong(tok) * OUT + out) +=
-          y[k] * *(device const float4*)(gate + out);
+          y[k] * *(device const float4*)(gate + out) + *(device const float4*)(more + out);
     } else {
       *(device float4*)(plain + ulong(tok) * OUT + out) =
           y[k] + *(device const float4*)(gate + out);
@@ -218,6 +219,36 @@ kernel void gated_mlp(device Code* codes [[buffer(0)]],
   for (int k = 0; k < 8; k++) a[k] = a[k] / (1.0f + exp(-a[k])) * b[k];
   const ulong to = ulong(at.tok) * TO_GROUPS + (TO_FIRST + at.out / 64) * ROWS;
   round_tile(a, next_codes + to * GROUP, next_steps + to, lane);
+}
+
+// The first product of an MLP without a gate, whose activation function is GELU.
+kernel void gelu_mlp(device Code* codes [[buffer(0)]],
+                     device const float2* steps [[buffer(1)]],
+                     device int8_t* weights [[buffer(2)]],
+                     device const bfloat2* table [[buffer(3)]],
+                     device const float* bias [[buffer(4)]],
+                     device Code* next_codes [[buffer(5)]],
+                     device float2* next_steps [[buffer(6)]],
+                     constant int* c [[buffer(7)]],
+                     uint tg [[threadgroup_position_in_grid]],
+                     uint sg [[simdgroup_index_in_threadgroup]],
+                     uint lane [[thread_index_in_simdgroup]]) {
+  const Place at(tg, sg, c[0], c[1]);
+  if (at.tok >= c[2]) return;
+  const int groups = IN / GROUP;
+  float4 y[8];
+  multiply(codes + ulong(at.tok) * IN, steps + at.tok * groups, weights + ulong(at.out) * IN,
+           table + at.out * groups, groups, lane, y);
+  const uint col = lane_col(lane);
+#pragma clang loop unroll(full)
+  for (int k = 0; k < 8; k++) {
+    // The usual approximation. tanh is 1 long before 9, and its exp() would overflow later.
+    const float4 x = y[k] + *(device const float4*)(bias + at.out + col + k / 2 * 16);
+    const float4 z = clamp(0.7978845608f * (x + 0.044715f * x * x * x), -9.0f, 9.0f);
+    y[k] = 0.5f * x * (1.0f + tanh(z));
+  }
+  const ulong to = ulong(at.tok) * TO_GROUPS + (TO_FIRST + at.out / 64) * ROWS;
+  round_tile(y, next_codes + to * GROUP, next_steps + to, lane);
 }
 
 // ---------------------------------------------------------------- norms
@@ -329,6 +360,9 @@ kernel void copy(device const float4* from [[buffer(0)]],
 constant int WIDTH [[function_constant(10)]];  // elements per head
 constant int PAIRED [[function_constant(11)]];  // rotates neighbours, not the halves of a head
 constant int NORMED [[function_constant(12)]];
+// The norm is over all heads of a token, each has its own turns, and a threadgroup has them all.
+constant int WHOLE [[function_constant(18)]];
+constant int STILL [[function_constant(19)]];  // without turns
 
 // Normalizes the queries and keys of a head, rotates them by position and rounds them. One
 // simdgroup per head and token, with 4 elements per lane for heads of 128.
@@ -339,9 +373,13 @@ kernel void rotate(device const half* heads [[buffer(0)]],   // [head][TOKENS][W
                    device float* scales [[buffer(4)]],        // [head][TOKENS]
                    constant int* c [[buffer(5)]],              // tokens per head, 1e9 * eps
                    uint2 tg [[threadgroup_position_in_grid]],
-                   uint lane [[thread_index_in_simdgroup]]) {
+                   uint sg [[simdgroup_index_in_threadgroup]],
+                   uint sgs [[simdgroups_per_threadgroup]],
+                   uint lane [[thread_index_in_simdgroup]],
+                   threadgroup float* shared [[threadgroup(0)]]) {
   const int per = WIDTH / 32, tokens = c[0];  // at most 16, for heads of 512
-  const ulong at = ulong(tg.y) * tokens + tg.x;
+  const int head = WHOLE ? sg : tg.y;
+  const ulong at = ulong(head) * tokens + tg.x;
   heads += at * WIDTH;
   float v[16];
   float square = 0;
@@ -351,14 +389,23 @@ kernel void rotate(device const half* heads [[buffer(0)]],   // [head][TOKENS][W
     v[i] = heads[PAIRED ? pair * 2 + second : pair + second * WIDTH / 2];
     square += v[i] * v[i];
   }
-  const float inv = NORMED ? rsqrt(simd_sum(square) / WIDTH + c[1] * 1e-9f) : 1.0f;
+  float inv = 1;
+  if (WHOLE) {
+    inv = rsqrt(together(square, sg, sgs, shared) / (WIDTH * sgs) + c[1] * 1e-9f);
+    norm += head * WIDTH;
+    turns += (ulong(tg.x) * (sgs - 1) + head) * (WIDTH / 2);
+  } else if (NORMED) {
+    inv = rsqrt(simd_sum(square) / WIDTH + c[1] * 1e-9f);
+  }
   float top = LIMIT * FLT_MIN;
   for (int i = 0; i < per; i++) {
     const int pair = lane % 16 * per + i, second = lane / 16;
     if (NORMED) v[i] *= inv * norm[PAIRED ? pair * 2 + second : pair + second * WIDTH / 2];
-    const float2 turn = turns[tg.x * (WIDTH / 2) + pair];
-    const float other = simd_shuffle_xor(v[i], 16);
-    v[i] = v[i] * turn.x + (second ? other : -other) * turn.y;
+    if (!STILL) {
+      const float2 turn = turns[tg.x * (WIDTH / 2) + pair];
+      const float other = simd_shuffle_xor(v[i], 16);
+      v[i] = v[i] * turn.x + (second ? other : -other) * turn.y;
+    }
     top = max(top, abs(v[i]));
   }
   top = simd_max(top);
@@ -385,6 +432,7 @@ constant constexpr int KEYS = 64;
 constant int CAUSAL [[function_constant(13)]];  // tokens only see those before them
 constant int SHARE [[function_constant(14)]];   // query heads per head of keys and values
 constant int SPLIT [[function_constant(7)]];   // simdgroups that share the elements of a head
+constant int GATED [[function_constant(20)]];  // heads have a gate that depends on the token
 
 template <int PART>
 kernel void attention(device Code* q [[buffer(0)]],
@@ -394,7 +442,8 @@ kernel void attention(device Code* q [[buffer(0)]],
                       device half* v [[buffer(4)]],
                       device Code* codes [[buffer(5)]],
                       device float2* steps [[buffer(6)]],
-                      constant int* c [[buffer(7)]],  // tokens per head of q and of k, keys to see
+                      device const float* gates [[buffer(7)]],  // [tokens][64]
+                      constant int* c [[buffer(8)]],  // tokens per head of q and of k, keys to see
                       uint2 tg [[threadgroup_position_in_grid]],
                       uint sg [[simdgroup_index_in_threadgroup]],
                       uint sgs [[simdgroups_per_threadgroup]],
@@ -483,6 +532,10 @@ kernel void attention(device Code* q [[buffer(0)]],
     }
   }
   total = float(1 << LOUD) / row_sum(total);
+  if (GATED) {
+    gates += (tok + row) * 64 + head;
+    total *= 2.0f / (1.0f + exp(-float2(gates[0], gates[8 * 64])));
+  }
   const ulong to =
       ulong(tok) * TO_GROUPS + (TO_FIRST + (head * WIDTH + piece * PART) / GROUP) * ROWS;
 #pragma clang loop unroll(full)

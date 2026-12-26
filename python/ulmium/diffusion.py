@@ -3,7 +3,6 @@
 csrc/diffusion.metal has the kernels and says how things lie in memory.
 """
 
-import os
 from pathlib import Path
 
 import numpy as np
@@ -18,7 +17,7 @@ STRIP = 8
 # In the order of their numbers in diffusion.metal.
 CONSTANTS = (
     "IN OUT GOAL STRIDE TOKENS TO_GROUPS TO_FIRST SPLIT NORM ADDS WIDTH PAIRED NORMED CAUSAL SHARE "
-    "TAPS UP LOUD"
+    "TAPS UP LOUD WHOLE STILL GATED"
 ).split()
 HEADS, STREAM, PLAIN = 0, 1, 2  # what products are for
 LAYER, RMS = 1, 2  # norms
@@ -203,6 +202,32 @@ class Kernels:
         self.gpu.run(p)
         return l
 
+    def quantize(self, weights: np.ndarray) -> Linear:
+        """The same for a matrix that is not in a file."""
+        outputs, inputs = weights.shape
+        source = self.floats(weights)
+        l = Linear(
+            inputs, outputs, self.gpu.memory(weights.size), self.gpu.memory(weights.size // 16)
+        )
+        p = Program()
+        pipeline = self._pipeline(self.exact, "quantize_F32", IN=inputs, OUT=outputs)
+        p.add(pipeline, [source, l.weights, l.table], [], (1, outputs), inputs // GROUP)
+        self.gpu.run(p)
+        source.free()
+        return l
+
+    def rounded(self, rows: np.ndarray):
+        """Codes for a product with 16-bit activations, for rows too long for `prepare`."""
+        tokens, width = rows.shape
+        codes, steps = self.codes(tokens, width, self.exact)
+        x = np.zeros((padded(tokens), width), np.float32)
+        x[:tokens] = rows
+        x = x.reshape(-1, ROWS, width // GROUP, GROUP).transpose(0, 2, 1, 3)
+        top = np.maximum(np.abs(x).max(-1), 1e-30) / 1024
+        codes.array(np.float16, *x.shape)[:] = x / top[..., None]
+        steps.array(np.float32, *x.shape[:3], 2)[:] = np.stack([top, x.sum(-1)], -1)
+        return codes, steps
+
     def _stage(self, i, size):
         """Memory to read files into, which the next matrix uses again."""
         if i not in self._staging or self._staging[i].size < size:
@@ -258,11 +283,12 @@ class Kernels:
             step[first * width // GROUP * 8 :],
         ]
 
-    def product(self, p, lib, linear, tokens, codes, to, goal, gate=None, first=0, wait=True, **k):
+    def product(self, p, lib, linear, tokens, codes, to, goal, gate=None, more=None, first=0,
+                wait=True, **k):  # fmt: skip
         """Multiplies codes by a matrix.
 
         For HEADS, `to` gets heads of STRIDE elements with room for TOKENS tokens. For STREAM,
-        the result times gate is added to `to`. For the others gate is a bias.
+        the result times gate plus more is added to `to`. For the others gate is a bias.
         """
         width, outputs = linear.inputs, linear.outputs
         pipeline = self._pipeline(lib, "product", IN=width, OUT=outputs, GOAL=goal, **k)
@@ -270,7 +296,8 @@ class Kernels:
         offset = first * (k["STRIDE"] * 2 if goal == HEADS else outputs * 4)
         gate = gate or (self.ones if goal == STREAM else self.zeros)
         memory = [*self._inputs(lib, codes, width, first), linear.weights, linear.table]
-        p.add(pipeline, [*memory, to[offset:], gate], constants, groups, 32 * SGS, (), wait)
+        p.add(pipeline, [*memory, to[offset:], gate, more or self.zeros], constants, groups,
+              32 * SGS, (), wait)  # fmt: skip
 
     def gated_mlp(self, p, lib, gate, up, tokens, codes, to, to_width, to_first=0, first=0,
                   wait=True):  # fmt: skip
@@ -285,39 +312,62 @@ class Kernels:
         ]  # fmt: skip
         p.add(pipeline, memory, constants, groups, 32 * SGS, (), wait)
 
+    def gelu_mlp(self, p, lib, linear, bias, tokens, codes, to, wait=True):
+        """The codes `to` become gelu(codes x linear + bias)."""
+        n = linear.outputs
+        pipeline = self._pipeline(lib, "gelu_mlp", IN=linear.inputs, OUT=n, TO_GROUPS=n // GROUP)
+        constants, groups = self._tiles(tokens, n)
+        memory = [*codes, linear.weights, linear.table, bias, *to]
+        p.add(pipeline, memory, constants, groups, 32 * SGS, (), wait)
+
     def rotate(self, p, lib, width, heads, stride, tokens, values, norm, turns, to, paired=True,
-               eps=0.0, first=0, wait=True):  # fmt: skip
-        """Normalizes heads if there is a norm, rotates them by position and rounds them."""
+               eps=0.0, first=0, whole=False, wait=True):  # fmt: skip
+        """Normalizes heads if there is a norm, rotates them by position and rounds them.
+
+        whole is for a norm over all heads, which then have their own turns too.
+        """
         pipeline = self._pipeline(
-            lib, "rotate", WIDTH=width, PAIRED=int(paired), NORMED=int(norm is not None)
-        )
+            lib, "rotate", WIDTH=width, PAIRED=int(paired), NORMED=int(norm is not None),
+            WHOLE=int(whole), STILL=int(turns is None),
+        )  # fmt: skip
+        if turns is None:
+            turns, first_turn = self.zeros, 0
+        else:
+            first_turn = first * width * 4 * (heads if whole else 1)
         code, scales = to
         memory = [
-            values[first * width * 2 :], norm or self.ones, turns[first * width * 4 :],
+            values[first * width * 2 :], norm or self.ones, turns[first_turn:],
             code[first * width * self.code_bytes(lib) :], scales[first * 4 :],
         ]  # fmt: skip
         constants = [stride, round(eps * 1e9)]
-        p.add(pipeline, memory, constants, (tokens, heads), 32, (), wait)
+        if whole:
+            if self.gpu.threads(pipeline) < 32 * heads:
+                raise EngineError(f"this GPU cannot normalize {heads} heads together")
+            p.add(pipeline, memory, constants, (tokens,), 32 * heads, (max(16, heads * 4),), wait)
+        else:
+            p.add(pipeline, memory, constants, (tokens, heads), 32, (16,), wait)
 
     def attention(self, p, lib, width, heads, tokens, stride, q, k, v, to, to_width, share=1,
-                  causal=False, keys=None, loud=0, first=0, wait=True):  # fmt: skip
+                  causal=False, keys=None, key_stride=None, gates=None, loud=0, first=0,
+                  wait=True):  # fmt: skip
         """Fills the first groups of codes with what the heads of `tokens` tokens make."""
         split = max(1, width // 128)
         sgs = 16 if split == 1 else split
         name = "attention64" if width == 64 else "attention128"
         pipeline = self._pipeline(
             lib, name, WIDTH=width, SPLIT=split, SHARE=share, CAUSAL=int(causal), LOUD=loud,
-            TO_GROUPS=to_width // GROUP,
+            TO_GROUPS=to_width // GROUP, GATED=int(gates is not None),
         )  # fmt: skip
         if split == 1:
             sgs = min(sgs, self.gpu.threads(pipeline) // 32)
-        constants = [stride, stride, keys or tokens, tokens]
+        constants = [stride, key_stride or stride, keys or tokens, tokens]
         shared = 2 * sgs * 4096 if split > 1 else 16
         groups = (-(-tokens // (sgs // split * ROWS)), heads)
         code = first * width * self.code_bytes(lib)
         memory = [
             q[0][code:], q[1][first * 4 :], k[0][code:], k[1][first * 4 :],
             v[first * width * 2 :], *self._inputs(lib, to, to_width, first),
+            gates[first * 256 :] if gates else self.zeros,
         ]  # fmt: skip
         p.add(pipeline, memory, constants, groups, 32 * sgs, (shared,), wait)
 
@@ -344,6 +394,3 @@ def wave(t, size=256) -> np.ndarray:
 
 def silu(x):
     return x / (1 + np.exp(-x))
-
-
-PROFILE = bool(os.environ.get("ULMIUM_PROFILE"))
