@@ -237,7 +237,7 @@ MATRICES = {
 }
 
 
-@pytest.mark.parametrize("n", [1, 5, 16, 32, 63, 64, 65, 100, 128])
+@pytest.mark.parametrize("n", [1, 2, 3, 5, 8, 16, 32, 63, 64, 65, 100, 128])
 def test_multiply(loaded, n):
     """Every matrix on its own. The input is the same to the last bit, so 8-bit rounding
     must match the reference, which keeps the sum of every group exact like the engine."""
@@ -563,13 +563,42 @@ def test_another_register_layout_is_reported(tmp_path, monkeypatch, capfd):
     assert "the prompt attention kernels do not match" in error
     assert "the 8-bit prompt kernels do not match" in error
     assert model.uses_tensor and not model.uses_int8
-    tokens = np.random.default_rng(1).integers(0, VOCAB, 100)
+    check_steps(checkpoint, model, (45, 100))
+    model.close()
+
+
+def test_fewer_threads_are_enough(tmp_path, monkeypatch, capfd):
+    """Another GPU may allow a kernel fewer threads than it was written for."""
+    checkpoint = Checkpoint(tmp_path, *CASES["qwen3-4bit"])
+
+    def limit(source):
+        for name in ("qmm_tensor", "qmm_int8", "mlp_int8", "prompt_attention"):
+            kernel = f"kernel void {name}("
+            assert source.count(kernel) == 1
+            source = source.replace(kernel, f"[[max_total_threads_per_threadgroup(32)]] {kernel}")
+        return source
+
+    change_kernels(tmp_path, monkeypatch, limit)
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05)
+    if not model.has_accelerators:
+        model.close()
+        pytest.skip("this GPU or macOS version has no neural accelerators")
+    error = capfd.readouterr().err
+    assert "too few threads for the prompt attention kernels" in error
+    assert "too few threads for the 8-bit prompt kernels" in error
+    assert model.uses_tensor and not model.uses_int8
+    check_steps(checkpoint, model, (40, 43, 51, 67, 100))
+    model.close()
+
+
+def check_steps(checkpoint, model, ends):
+    """Compares a prompt that is split at these positions with the exact reference."""
+    tokens = np.random.default_rng(1).integers(0, VOCAB, ends[-1])
     want = checkpoint.forward(tokens)
     blocks = table(model, 5, 2, 9, 0)
-    for start, end in ((0, 45), (45, 100)):
+    for start, end in zip((0, *ends), ends):
         pos = np.arange(start, end)
         last = [len(pos) - 1]
         slot = model.submit(tokens[pos], pos, np.zeros(len(pos)), blocks, last, [0], [0])
         model.wait(slot, 1)
         close(model.logits(slot, 0), want[end - 1])
-    model.close()

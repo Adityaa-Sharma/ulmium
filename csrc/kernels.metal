@@ -273,7 +273,8 @@ kernel void qmm_tensor(device uchar* w [[buffer(0)]],
 #pragma clang loop unroll(full)
     for (ushort i = 0; i < acc.get_capacity(); i++) acc[i] = 0;
   }
-  for (int g = groups * part / PARTS; g < groups * (part + 1) / PARTS; g++) {
+  // Simdgroups take turns, so that together they read the weights in order.
+  for (int g = part; g < groups; g += PARTS) {
     X xg(x + g * GROUP, extents<int, GROUP, ROWS>(), array<int, 2>{1, IN});
     W wg(w + g * (GROUP * BITS / 8), extents<int, GROUP, COLS>(), array<int, 2>{1, IN});
     auto y_g = product.template get_destination_cooperative_tensor<X, W, float>();
