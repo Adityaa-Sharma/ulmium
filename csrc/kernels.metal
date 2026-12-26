@@ -935,6 +935,8 @@ kernel void prompt_attention(device const T* q [[buffer(0)]],
   const int open = (p0 + 1) / BLOCK;  // blocks before this one are visible to every row
   device const int* table = tables + seq[tok] * MAX_BLOCKS;
   const int row = lane_row(lane), col = lane_col(lane) * 4;
+  // Rows past the run hold what an earlier step left, which must not decide anything.
+  const bool2 used = row + int2(0, 8) < count;
 
   Score score;
   Mix mix;
@@ -975,7 +977,7 @@ kernel void prompt_attention(device const T* q [[buffer(0)]],
     float2 top = LOWEST;
 #pragma clang loop unroll(full)
     for (int i = 0; i < BLOCK / 2; i++) top[i / 4 % 2] = max(top[i / 4 % 2], float(s[i]));
-    if (b == 0 || simd_any(any(top > ref + MARGIN))) {
+    if (b == 0 || simd_any(any(used && top > ref + MARGIN))) {
       // Lanes whose numbers differ in bits 0 and 3 hold the same rows.
       top = max(top, simd_shuffle_xor(top, 1));
       top = max(top, simd_shuffle_xor(top, 8));

@@ -377,6 +377,28 @@ def test_int8_extremes(tmp_path, value):
     model.close()
 
 
+@pytest.mark.parametrize("case", ["qwen3-sharp-f16"])
+def test_unused_rows_decide_nothing(tmp_path, case):
+    """The prompt kernel's tiles have 16 rows. Those past the last token hold what an earlier
+    step left, and the same step must give the same bits whatever that is."""
+    Checkpoint(tmp_path, *CASES[case])
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05)
+
+    def step(n, seed):
+        tokens, rows = np.random.default_rng(seed).integers(0, VOCAB, n), np.arange(n)
+        slot = model.submit(tokens, rows, 0 * rows, table(model, *range(4)), [], [], [], rows)
+        model.wait(slot, 0)
+        return model.hidden(slot, n).tobytes()
+
+    for n in (41, 59, 75, 85, 106, 120):
+        results = set()
+        for seed in range(20):
+            step(128, seed)
+            results.add(step(n, 100))
+        assert len(results) == 1, f"{len(results)} different results for {n} tokens"
+    model.close()
+
+
 def test_narrow_keys(tmp_path, monkeypatch):
     """Keys and values of 32 numbers per token do not fit the 8-bit product. They share
     their input with the queries, which would."""
