@@ -366,10 +366,8 @@ void encode_attention(ulm_engine* m, Encoder e, const Layer& l, const Slot& s) {
   if (s.n_runs) {
     [e setComputePipelineState:m->prompt_attention];
     bind(e, 1, s.runs);
-    [e setThreadgroupMemoryLength:kRun * 4 atIndex:0];
-    [e setThreadgroupMemoryLength:kRun * c.block_tokens * 2 atIndex:1];
-    [e dispatchThreadgroups:MTLSizeMake(c.heads, s.n_runs, 1)
-        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [e dispatchThreadgroups:MTLSizeMake(c.heads / m->share * s.n_runs, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(kRun * 2 * m->share, 1, 1)];
   }
   if (s.n_singles) {
     const int sgs = m->attention_sgs;
@@ -492,10 +490,10 @@ void encode_step(ulm_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int 
       threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
 }
 
-// Whether the accelerators' registers are laid out the way qmm_int8 stores its input. A
-// macOS update could change that, and then the 16-bit product is used.
-bool slots_match(ulm_engine* m) {
-  id<MTLComputePipelineState> check = m->pipeline("slot_check");
+// Whether the accelerators' registers are laid out the way some kernels fill them. A
+// macOS update could change that, and then slower kernels are used.
+bool slots_match(ulm_engine* m, const char* kernel, const char* what, const char* instead) {
+  id<MTLComputePipelineState> check = m->pipeline(kernel);
   id<MTLBuffer> wrong = [m->device newBufferWithLength:32 * 4 options:MTLResourceStorageModeShared];
   bool ok = check && wrong && check.threadExecutionWidth == 32;
   if (ok) {
@@ -512,8 +510,8 @@ bool slots_match(ulm_engine* m) {
     for (int i = 0; i < 32; i++) ok = ok && !((const uint32_t*)wrong.contents)[i];
   }
   if (!ok)  // nobody should miss that a faster path is off
-    fprintf(stderr, "ulmium: the 8-bit prompt kernels do not match this macOS version, "
-                    "using the 16-bit ones\n");
+    fprintf(stderr, "ulmium: the %s kernels do not match this macOS version, using the %s\n",
+            what, instead);
   return ok;
 }
 
@@ -676,7 +674,8 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const float
     // q, k and v share one rounded input, so k and v must also have whole tiles of 64
     // outputs. The other matrices always do.
     const bool fits = c.bits == 4 && c.group == 64 && c.kv_heads * c.head_dim % 64 == 0;
-    if (tensor && c.int8 && fits && slots_match(m)) {
+    if (tensor && c.int8 && fits &&
+        slots_match(m, "slot_check", "8-bit prompt", "16-bit ones")) {
       m->rounded = m->allocate(n * widest);
       m->steps = m->allocate(n * (widest / c.group) * 2 * sizeof(float));
       m->mlp_rounded = m->allocate(n * c.hidden);
@@ -824,7 +823,9 @@ int ulm_finalize(ulm_engine* m) {
     m->kv_write = m->pipeline("kv_write");
     m->rotate = m->pipeline("rotate");
     m->attention = m->pipeline("attention");
-    if (m->tensor && !(m->prompt_attention = m->pipeline("prompt_attention"))) return -1;
+    if (m->tensor && slots_match(m, "attention_check", "prompt attention", "single-token ones") &&
+        !(m->prompt_attention = m->pipeline("prompt_attention")))
+      return -1;
     m->gather = m->pipeline("gather");
     m->sample = m->pipeline("sample");
     if (!m->embed || !m->norm || !m->add_norm || !m->swiglu || !m->kv_write || !m->rotate ||

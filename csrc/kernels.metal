@@ -186,6 +186,22 @@ kernel void group_sums(device const T* x [[buffer(0)]],
   sums[p.y * (IN / GROUP) + p.x] = sum;
 }
 
+// Some kernels fill the accelerators' registers themselves. A lane holds four neighbouring
+// columns from every eighth row, and then the same from the next 16 columns. Apple does
+// not document that order, so in_order compares it when a model loads.
+inline uint lane_row(uint lane) { return ((lane >> 1) & 3) | ((lane >> 2) & 4); }
+inline uint lane_col(uint lane) { return (lane & 1) | ((lane >> 2) & 2); }  // j / 4
+template <typename Tensor>
+inline bool in_order(thread const Tensor& t, uint rows, uint cols, uint lane) {
+  bool ok = t.get_capacity() == rows * cols / 32;
+  for (ushort i = 0; ok && i < t.get_capacity(); i++) {
+    const auto at = t.get_multidimensional_index(i);
+    ok = uint(at[0]) == lane_col(lane) * 4 + i % 4 + i / (rows / 2) * 16 &&
+         uint(at[1]) == lane_row(lane) + i / 4 % (rows / 8) * 8;
+  }
+  return ok;
+}
+
 #if BITS == 4
 typedef uint4b_format Packed;
 #else
@@ -296,9 +312,6 @@ template [[host_name("qmm_tensor32")]] kernel decltype(qmm_tensor<32>) qmm_tenso
 // A simdgroup multiplies 16 tokens by 64 outputs. Everything it reads is stored in the
 // order its lanes hold it, so that each lane loads one piece of memory. In both x and y,
 // a lane holds rows r and r + 8 of columns j, j + 16, j + 32 and j + 48, four each.
-// Apple does not document that order, so slot_check compares it when a model loads.
-inline uint lane_row(uint lane) { return ((lane >> 1) & 3) | ((lane >> 2) & 4); }
-inline uint lane_col(uint lane) { return (lane & 1) | ((lane >> 2) & 2); }  // j / 4
 inline uint lane_of(uint row, uint col) {
   return (col & 1) | ((row & 3) << 1) | ((col & 2) << 2) | ((row & 4) << 2);
 }
@@ -314,14 +327,7 @@ kernel void slot_check(device uint* wrong [[buffer(0)]],
   Int8Product product;
   auto x = product.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
   auto y = product.template get_destination_cooperative_tensor<Int8X, Int8W, int>();
-  bool ok = x.get_capacity() == 32 && y.get_capacity() == 32;
-  for (ushort i = 0; ok && i < 32; i++) {
-    const uint col = lane_col(lane) * 4 + i % 4 + i / 8 * 16, row = lane_row(lane) + i / 4 % 2 * 8;
-    const auto at_x = x.get_multidimensional_index(i), at_y = y.get_multidimensional_index(i);
-    ok = uint(at_x[0]) == col && uint(at_x[1]) == row && uint(at_y[0]) == col &&
-         uint(at_y[1]) == row;
-  }
-  wrong[lane] = !ok;
+  wrong[lane] = !(in_order(x, 16, 64, lane) && in_order(y, 16, 64, lane));
 }
 
 // Of every 8 rounded values the even ones are stored first, as the low and high halves of
@@ -716,127 +722,152 @@ kernel void attention(device const T* q [[buffer(0)]],
 
 #if TENSOR
 // Attention for a run of up to 32 consecutive tokens of one sequence, on the neural
-// accelerators. A threadgroup is one head and two simdgroups of 16 tokens. For each
-// KV block, scores = Q x K^T, softmax weights in registers, then acc += weights x V.
+// accelerators. A threadgroup is the SHARE heads that read the same keys and values, with
+// two simdgroups of 16 tokens per head. For each KV block, scores = Q x K^T, softmax
+// weights in registers, then acc += weights x V.
+//
+// Registers are what limits this kernel. Both products are done in pieces of 16 head
+// elements, so that a lane holds only 16 elements of a block at a time.
 //
 // Weights are relative to a reference score per token, the largest of the first
 // block. Rescaling what is already summed is slow, so the reference moves only when
 // a later score passes it by MARGIN, which keeps exp() well within half's range.
 constant constexpr float MARGIN = 8;
-kernel void prompt_attention(device T* q [[buffer(0)]],
+constant constexpr int PIECE = 16;
+constant constexpr auto ADD_UP = mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate;
+using Score = mpp::tensor_ops::matmul2d<
+    mpp::tensor_ops::matmul2d_descriptor(16, BLOCK, PIECE, false, true, false, ADD_UP),
+    execution_simdgroup>;
+using Mix = mpp::tensor_ops::matmul2d<
+    mpp::tensor_ops::matmul2d_descriptor(16, PIECE, BLOCK, false, false, false, ADD_UP),
+    execution_simdgroup>;
+
+kernel void attention_check(device uint* wrong [[buffer(0)]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+  Score score;
+  Mix mix;
+  auto q = score.template get_left_input_cooperative_tensor<T, T, float>();
+  auto k = score.template get_right_input_cooperative_tensor<T, T, float>();
+  auto s = score.template get_destination_cooperative_tensor<decltype(q), decltype(k), float>();
+  auto w = mix.template get_left_input_cooperative_tensor<T, T, float>();
+  auto v = mix.template get_right_input_cooperative_tensor<T, T, float>();
+  auto a = mix.template get_destination_cooperative_tensor<decltype(w), decltype(v), float>();
+  wrong[lane] = !(in_order(q, 16, PIECE, lane) && in_order(k, BLOCK, PIECE, lane) &&
+                  in_order(s, 16, BLOCK, lane) && in_order(w, 16, BLOCK, lane) &&
+                  in_order(v, BLOCK, PIECE, lane) && in_order(a, 16, PIECE, lane));
+}
+
+// A lane's part of 16 columns: four elements from every eighth row.
+template <int ROWS, typename Tensor>
+inline void load_rows(device const T* from, int stride, thread Tensor& to) {
+#pragma clang loop unroll(full)
+  for (int r = 0; r < ROWS / 8; r++) {
+    const vec<T, 4> v = *(device const vec<T, 4>*)(from + r * 8 * stride);
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 4; i++) to[r * 4 + i] = v[i];
+  }
+}
+
+kernel void prompt_attention(device const T* q [[buffer(0)]],
                              device const int2* runs [[buffer(1)]],  // first token, count
                              device const int* pos [[buffer(2)]],
                              device const int* seq [[buffer(3)]],
                              device const int* tables [[buffer(4)]],
-                             device T* kc [[buffer(5)]],
-                             device T* vc [[buffer(6)]],
+                             device const T* kc [[buffer(5)]],
+                             device const T* vc [[buffer(6)]],
                              device T* out [[buffer(7)]],
-                             uint2 tg [[threadgroup_position_in_grid]],
+                             uint tg [[threadgroup_position_in_grid]],
                              uint sg [[simdgroup_index_in_threadgroup]],
-                             threadgroup float* row_shared [[threadgroup(0)]],
-                             threadgroup T* weight_shared [[threadgroup(1)]]) {
-  using namespace mpp::tensor_ops;
-  constexpr int ROWS = 16, STRIDE = HEADS * HEAD_DIM;
-  const int tok = runs[tg.y].x + sg * ROWS;
-  const int count = min(runs[tg.y].y - int(sg) * ROWS, ROWS);
+                             uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int GROUPS = HEADS / SHARE, STRIDE = HEADS * HEAD_DIM;
+  const int2 run = runs[tg / GROUPS];
+  const int head = tg % GROUPS * SHARE + sg / 2;
+  const int tok = run.x + sg % 2 * 16, count = run.y - sg % 2 * 16;
   if (count <= 0) return;
-  const int src = (tok * HEADS + tg.x) * HEAD_DIM;
-  const int kv_head = tg.x / (HEADS / KV_HEADS);
+  const int kv_head = head / (HEADS / KV_HEADS);
   const int p0 = pos[tok];
-  const int blocks = (p0 + count - 1) / BLOCK + 1;
+  const int blocks = (p0 + min(count, 16) - 1) / BLOCK + 1;
   const int open = (p0 + 1) / BLOCK;  // blocks before this one are visible to every row
   device const int* table = tables + seq[tok] * MAX_BLOCKS;
-  threadgroup float* rows = row_shared + sg * ROWS;
-  threadgroup T* spill = weight_shared + sg * ROWS * BLOCK;
+  const int row = lane_row(lane), col = lane_col(lane) * 4;
 
-  using Q = tensor<device T, extents<int, HEAD_DIM, ROWS>, tensor_inline>;
-  using KV = tensor<device T, extents<int, HEAD_DIM, BLOCK>, tensor_inline>;
-  using W = tensor<threadgroup T, extents<int, BLOCK, ROWS>, tensor_inline>;
-  constexpr auto score_shape = matmul2d_descriptor(ROWS, BLOCK, HEAD_DIM, false, true);
-  constexpr auto value_shape =
-      matmul2d_descriptor(ROWS, HEAD_DIM, BLOCK, false, false, false,
-                          matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<score_shape, execution_simdgroup> score;
-  matmul2d<value_shape, execution_simdgroup> mix;
-  auto acc = mix.template get_destination_cooperative_tensor<W, KV, float>();
-  auto s = score.template get_destination_cooperative_tensor<Q, KV, float>();
-  auto total = s;
-  auto weights = score.template get_destination_cooperative_tensor<Q, KV, T>();
-  auto ref = score.template get_row_reduction_destination_cooperative_tensor<Q, KV, float>();
+  Score score;
+  Mix mix;
+  auto queries = score.template get_left_input_cooperative_tensor<T, T, float>();
+  auto keys = score.template get_right_input_cooperative_tensor<T, T, float>();
+  auto s = score.template get_destination_cooperative_tensor<decltype(queries), decltype(keys),
+                                                             float>();
+  auto weights = mix.template get_left_input_cooperative_tensor<T, T, float>();
+  auto values = mix.template get_right_input_cooperative_tensor<T, T, float>();
+  auto part = mix.template get_destination_cooperative_tensor<decltype(weights),
+                                                              decltype(values), float>();
+  // The two rows of a lane, r and r + 8, take turns every four elements.
+  float acc[HEAD_DIM / PIECE][PIECE / 2];
 #pragma clang loop unroll(full)
-  for (ushort i = 0; i < acc.get_capacity(); i++) acc[i] = 0;
-#pragma clang loop unroll(full)
-  for (ushort i = 0; i < total.get_capacity(); i++) total[i] = 0;
-  // Whether the weights can go straight from one product to the next in registers.
-  const bool direct = mix.template is_compatible_as_left_input<T, T, float>(weights);
+  for (int d = 0; d < HEAD_DIM / 2; d++) acc[d / 8][d % 8] = 0;
+  float2 ref = LOWEST, total = 0;
 
   // Queries are padded, so rows past the run are safe to read. They are not stored.
-  Q qs(q + src, extents<int, HEAD_DIM, ROWS>(), array<int, 2>{1, STRIDE});
+  q += (tok + row) * STRIDE + head * HEAD_DIM + col;
+  out += (tok + row) * STRIDE + head * HEAD_DIM + col;
   for (int b = 0; b < blocks; b++) {
-    const ulong at = (ulong(table[b]) * KV_HEADS + kv_head) * BLOCK * HEAD_DIM;
-    KV ks(kc + at, extents<int, HEAD_DIM, BLOCK>(), array<int, 2>{1, HEAD_DIM});
-    KV vs(vc + at, extents<int, HEAD_DIM, BLOCK>(), array<int, 2>{1, HEAD_DIM});
-    score.run(qs, ks, s);
+    const ulong at = ((ulong(table[b]) * KV_HEADS + kv_head) * BLOCK + row) * HEAD_DIM + col;
+#pragma clang loop unroll(full)
+    for (int i = 0; i < BLOCK / 2; i++) s[i] = 0;
+#pragma clang loop unroll(full)
+    for (int d = 0; d < HEAD_DIM; d += PIECE) {
+      load_rows<16>(q + d, STRIDE, queries);
+      load_rows<BLOCK>(kc + at + d, HEAD_DIM, keys);
+      score.run(queries, keys, s);
+    }
     if (b >= open) {
 #pragma clang loop unroll(full)
-      for (ushort i = 0; i < s.get_capacity(); i++) {
-        auto at = s.get_multidimensional_index(i);
-        if (b * BLOCK + at[0] > p0 + at[1]) s[i] = LOWEST;
+      for (int i = 0; i < BLOCK / 2; i++) {
+        const int key = b * BLOCK + i / 8 * 16 + col + i % 4;
+        if (key > p0 + row + i / 4 % 2 * 8) s[i] = LOWEST;
       }
     }
-    if (b == 0) {
-      reduce_rows(s, ref, reduction_operation::max, LOWEST);
-    } else {
-      float over = LOWEST;
+    float2 top = LOWEST;
 #pragma clang loop unroll(full)
-      for (auto it = s.begin(); it != s.end(); it++) over = max(over, *it - *ref.map_iterator(it));
-      if (simd_any(over > MARGIN)) {
-        auto top = ref;
-        reduce_rows(s, top, reduction_operation::max, LOWEST);
+    for (int i = 0; i < BLOCK / 2; i++) top[i / 4 % 2] = max(top[i / 4 % 2], float(s[i]));
+    if (b == 0 || simd_any(any(top > ref + MARGIN))) {
+      // Lanes whose numbers differ in bits 0 and 3 hold the same rows.
+      top = max(top, simd_shuffle_xor(top, 1));
+      top = max(top, simd_shuffle_xor(top, 8));
+      top = max(top, ref);
+      const float2 shrink = exp(ref - top);
+      ref = top;
+      total *= shrink;
 #pragma clang loop unroll(full)
-        for (ushort i = 0; i < top.get_capacity(); i++) {
-          if (!top.is_valid_element(i)) continue;
-          top[i] = max(top[i], ref[i]);
-          rows[top.get_multidimensional_index(i)[0]] = exp(ref[i] - top[i]);
-        }
-        ref = top;
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-#pragma clang loop unroll(full)
-        for (ushort i = 0; i < acc.get_capacity(); i++)
-          acc[i] *= rows[acc.get_multidimensional_index(i)[1]];
-#pragma clang loop unroll(full)
-        for (ushort i = 0; i < total.get_capacity(); i++)
-          total[i] *= rows[total.get_multidimensional_index(i)[1]];
-        simdgroup_barrier(mem_flags::mem_threadgroup);
-      }
+      for (int d = 0; d < HEAD_DIM / 2; d++) acc[d / 8][d % 8] *= shrink[d / 4 % 2];
     }
 #pragma clang loop unroll(full)
-    for (auto it = s.begin(); it != s.end(); it++) *it = exp(*it - *ref.map_iterator(it));
-#pragma clang loop unroll(full)
-    for (ushort i = 0; i < s.get_capacity(); i++) {
-      weights[i] = T(s[i]);
-      total[i] += float(weights[i]);
+    for (int i = 0; i < BLOCK / 2; i++) {
+      weights[i] = T(exp(s[i] - ref[i / 4 % 2]));
+      total[i / 4 % 2] += float(weights[i]);
     }
-    if (direct) {
-      auto left = mix.template get_left_input_cooperative_tensor<T, T, float>(weights);
-      mix.run(left, vs, acc);
-    } else {
-      W left(spill, extents<int, BLOCK, ROWS>(), array<int, 2>{1, BLOCK});
-      weights.store(left);
-      simdgroup_barrier(mem_flags::mem_threadgroup);
-      mix.run(left, vs, acc);
-      simdgroup_barrier(mem_flags::mem_threadgroup);
+#pragma clang loop unroll(full)
+    for (int d = 0; d < HEAD_DIM; d += PIECE) {
+      load_rows<BLOCK>(vc + at + d, HEAD_DIM, values);
+#pragma clang loop unroll(full)
+      for (int i = 0; i < 8; i++) part[i] = acc[d / PIECE][i];
+      mix.run(weights, values, part);
+#pragma clang loop unroll(full)
+      for (int i = 0; i < 8; i++) acc[d / PIECE][i] = part[i];
     }
   }
-  auto sum = ref;
-  reduce_rows(total, sum, reduction_operation::sum, 0.0f);
-  for (ushort i = 0; i < sum.get_capacity(); i++)
-    if (sum.is_valid_element(i)) rows[sum.get_multidimensional_index(i)[0]] = 1.0f / sum[i];
-  simdgroup_barrier(mem_flags::mem_threadgroup);
+  total += simd_shuffle_xor(total, 1);
+  total += simd_shuffle_xor(total, 8);
 #pragma clang loop unroll(full)
-  for (ushort i = 0; i < acc.get_capacity(); i++) {
-    auto at = acc.get_multidimensional_index(i);
-    if (at[1] < count) out[src + at[1] * STRIDE + at[0]] = T(acc[i] * rows[at[1]]);
+  for (int r = 0; r < 2; r++) {
+    if (row + r * 8 >= count) continue;
+#pragma clang loop unroll(full)
+    for (int d = 0; d < HEAD_DIM / PIECE; d++) {
+      vec<T, 4> v;
+#pragma clang loop unroll(full)
+      for (int i = 0; i < 4; i++) v[i] = T(acc[d][r * 4 + i] / total[r]);
+      *(device vec<T, 4>*)(out + r * 8 * STRIDE + d * PIECE) = v;
+    }
   }
 }
 #endif
