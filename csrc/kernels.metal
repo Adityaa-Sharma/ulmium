@@ -2007,6 +2007,13 @@ kernel void gather(device const T* x [[buffer(0)]],
   out[p.y * DIM + p.x] = x[rows[p.y] * DIM + p.x];
 }
 
+// Copies h for those who want the hidden states between the layers.
+kernel void keep(device const T* h [[buffer(0)]],
+                 device T* out [[buffer(1)]],
+                 uint2 p [[thread_position_in_grid]]) {
+  out[p.y * DIM + p.x] = h[p.y * DIM + p.x];
+}
+
 inline uint hash(uint x) {
   x ^= x >> 16; x *= 0x7feb352dU;
   x ^= x >> 15; x *= 0x846ca68bU;

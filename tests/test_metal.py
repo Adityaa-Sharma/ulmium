@@ -10,6 +10,7 @@ import pytest
 
 from ulmium import engine
 from ulmium.engine import EngineError, Model, _library, inverse_frequencies, scratch_bytes
+from ulmium.llm import LLM
 from ulmium.scheduler import Request, Scheduler
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="needs Metal")
@@ -276,14 +277,17 @@ class Checkpoint:
             return x @ w[name][expert].T
 
         h = w["model.embed_tokens"][tokens] * (np.sqrt(DIM) if self.gemma else 1)
+        self.trace = [h]  # what went into every layer, and what came out of the last
         for i in range(len(self.attention)):
             p = f"model.layers.{i}."
             a = self.attend(norm(h, w[p + "input_layernorm"]), i, linear)
             if self.gemma:
                 h = self.gemma_mlps(h + norm(a, w[p + "post_attention_layernorm"]), p, linear)
+                self.trace.append(h)
                 continue
             h = h + a
             h = h + self.mlps(norm(h, w[p + "post_attention_layernorm"]), p, linear)
+            self.trace.append(h)
         return norm(h, w["model.norm"])
 
     def attend(self, x, layer, linear):
@@ -937,6 +941,32 @@ def record_rounding(model, monkeypatch):
 
     monkeypatch.setattr(model, "submit", spy)
     return seen
+
+
+@pytest.mark.parametrize("n", [1, 9, 128, 200])
+def test_hidden_states(loaded, n):
+    """What comes out of every layer, for texts of one step and of two."""
+    checkpoint, model = loaded
+    llm = LLM.__new__(LLM)  # without a tokenizer
+    llm.model, llm.scheduler = model, Scheduler(model)
+    tokens = np.random.default_rng(n).integers(0, VOCAB, n)
+    if model.config.states:
+        with pytest.raises(ValueError):
+            llm.hidden_states(tokens.tolist())
+        return
+    got, near = llm.hidden_states(tokens.tolist()), [None] * (LAYERS + 1)
+    if model.uses_int8:
+        checkpoint.hidden(tokens, np.arange(n) // 128 * 128 + 32 < n)  # steps of 33 or more
+        near = checkpoint.trace
+    checkpoint.hidden(tokens)
+    assert got.shape == (LAYERS + 1, n, DIM)
+    for layer, want in enumerate(checkpoint.trace):
+        close(got[layer], want, near[layer])
+    # Nothing is left behind for the next request.
+    assert llm.scheduler.pool.free == model.config.blocks
+    request = Request(tokens.tolist(), 1)
+    llm.run([request])
+    assert len(request.output) == 1
 
 
 def test_embeddings(loaded, monkeypatch):

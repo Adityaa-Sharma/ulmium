@@ -197,6 +197,8 @@ struct ulm_engine {
   // For models with experts, with kernels for each tile size in kPairs.
   id<MTLComputePipelineState> route = nil, expert_sum = nil, expert_in[3] = {}, expert_out[3] = {};
   Linear embedding, head;
+  id<MTLComputePipelineState> keep = nil;
+  id<MTLBuffer> trace = nil;  // h before every layer and after the last, if asked for
   Span final_norm;
   // up becomes the input of the down product, in 16 bits or rounded to 8.
   id<MTLBuffer> h, x, q, rotated, k, v, a, d, gate, up, last, sums;
@@ -883,6 +885,16 @@ void encode_mlps(ulm_engine* m, Encoder e, const Layer& l, int n) {
   }
 }
 
+// Copies h to its place in the trace, if there is one: before this layer, or after the last.
+void encode_trace(ulm_engine* m, Encoder e, int layer, int n) {
+  if (!m->trace) return;
+  const uint64_t size = (uint64_t)n * m->c.dim * 2;
+  [e setComputePipelineState:m->keep];
+  bind(e, 0, m->h);
+  [e setBuffer:m->trace offset:layer * size atIndex:1];
+  [e dispatchThreads:MTLSizeMake(m->c.dim, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
 void encode_step(ulm_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int n) {
   const ulm_config& c = m->c;
   [e setComputePipelineState:m->embed];
@@ -901,6 +913,7 @@ void encode_step(ulm_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int 
     else encode_norm(m, e, l.attention_norm, false, n);
     before = &l;
     barrier(e);
+    encode_trace(m, e, (int)(&l - m->layers.data()), n);  // while attention reads x
     if (l.kind < 0) encode_delta(m, e, l, s, n);
     else encode_attention(m, e, l, s, n);
     barrier(e);
@@ -913,10 +926,11 @@ void encode_step(ulm_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int 
     encode_mlps(m, e, l, n);
     barrier(e);
   }
-  if (!s.n_out && !s.n_hidden) return;
+  if (!s.n_out && !s.n_hidden && !m->trace) return;
 
   encode_after_mlps(m, e, *before, m->final_norm, n);
   barrier(e);
+  encode_trace(m, e, c.layers, n);
   if (s.n_hidden) encode_gather(m, e, s.hidden_rows, s.hidden, s.n_hidden);
   if (!s.n_out) return;
   encode_gather(m, e, s.out_rows, m->last, s.n_out);
@@ -1718,3 +1732,18 @@ const uint16_t* ulm_logits(ulm_engine* m, int slot) {
 const uint16_t* ulm_hidden(ulm_engine* m, int slot) {
   return (const uint16_t*)m->slots[slot].hidden.contents;
 }
+
+int ulm_set_trace(ulm_engine* m, int on) {
+  @autoreleasepool {
+    for (const Slot& s : m->slots)
+      if (s.commands) return fail("a step is still running");
+    m->trace = nil;
+    if (!on) return 0;
+    if (!m->keep && !(m->keep = m->pipeline("keep"))) return -1;
+    const uint64_t bytes = (uint64_t)(m->c.layers + 1) * m->c.max_tokens * m->c.dim * 2;
+    m->trace = [m->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    return m->trace ? 0 : fail("not enough memory for the hidden states");
+  }
+}
+
+const uint16_t* ulm_trace(ulm_engine* m) { return (const uint16_t*)m->trace.contents; }

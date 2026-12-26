@@ -60,6 +60,8 @@ def _library():
         ("ulm_wait", i, [p, i, p, C.POINTER(C.c_double)]),
         ("ulm_logits", p, [p, i]),
         ("ulm_hidden", p, [p, i]),
+        ("ulm_set_trace", i, [p, i]),
+        ("ulm_trace", p, [p]),
         ("ulm_multiply", i, [p, s, p, i, p]),
         ("ulm_uses_tensor", i, [p]),
         ("ulm_uses_int8", i, [p]),
@@ -551,6 +553,20 @@ class Model:
     def hidden(self, slot: int, rows: int) -> np.ndarray:
         """Copies the hidden states that a finished step kept, as float32."""
         return self._read(self._lib.ulm_hidden(self._handle, slot), 0, rows, self.config.dim)
+
+    def set_trace(self, on: bool):
+        """While on, every step keeps the hidden states between the layers. See trace."""
+        self._check(self._lib.ulm_set_trace(self._handle, on))
+
+    def trace(self, tokens: int) -> np.ndarray:
+        """Copies what the last step, which had this many tokens, kept as float32.
+
+        The shape is [layers + 1][tokens][dim], from the first layer's input to the last
+        one's output, before the final norm. Wait for the step first.
+        """
+        c = self.config
+        out = self._read(self._lib.ulm_trace(self._handle), 0, (c.layers + 1) * tokens, c.dim)
+        return out.reshape(c.layers + 1, tokens, c.dim)
 
     def _read(self, address: int, first: int, rows: int, width: int) -> np.ndarray:
         raw = (C.c_uint16 * (rows * width)).from_address(address + first * width * 2)

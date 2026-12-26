@@ -95,6 +95,14 @@ const uint16_t* ulm_logits(ulm_engine* e, int slot);
 // The hidden states a finished step kept, after the final norm: [n_hidden][dim].
 const uint16_t* ulm_hidden(ulm_engine* e, int slot);
 
+// While on, every step also keeps the hidden states between the layers, in one place for all
+// steps. So wait for a step and read them before submitting the next. Changing it needs no
+// step in flight.
+int ulm_set_trace(ulm_engine* e, int on);
+// What the last step with n tokens kept: [layers + 1][n][dim], from the first layer's input
+// to the last one's output, before the final norm. Null unless ulm_set_trace is on.
+const uint16_t* ulm_trace(ulm_engine* e);
+
 // Multiplies n tokens [n][in] by one matrix of the first layer, such as "q", the way a
 // step of n tokens does. y is [n][out]. "mlp" runs the whole plain MLP and "experts" the
 // router and the experts. "gate" and "up" keep 16-bit activations as they are only rounded

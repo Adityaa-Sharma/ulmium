@@ -120,6 +120,13 @@ models trained for it, as Qwen3-Embedding is. Ulmium adds no instructions to you
 texts. For search, the Qwen3-Embedding authors recommend writing queries as
 `Instruct: <task>\nQuery:<query>` and leaving documents as they are.
 
+### Hidden states
+
+Models such as LTX-2 use a language model to read their prompts, and want what each of its
+layers made of them. `llm.hidden_states(text)` returns that as an array
+`[layers + 1][tokens][dim]`, from the embeddings to the output of the last layer, before the
+final norm.
+
 ## Models
 
 Ulmium loads 4-bit and 8-bit MLX checkpoints of these families. Text only, for now.
