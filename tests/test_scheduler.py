@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from ulmium.blocks import BlockPool
+from ulmium.engine import plan_memory
 from ulmium.scheduler import Request, Scheduler, sample_cpu
 
 VOCAB, DIM = 1000, 8
@@ -326,3 +327,17 @@ def test_cpu_sampling_respects_top_k_and_top_p():
     p = Request([1], temperature=1.0, top_p=0.7, seed=0)
     assert {sample_cpu(logits, k) for _ in range(200)} == {0, 1}
     assert {sample_cpu(logits, p) for _ in range(200)} == {0, 1}
+
+
+def test_memory_plan():
+    """The context comes first, then the 8-bit tables, then room for more requests."""
+    mb = 2**20
+    # room, tables, bytes per block, context, requests, size asked for
+    assert plan_memory(1000 * mb, 100 * mb, mb, 3200, 4, None) == (400, 3200, True)
+    assert plan_memory(250 * mb, 100 * mb, mb, 3200, 4, None) == (150, 3200, True)
+    assert plan_memory(150 * mb, 100 * mb, mb, 3200, 4, None) == (150, 3200, False)
+    assert plan_memory(50 * mb, 100 * mb, mb, 3200, 4, None) == (50, 1600, False)
+    assert plan_memory(-50 * mb, 100 * mb, mb, 3200, 4, None) == (0, 0, False)
+    assert plan_memory(9000 * mb, 0, mb, 32000, 32, None) == (4096, 32000, True)
+    assert plan_memory(300 * mb, 100 * mb, mb, 3200, 4, 200 * mb) == (200, 3200, True)
+    assert plan_memory(250 * mb, 100 * mb, mb, 3200, 4, 200 * mb) == (200, 3200, False)
