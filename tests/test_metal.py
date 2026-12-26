@@ -240,7 +240,7 @@ MATRICES = {
 }
 
 
-@pytest.mark.parametrize("n", [1, 2, 3, 5, 8, 9, 16, 32, 63, 64, 65, 100, 128])
+@pytest.mark.parametrize("n", [1, 2, 3, 4, 5, 7, 8, 9, 16, 20, 32, 63, 64, 65, 100, 128])
 def test_multiply(loaded, n):
     """Every matrix on its own. The input is the same to the last bit, so 8-bit rounding
     must match the reference, which keeps the sum of every group exact like the engine."""
@@ -550,7 +550,9 @@ def test_broken_accelerator_kernels_are_reported(tmp_path, monkeypatch, capfd):
 
 def test_another_register_layout_is_reported(tmp_path, monkeypatch, capfd):
     """If a macOS update moves the accelerators' registers, prompts must stay right."""
-    checkpoint = Checkpoint(tmp_path, *CASES["qwen3-4bit"])
+    # Models this narrow normally use qmm_direct, so this is the only test of qmm_tensor8
+    # and qmm_tensor16. The wide MLP has enough groups for all the simdgroups of a tile.
+    checkpoint = Checkpoint(tmp_path, *CASES["qwen3-wide"])
 
     def move(source):
         expected = "i / (rows / 2) * 16"
@@ -565,8 +567,9 @@ def test_another_register_layout_is_reported(tmp_path, monkeypatch, capfd):
     error = capfd.readouterr().err
     assert "the prompt attention kernels do not match" in error
     assert "the 8-bit prompt kernels do not match" in error
+    assert "the small-batch kernels do not match" in error
     assert model.uses_tensor and not model.uses_int8
-    check_steps(checkpoint, model, (45, 100))
+    check_steps(checkpoint, model, (5, 18, 45, 100))
     model.close()
 
 
@@ -575,7 +578,7 @@ def test_fewer_threads_are_enough(tmp_path, monkeypatch, capfd):
     checkpoint = Checkpoint(tmp_path, *CASES["qwen3-4bit"])
 
     def limit(source):
-        for name in ("qmm_tensor", "qmm_int8", "mlp_int8", "prompt_attention"):
+        for name in ("qmm_tensor", "qmm_direct", "qmm_int8", "mlp_int8", "prompt_attention"):
             kernel = f"kernel void {name}("
             assert source.count(kernel) == 1
             source = source.replace(kernel, f"[[max_total_threads_per_threadgroup(32)]] {kernel}")
