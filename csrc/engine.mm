@@ -73,6 +73,18 @@ struct Layer {
   Span after_attention, after_plain, after_experts, after_mlps, router_norm, expert_norm;
   Span expert_scales, scale;
   id<MTLBuffer> keys = nil, values = nil;
+  int kind = 0;  // of attention
+};
+
+// A kind of attention, with kernels compiled for its sizes.
+struct Attention {
+  ulm_attention c;
+  id<MTLLibrary> library;
+  id<MTLBuffer> inv_freq;
+  id<MTLComputePipelineState> kv_write, rotate, single, prompt = nil;
+  int share = 1;  // query heads per threadgroup
+  int split = 1;  // simdgroups per query in the prompt kernel
+  int sgs = 16;   // simdgroups per threadgroup of the single-token kernel
 };
 
 // Everything the CPU writes for a step or reads back from it.
@@ -145,9 +157,10 @@ struct ulm_engine {
   std::vector<File> files;
   std::map<std::string, Tensor> tensors;
   std::map<std::string, id<MTLComputePipelineState>> pipelines;
-  id<MTLComputePipelineState> embed, norm, add_norm, swiglu, kv_write, rotate, attention,
-      prompt_attention, gather, sample;
+  id<MTLComputePipelineState> embed, norm, add_norm, swiglu, gather, sample;
   id<MTLComputePipelineState> add_attention = nil, add_mlps = nil;  // Gemma's norms
+  Attention attention[ULM_KINDS];
+  bool prompt_attention = false;  // every kind has its prompt kernel
   std::vector<Layer> layers;
   id<MTLComputePipelineState> mlp_int8 = nil;
   // For models with experts, with kernels for each tile size in kPairs.
@@ -155,7 +168,7 @@ struct ulm_engine {
   Linear embedding, head;
   Span final_norm;
   // up becomes the input of the down product, in 16 bits or rounded to 8.
-  id<MTLBuffer> inv_freq, h, x, q, rotated, k, v, a, d, gate, up, last, sums;
+  id<MTLBuffer> h, x, q, rotated, k, v, a, d, gate, up, last, sums;
   // Activations rounded to 8 bits, and a scale and a sum per group of them and of up.
   id<MTLBuffer> rounded, steps, mlp_steps;
   // The router's scores, and each pair of token and expert: its share of the result, its
@@ -166,9 +179,7 @@ struct ulm_engine {
   // unless a plain MLP runs at the same time.
   id<MTLBuffer> router_x, router_sums, expert_x, expert_rounded, expert_steps, mixed;
   bool tensor = false, has_accelerators = false;
-  bool direct = false;     // small tiles of 4-bit weights need no group sums
-  int share = 1;           // query heads per attention threadgroup
-  int attention_sgs = 16;  // simdgroups per attention threadgroup
+  bool direct = false;  // small tiles of 4-bit weights need no group sums
   Slot slots[ULM_SLOTS];
   int next_slot = 0;
   int previous_slot = 0;
@@ -179,6 +190,16 @@ struct ulm_engine {
                                           options:MTLResourceStorageModeShared];
     if (b) resident.push_back(b);
     return b;
+  }
+
+  id<MTLComputePipelineState> build(id<MTLLibrary> from, const char* name,
+                                    MTLFunctionConstantValues* values) {
+    NSError* error = nil;
+    id<MTLFunction> f = [from newFunctionWithName:@(name) constantValues:values error:&error];
+    id<MTLComputePipelineState> p =
+        f ? [device newComputePipelineStateWithFunction:f error:&error] : nil;
+    if (!p) fail(std::string("cannot build kernel ") + name + ": " + describe(error));
+    return p;
   }
 
   // The arguments up to tables become function constants 0 to 6.
@@ -198,16 +219,9 @@ struct ulm_engine {
     [values setConstantValue:&sg_cols type:MTLDataTypeInt atIndex:4];
     [values setConstantValue:&parts type:MTLDataTypeInt atIndex:5];
     [values setConstantValue:&tables type:MTLDataTypeBool atIndex:6];
-    NSError* error = nil;
-    id<MTLLibrary> from = router && router_library ? router_library : library;
-    id<MTLFunction> f = [from newFunctionWithName:@(name) constantValues:values error:&error];
     id<MTLComputePipelineState> p =
-        f ? [device newComputePipelineStateWithFunction:f error:&error] : nil;
-    if (!p) {
-      fail(std::string("cannot build kernel ") + name + ": " + describe(error));
-      return nil;
-    }
-    pipelines[key] = p;
+        build(router && router_library ? router_library : library, name, values);
+    if (p) pipelines[key] = p;
     return p;
   }
 
@@ -507,7 +521,8 @@ void encode_gather(ulm_engine* m, Encoder e, id<MTLBuffer> rows, id<MTLBuffer> o
 }
 
 void encode_attention(ulm_engine* m, Encoder e, const Layer& l, const Slot& s) {
-  const ulm_config& c = m->c;
+  const int heads = m->c.heads;
+  const Attention& a = m->attention[l.kind];
   bind(e, 0, m->rotated);
   bind(e, 2, s.pos);
   bind(e, 3, s.seq);
@@ -516,19 +531,24 @@ void encode_attention(ulm_engine* m, Encoder e, const Layer& l, const Slot& s) {
   bind(e, 6, l.values);
   bind(e, 7, m->a);
   if (s.n_runs) {
-    [e setComputePipelineState:m->prompt_attention];
+    [e setComputePipelineState:a.prompt];
     bind(e, 1, s.runs);
-    [e dispatchThreadgroups:MTLSizeMake(c.heads / m->share * s.n_runs, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(kRun * 2 * m->share, 1, 1)];
+    if (a.split > 1) {  // a threadgroup is one head with 16 tokens
+      [e setThreadgroupMemoryLength:a.split * 2 * 32 * m->c.block_tokens / 2 * 4 atIndex:0];
+      [e dispatchThreadgroups:MTLSizeMake(heads * 2 * s.n_runs, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(32 * a.split, 1, 1)];
+    } else {
+      [e dispatchThreadgroups:MTLSizeMake(heads / a.share * s.n_runs, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(kRun * 2 * a.share, 1, 1)];
+    }
   }
   if (s.n_singles) {
-    const int sgs = m->attention_sgs;
-    [e setComputePipelineState:m->attention];
+    [e setComputePipelineState:a.single];
     bind(e, 1, s.singles);
-    [e setThreadgroupMemoryLength:sgs * m->share * c.head_dim * 4 atIndex:0];
-    [e setThreadgroupMemoryLength:(sgs * m->share * 8 + 15) / 16 * 16 atIndex:1];
-    [e dispatchThreadgroups:MTLSizeMake(c.heads / m->share, s.n_singles, 1)
-        threadsPerThreadgroup:MTLSizeMake(sgs * 32, 1, 1)];
+    [e setThreadgroupMemoryLength:a.sgs * a.share * a.c.head_dim * 4 atIndex:0];
+    [e setThreadgroupMemoryLength:(a.sgs * a.share * 8 + 15) / 16 * 16 atIndex:1];
+    [e dispatchThreadgroups:MTLSizeMake(heads / a.share, s.n_singles, 1)
+        threadsPerThreadgroup:MTLSizeMake(a.sgs * 32, 1, 1)];
   }
 }
 
@@ -673,6 +693,7 @@ void encode_step(ulm_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int 
 
   const Layer* before = nullptr;
   for (Layer& l : m->layers) {
+    const Attention& a = m->attention[l.kind];
     if (before) encode_after_mlps(m, e, *before, l.attention_norm, n);
     else encode_norm(m, e, l.attention_norm, false, n);
     before = &l;
@@ -680,25 +701,25 @@ void encode_step(ulm_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int 
     if (encode_sums(m, e, l.q, m->x, n)) barrier(e);
     encode_linear(m, e, l.q, m->x, m->q, n);
     encode_linear(m, e, l.k, m->x, m->k, n);
-    encode_linear(m, e, l.v, m->x, m->v, n);
+    if (!a.c.shared_values) encode_linear(m, e, l.v, m->x, m->v, n);
     barrier(e);
 
-    [e setComputePipelineState:m->kv_write];
+    [e setComputePipelineState:a.kv_write];
     bind(e, 0, m->k);
-    bind(e, 1, m->v);
+    bind(e, 1, a.c.shared_values ? m->k : m->v);
     bind(e, 2, c.qk_norm ? l.k_norm : l.attention_norm);
-    bind(e, 3, m->inv_freq);
+    bind(e, 3, a.inv_freq);
     bind(e, 4, s.pos);
     bind(e, 5, s.seq);
     bind(e, 6, s.tables);
     bind(e, 7, l.keys);
     bind(e, 8, l.values);
-    [e dispatchThreadgroups:MTLSizeMake(c.kv_heads, n, 1)
+    [e dispatchThreadgroups:MTLSizeMake(a.c.kv_heads, n, 1)
         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
-    [e setComputePipelineState:m->rotate];
+    [e setComputePipelineState:a.rotate];
     bind(e, 0, m->q);
     bind(e, 1, c.qk_norm ? l.q_norm : l.attention_norm);
-    bind(e, 2, m->inv_freq);
+    bind(e, 2, a.inv_freq);
     bind(e, 3, s.pos);
     bind(e, 4, m->rotated);
     [e dispatchThreadgroups:MTLSizeMake(c.heads, n, 1)
@@ -870,6 +891,22 @@ bool make_int8_tables(ulm_engine* m) {
   return !commands.error;
 }
 
+// The shapes of a model for kernels.metal, which describes them.
+NSString* macros(const ulm_config& c, const Attention& a, int bits, bool attention_only) {
+  return [NSString
+      stringWithFormat:@"#define T %s\n#define BITS %d\n#define GROUP %d\n#define DIM %d\n"
+                        "#define HEADS %d\n#define KV_HEADS %d\n#define HEAD_DIM %d\n"
+                        "#define WINDOW %d\n#define VOCAB %d\n#define QK_NORM %d\n"
+                        "#define EPS %.9ef\n#define SHARE %d\n#define SPLIT %d\n"
+                        "#define BLOCK %d\n#define MAX_BLOCKS %d\n#define EXPERTS %d\n"
+                        "#define CHOSEN %d\n#define GEMMA %d\n#define SOFTCAP %.9ef\n"
+                        "#define ATTENTION_ONLY %d\n",
+                       c.bfloat ? "bfloat" : "half", bits, c.group, c.dim, c.heads, a.c.kv_heads,
+                       a.c.head_dim, a.c.window, c.vocab, c.qk_norm, c.eps, a.share, a.split,
+                       c.block_tokens, c.max_blocks, c.experts, c.chosen, c.gemma, c.softcap,
+                       attention_only];
+}
+
 }  // namespace
 
 const char* ulm_error(void) { return g_error.c_str(); }
@@ -893,6 +930,7 @@ int ulm_multiply(ulm_engine* m, const char* name, const uint16_t* x, int n, uint
     const bool mlp = experts || (m->c.hidden && !strcmp(name, "mlp"));
     if (!mlp && !all.count(name)) return fail(std::string("no matrix called ") + name);
     const Linear& l = mlp ? layer.o : *all[name];
+    if (!l.weight.buffer) return fail(std::string("the first layer has no matrix ") + name);
     const uint64_t rows = padded(n), size = (uint64_t)n * 2;
     const MTLResourceOptions shared = MTLResourceStorageModeShared;
     const int width = mlp ? m->c.dim : l.in, made = mlp ? m->c.dim : l.out;
@@ -930,7 +968,8 @@ int ulm_has_accelerators(ulm_engine* m) { return m->has_accelerators; }
 
 const char* ulm_device_name(ulm_engine* m) { return m->device_name.c_str(); }
 
-ulm_engine* ulm_create(const ulm_config* config, const char* source, const float* inv_freq) {
+ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32_t* layer_kinds,
+                       const float* inv_freq) {
   @autoreleasepool {
     const ulm_config& c = *config;
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -942,21 +981,17 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const float
       fail("steps of " + std::to_string(c.max_tokens) + " tokens are too long for this model");
       return nullptr;
     }
-    // Sharing more than 4 would only cost registers and threadgroup memory.
-    int share = MIN(4, c.heads / c.kv_heads);
-    while (c.heads / c.kv_heads % share) share--;
-    const auto source_for = [&](int bits) {
-      return [NSString
-          stringWithFormat:@"#define T %s\n#define BITS %d\n#define GROUP %d\n#define DIM %d\n"
-                            "#define HEADS %d\n#define KV_HEADS %d\n#define HEAD_DIM %d\n"
-                            "#define VOCAB %d\n#define QK_NORM %d\n#define EPS %.9ef\n"
-                            "#define SHARE %d\n#define BLOCK %d\n#define MAX_BLOCKS %d\n"
-                            "#define EXPERTS %d\n#define CHOSEN %d\n#define GEMMA %d\n"
-                            "#define SOFTCAP %.9ef\n#line 1\n%s",
-                           c.bfloat ? "bfloat" : "half", bits, c.group, c.dim, c.heads, c.kv_heads,
-                           c.head_dim, c.vocab, c.qk_norm, c.eps, share, c.block_tokens,
-                           c.max_blocks, c.experts, c.chosen, c.gemma, c.softcap, source];
-    };
+    Attention kinds[ULM_KINDS];
+    for (int i = 0; i < c.kinds; i++) {
+      Attention& a = kinds[i];
+      a.c = c.attention[i];
+      // Sharing more than 4 heads, or 4 of 128, would only cost registers and threadgroup
+      // memory.
+      const int per_kv = c.heads / a.c.kv_heads;
+      a.share = MAX(1, MIN(MIN(4, per_kv), 512 / a.c.head_dim));
+      while (per_kv % a.share) a.share--;
+      if (a.c.head_dim > 128 && a.c.head_dim % 128 == 0) a.split = a.c.head_dim / 128;
+    }
     // Our short macro names would break Apple's headers, so those come first.
     MTLCompileOptions* options = [MTLCompileOptions new];
     NSError* error = nil;
@@ -966,7 +1001,8 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const float
                          [device supportsFamily:(MTLGPUFamily)1010 /* Apple10 */];
       tensor = c.tensor && has_accelerators;
     }
-    const auto compile = [&](int bits) {
+    id<MTLLibrary> router_library = nil;
+    const auto compile = [&] {
       options.languageVersion = MTLLanguageVersion3_1;
       if (@available(macOS 26.4, *))
         if (tensor) options.languageVersion = MTLLanguageVersion4_0;
@@ -975,20 +1011,25 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const float
                     "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
                     "#define TENSOR 1\n"
                  : @"#include <metal_stdlib>\n#define TENSOR 0\n";
-      return [device newLibraryWithSource:[headers stringByAppendingString:source_for(bits)]
-                                  options:options
-                                    error:&error];
+      const auto library = [&](const Attention& a, int bits, bool attention_only) {
+        NSString* text = [NSString stringWithFormat:@"%@%@#line 1\n%s", headers,
+                                                    macros(c, a, bits, attention_only), source];
+        return [device newLibraryWithSource:text options:options error:&error];
+      };
+      for (int i = 0; i < c.kinds; i++)
+        if (!(kinds[i].library = library(kinds[i], c.bits, i > 0))) return false;
+      if (c.experts && c.router_bits != c.bits)
+        if (!(router_library = library(kinds[0], c.router_bits, false))) return false;
+      return true;
     };
-    id<MTLLibrary> library = compile(c.bits);
-    if (!library && tensor) {  // the older kernels still work, but nobody should miss this
+    bool compiled = compile();
+    if (!compiled && tensor) {  // the older kernels still work, but nobody should miss this
       fprintf(stderr, "ulmium: the neural accelerator kernels do not compile, "
                       "using the slower ones: %s\n", describe(error).c_str());
       tensor = false;
-      library = compile(c.bits);
+      compiled = compile();
     }
-    const bool other_router = c.experts && c.router_bits != c.bits;
-    id<MTLLibrary> router_library = library && other_router ? compile(c.router_bits) : nil;
-    if (!library || (other_router && !router_library)) {
+    if (!compiled) {
       fail("cannot compile kernels: " + describe(error));
       return nullptr;
     }
@@ -998,26 +1039,36 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const float
     m->device = device;
     m->device_name = device.name.UTF8String;
     m->queue = [device newCommandQueue];
-    m->library = library;
+    m->library = kinds[0].library;
     m->router_library = router_library;
     m->tensor = tensor;
     m->has_accelerators = has_accelerators;
-    m->share = share;
     const uint64_t n = padded(c.max_tokens), two = 2;
     // The output matrix always uses the 16-bit kernels, whose tiles have 32 rows.
     const uint64_t outputs = (c.max_outputs + 31) / 32 * 32;
-    m->inv_freq = m->allocate(c.head_dim / 2 * sizeof(float));
+    uint64_t q_out = 0, kv_out = 0;  // of the widest kind
+    bool whole_tiles = true;
+    for (int i = 0; i < c.kinds; i++) {
+      Attention& a = m->attention[i] = kinds[i];
+      const uint64_t bytes = a.c.head_dim / 2 * sizeof(float);
+      a.inv_freq = m->allocate(bytes);
+      memcpy(a.inv_freq.contents, inv_freq, bytes);
+      inv_freq += a.c.head_dim / 2;
+      q_out = MAX(q_out, (uint64_t)c.heads * a.c.head_dim);
+      kv_out = MAX(kv_out, (uint64_t)a.c.kv_heads * a.c.head_dim);
+      whole_tiles = whole_tiles && a.c.kv_heads * a.c.head_dim % 64 == 0;
+    }
     m->h = m->allocate(n * c.dim * two);
     m->x = m->allocate(n * c.dim * two);
     m->d = m->allocate(n * c.dim * two);
-    m->q = m->allocate(n * c.heads * c.head_dim * two);
+    m->q = m->allocate(n * q_out * two);
     // A run can start at any token, and its tile reads 32 rows.
-    m->rotated = m->allocate((n + kRun) * c.heads * c.head_dim * two);
-    m->a = m->allocate(n * c.heads * c.head_dim * two);
-    m->k = m->allocate(n * c.kv_heads * c.head_dim * two);
-    m->v = m->allocate(n * c.kv_heads * c.head_dim * two);
+    m->rotated = m->allocate((n + kRun) * q_out * two);
+    m->a = m->allocate(n * q_out * two);
+    m->k = m->allocate(n * kv_out * two);
+    m->v = m->allocate(n * kv_out * two);
     m->last = m->allocate(outputs * c.dim * two);
-    const uint64_t widest = MAX(MAX(c.dim, c.hidden), c.heads * c.head_dim);
+    const uint64_t widest = MAX((uint64_t)MAX(c.dim, c.hidden), q_out);
     m->sums = m->allocate(MAX(n, outputs) * (widest / c.group) * sizeof(float));
     if (c.hidden) {
       m->gate = m->allocate(n * c.hidden * two);
@@ -1046,7 +1097,7 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const float
     const bool fits = c.bits == 4 && c.group == 64;
     m->direct = tensor && fits && c.dim < kDirectWidth &&
                 slots_match(m, "direct_check", "small-batch", "ones that need group sums");
-    if (tensor && c.int8 && fits && c.kv_heads * c.head_dim % 64 == 0 &&
+    if (tensor && c.int8 && fits && whole_tiles &&
         slots_match(m, "slot_check", "8-bit prompt", "16-bit ones")) {
       m->rounded = m->allocate(n * widest);
       m->steps = m->allocate(n * (widest / c.group) * 2 * sizeof(float));
@@ -1069,10 +1120,12 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const float
       s.out = m->allocate(c.max_outputs * 4);
       s.logits = m->allocate(c.vocab % 8 ? 0 : outputs * c.vocab * two);
     }
-    const uint64_t kv_bytes =
-        (uint64_t)c.blocks * c.kv_heads * c.block_tokens * c.head_dim * two;
     m->layers.resize(c.layers);
     for (Layer& l : m->layers) {
+      l.kind = *layer_kinds++;
+      const ulm_attention& a = c.attention[l.kind];
+      const uint64_t kv_bytes =
+          (uint64_t)c.blocks * a.kv_heads * c.block_tokens * a.head_dim * two;
       l.keys = m->allocate(kv_bytes);
       l.values = m->allocate(kv_bytes);
       if (!l.keys || !l.values) {
@@ -1081,7 +1134,6 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const float
         return nullptr;
       }
     }
-    memcpy(m->inv_freq.contents, inv_freq, c.head_dim / 2 * sizeof(float));
     return m;
   }
 }
@@ -1125,7 +1177,6 @@ int ulm_set_tensor(ulm_engine* m, const char* name, int file, uint64_t offset, u
 int ulm_finalize(ulm_engine* m) {
   @autoreleasepool {
     const ulm_config& c = m->c;
-    const int q_out = c.heads * c.head_dim, kv_out = c.kv_heads * c.head_dim;
     if (!load_tensors(m)) return -1;
     if (!m->find("model.embed_tokens", c.dim, c.vocab, m->embedding, kNever)) return -1;
     if (!m->find("model.norm.weight", c.dim * 2, m->final_norm)) return -1;
@@ -1137,9 +1188,11 @@ int ulm_finalize(ulm_engine* m) {
     for (int i = 0; i < c.layers; i++) {
       Layer& l = m->layers[i];
       const std::string p = "model.layers." + std::to_string(i) + ".";
+      const ulm_attention& a = c.attention[l.kind];
+      const int q_out = c.heads * a.head_dim, kv_out = a.kv_heads * a.head_dim;
       if (!m->find(p + "self_attn.q_proj", c.dim, q_out, l.q, kAlone) ||
           !m->find(p + "self_attn.k_proj", c.dim, kv_out, l.k, kAlone) ||
-          !m->find(p + "self_attn.v_proj", c.dim, kv_out, l.v, kAlone) ||
+          (!a.shared_values && !m->find(p + "self_attn.v_proj", c.dim, kv_out, l.v, kAlone)) ||
           !m->find(p + "self_attn.o_proj", q_out, c.dim, l.o, kAlone))
         return -1;
       if (c.hidden && (!m->find(p + "mlp.gate_proj", c.dim, c.hidden, l.gate, kMlp) ||
@@ -1163,8 +1216,8 @@ int ulm_finalize(ulm_engine* m) {
                    vector("post_attention_layernorm.weight", c.dim,
                           c.gemma ? l.after_attention : l.mlp_norm);
       if (c.qk_norm)
-        found = found && vector("self_attn.q_norm.weight", c.head_dim, l.q_norm) &&
-                vector("self_attn.k_norm.weight", c.head_dim, l.k_norm);
+        found = found && vector("self_attn.q_norm.weight", a.head_dim, l.q_norm) &&
+                vector("self_attn.k_norm.weight", a.head_dim, l.k_norm);
       if (c.gemma)
         found = found && vector("pre_feedforward_layernorm.weight", c.dim, l.mlp_norm) &&
                 vector("post_feedforward_layernorm.weight", c.dim, l.after_mlps) &&
@@ -1192,9 +1245,9 @@ int ulm_finalize(ulm_engine* m) {
       for (const Layer& l : m->layers)
         for (const Linear* i : {&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down, &l.expert_gate,
                                 &l.expert_up, &l.expert_down}) {
+          if (!i->int8_table) continue;
           enough = enough && (!i->int8 || max_threads(i->int8) >= 128);
-          enough = enough && (!i->int8_table ||
-                              max_threads(m->pipeline("int8_table", i->in, i->out)) >= 256);
+          enough = enough && max_threads(m->pipeline("int8_table", i->in, i->out)) >= 256;
         }
       if (!report_threads(enough, "8-bit prompt", "16-bit ones")) m->rounded = nil;
     }
@@ -1233,30 +1286,36 @@ int ulm_finalize(ulm_engine* m) {
       if (MIN(max_threads(m->add_attention), max_threads(m->add_mlps)) < 256)
         return fail("this GPU runs too few threads per threadgroup");
     }
-    m->kv_write = m->pipeline("kv_write");
-    m->rotate = m->pipeline("rotate");
-    m->attention = m->pipeline("attention");
-    if (m->tensor && slots_match(m, "attention_check", "prompt attention", "single-token ones") &&
-        !(m->prompt_attention = m->pipeline("prompt_attention")))
-      return -1;
-    if (m->prompt_attention &&
-        !report_threads(max_threads(m->prompt_attention) >= kRun * 2 * m->share,
-                        "prompt attention", "single-token ones"))
-      m->prompt_attention = nil;
+    m->prompt_attention =
+        m->tensor && slots_match(m, "attention_check", "prompt attention", "single-token ones");
+    const int memory = m->device.maxThreadgroupMemoryLength - 16;
+    bool enough = true;
+    for (int i = 0; i < c.kinds; i++) {
+      Attention& a = m->attention[i];
+      const auto build = [&](const char* name) {
+        return m->build(a.library, name, [MTLFunctionConstantValues new]);
+      };
+      a.kv_write = build("kv_write");
+      a.rotate = build("rotate");
+      a.single = build("attention");
+      if (!a.kv_write || !a.rotate || !a.single) return -1;
+      // As many simdgroups as the threadgroup memory and the kernel's registers allow.
+      a.sgs = MIN(MIN(16, memory / (a.share * (a.c.head_dim * 4 + 8))), max_threads(a.single) / 32);
+      if (a.sgs < 1) return fail("the attention heads are too large for this GPU");
+      if (!m->prompt_attention) continue;
+      if (!(a.prompt = build("prompt_attention"))) return -1;
+      const int threads = a.split > 1 ? 32 * a.split : kRun * 2 * a.share;
+      enough = enough && max_threads(a.prompt) >= threads;
+    }
+    if (!report_threads(enough, "prompt attention", "single-token ones"))
+      m->prompt_attention = false;
     m->gather = m->pipeline("gather");
     m->sample = m->pipeline("sample");
-    if (!m->embed || !m->norm || !m->add_norm || !m->swiglu || !m->kv_write || !m->rotate ||
-        !m->attention || !m->gather || !m->sample)
+    if (!m->embed || !m->norm || !m->add_norm || !m->swiglu || !m->gather || !m->sample)
       return -1;
     for (id<MTLComputePipelineState> p : {m->embed, m->norm, m->add_norm, m->swiglu, m->gather})
       if (max_threads(p) < 256)
         return fail("this GPU runs too few threads per threadgroup");
-    // As many simdgroups as the threadgroup memory and the kernel's registers allow.
-    const int memory = m->device.maxThreadgroupMemoryLength - 16;
-    const int fits = memory / (m->share * (c.head_dim * 4 + 8));
-    m->attention_sgs =
-        MIN(MIN(16, fits), (int)m->attention.maxTotalThreadsPerThreadgroup / 32);
-    if (m->attention_sgs < 1) return fail("the attention heads are too large for this GPU");
 
     // Keep weights and KV wired so that steps do not pay for residency.
     if (@available(macOS 15.0, *)) {

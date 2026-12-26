@@ -6,8 +6,19 @@
 extern "C" {
 #endif
 
+#define ULM_KINDS 2
+
+// The attention of some layers of a model.
 typedef struct {
-  int32_t vocab, dim, hidden, layers, heads, kv_heads, head_dim;
+  int32_t kv_heads, head_dim;
+  int32_t window;         // tokens that a token attends to, itself included, or 0 for all
+  int32_t shared_values;  // the keys, before their norm and rotation, are also the values
+} ulm_attention;
+
+typedef struct {
+  ulm_attention attention[ULM_KINDS];
+  int32_t kinds;  // how many of these the model has
+  int32_t vocab, dim, hidden, layers, heads;
   int32_t bits, group, qk_norm, bfloat;
   int32_t block_tokens;  // tokens per KV block
   int32_t blocks;        // KV blocks in the pool
@@ -20,7 +31,7 @@ typedef struct {
   int32_t chosen;        // experts that each token goes through
   int32_t expert_hidden; // hidden is the size of the plain MLP, or 0 if there are only experts
   int32_t router_bits;   // weight bits of the matrix that picks the experts
-  int32_t gemma;         // Gemma's norms, scales and activation function
+  int32_t gemma;         // Gemma's norms, scales, attention scores and activation function
   float eps;
   float softcap;         // limit of the logits, or 0
 } ulm_config;
@@ -36,7 +47,10 @@ typedef struct ulm_engine ulm_engine;
 // failure on this thread.
 const char* ulm_error(void);
 
-ulm_engine* ulm_create(const ulm_config* config, const char* kernel_source, const float* inv_freq);
+// layer_kinds has the index of each layer's attention, and inv_freq the head_dim / 2 rotary
+// frequencies of every kind, one after the other.
+ulm_engine* ulm_create(const ulm_config* config, const char* kernel_source,
+                       const int32_t* layer_kinds, const float* inv_freq);
 void ulm_destroy(ulm_engine* e);
 
 // Adds a safetensors file whose tensor data starts at data_start. Returns its index, or -1.
