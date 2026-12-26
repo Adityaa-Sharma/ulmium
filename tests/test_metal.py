@@ -47,6 +47,7 @@ class Checkpoint:
         kv_heads=2,
         sharpness=1.0,
         vocab=VOCAB,
+        hidden=HIDDEN,
     ):
         self.rng = np.random.default_rng(bits)
         self.qk_norm, self.bits, self.group, self.kind = qk_norm, bits, group, kind
@@ -64,16 +65,16 @@ class Checkpoint:
             self.linear(p + "self_attn.k_proj", kv_heads * HEAD_DIM, DIM)
             self.linear(p + "self_attn.v_proj", kv_heads * HEAD_DIM, DIM)
             self.linear(p + "self_attn.o_proj", DIM, heads * HEAD_DIM)
-            self.linear(p + "mlp.gate_proj", HIDDEN, DIM)
-            self.linear(p + "mlp.up_proj", HIDDEN, DIM)
-            self.linear(p + "mlp.down_proj", DIM, HIDDEN)
+            self.linear(p + "mlp.gate_proj", hidden, DIM)
+            self.linear(p + "mlp.up_proj", hidden, DIM)
+            self.linear(p + "mlp.down_proj", DIM, hidden)
             if qk_norm:
                 self.vector(p + "self_attn.q_norm", HEAD_DIM, sharpness)
                 self.vector(p + "self_attn.k_norm", HEAD_DIM)
         self.cfg = {
             "model_type": "qwen3" if qk_norm else "llama",
             "hidden_size": DIM,
-            "intermediate_size": HIDDEN,
+            "intermediate_size": hidden,
             "num_hidden_layers": LAYERS,
             "num_attention_heads": heads,
             "num_key_value_heads": kv_heads,
@@ -188,6 +189,8 @@ CASES = {
     # Attention scores that rise far above those of the first KV block. Not in bfloat,
     # which is too coarse for scores this large.
     "qwen3-sharp-f16": (4, True, "F16", True, 64, 4, 2, 8.0),
+    # Enough groups for as many simdgroups per tile as in real models.
+    "qwen3-wide": (4, True, "BF16", True, 64, 4, 2, 1.0, VOCAB, 1600),
 }
 
 
@@ -237,7 +240,7 @@ MATRICES = {
 }
 
 
-@pytest.mark.parametrize("n", [1, 2, 3, 5, 8, 16, 32, 63, 64, 65, 100, 128])
+@pytest.mark.parametrize("n", [1, 2, 3, 5, 8, 9, 16, 32, 63, 64, 65, 100, 128])
 def test_multiply(loaded, n):
     """Every matrix on its own. The input is the same to the last bit, so 8-bit rounding
     must match the reference, which keeps the sum of every group exact like the engine."""

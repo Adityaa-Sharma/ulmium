@@ -90,14 +90,15 @@ constexpr uint64_t kRefresh = NSEC_PER_SEC / 2, kKeepWarm = 180 * NSEC_PER_SEC;
 // Tiles may touch rows past the last token, so per-token buffers are padded.
 constexpr uint64_t padded(uint64_t rows) { return (rows + 63) / 64 * 64; }
 
+int max_threads(id<MTLComputePipelineState> p) { return (int)p.maxTotalThreadsPerThreadgroup; }
+
 // The compiler may allow a kernel fewer threads than it was written for, and running it with
-// more is undefined. Returns whether it has them, and says so if it does not.
-bool enough_threads(id<MTLComputePipelineState> p, int threads, const char* what,
-                    const char* instead) {
-  if ((int)p.maxTotalThreadsPerThreadgroup >= threads) return true;
-  fprintf(stderr, "ulmium: this GPU runs too few threads for the %s kernels, using the %s\n", what,
-          instead);
-  return false;
+// more is undefined. Says so if there are too few, and returns whether there are enough.
+bool report_threads(bool enough, const char* what, const char* instead) {
+  if (!enough)
+    fprintf(stderr, "ulmium: this GPU runs too few threads for the %s kernels, using the %s\n",
+            what, instead);
+  return enough;
 }
 
 }  // namespace
@@ -186,7 +187,7 @@ struct ulm_engine {
     if (out % 8) return true;  // the kernels cannot make it, so it only embeds tokens
     l.qmv = pipeline("qmv", in, out);
     if (!l.qmv) return false;
-    if (l.qmv.maxTotalThreadsPerThreadgroup < 64) {
+    if (max_threads(l.qmv) < 64) {
       fail("this GPU runs too few threads per threadgroup");
       return false;
     }
@@ -195,17 +196,21 @@ struct ulm_engine {
       if (!l.group_sums) return false;
       const char* names[] = {"qmm_tensor8", "qmm_tensor16", "qmm_tensor32"};
       for (int i = 0; i < 3; i++) {
-        // With fewer threads than that, fewer simdgroups share a tile.
+        // With fewer threads or less memory than that, fewer simdgroups share a tile.
         for (int parts = MIN(kParts[i], in / c.group);; parts /= 2) {
           l.tile[i] = pipeline(names[i], in, out, false, 1, 1, parts);
           l.parts[i] = parts;
           if (!l.tile[i]) return false;
-          if (parts == 1 || (int)l.tile[i].maxTotalThreadsPerThreadgroup >= 32 * parts) break;
+          const NSUInteger sums = (8 << i) * 32 * 4 * parts;
+          if (parts == 1 ||
+              (max_threads(l.tile[i]) >= 32 * parts &&
+               l.tile[i].staticThreadgroupMemoryLength + sums <= device.maxThreadgroupMemoryLength))
+            break;
         }
       }
       if (out % 64 == 0) {
         if (!(l.block = pipeline("qmm_tensor32", in, out, false, 2, 2))) return false;
-        if ((int)l.block.maxTotalThreadsPerThreadgroup < 128) l.block = nil;
+        if (max_threads(l.block) < 128) l.block = nil;
       }
       if (rounded && int8 != kNever) {
         l.round_input = pipeline("round_input", in, out);
@@ -220,7 +225,7 @@ struct ulm_engine {
     } else if (out % 32 == 0) {
       l.qmm = pipeline("qmm", in, out);
       if (!l.qmm) return false;
-      if (l.qmm.maxTotalThreadsPerThreadgroup < 128) l.qmm = nil;  // then qmv does it
+      if (max_threads(l.qmm) < 128) l.qmm = nil;  // then qmv does it
     }
     return true;
   }
@@ -845,12 +850,13 @@ int ulm_finalize(ulm_engine* m) {
     }
     if (m->rounded && !(m->mlp_int8 = m->pipeline("mlp_int8", c.dim, c.hidden))) return -1;
     if (m->rounded) {
-      id<MTLComputePipelineState> least = m->mlp_int8;
+      bool enough = max_threads(m->mlp_int8) >= 128;
       for (const Layer& l : m->layers)
-        for (const Linear* i : {&l.q, &l.k, &l.v, &l.o, &l.down})
-          if (i->int8.maxTotalThreadsPerThreadgroup < least.maxTotalThreadsPerThreadgroup)
-            least = i->int8;
-      if (!enough_threads(least, 128, "8-bit prompt", "16-bit ones")) m->rounded = nil;
+        for (const Linear* i : {&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down}) {
+          enough = enough && (!i->int8 || max_threads(i->int8) >= 128);
+          enough = enough && max_threads(m->pipeline("int8_table", i->in, i->out)) >= 256;
+        }
+      if (!report_threads(enough, "8-bit prompt", "16-bit ones")) m->rounded = nil;
     }
     if (!make_int8_tables(m)) return -1;
     m->embed = m->pipeline("embed");
@@ -863,16 +869,17 @@ int ulm_finalize(ulm_engine* m) {
     if (m->tensor && slots_match(m, "attention_check", "prompt attention", "single-token ones") &&
         !(m->prompt_attention = m->pipeline("prompt_attention")))
       return -1;
-    if (m->prompt_attention && !enough_threads(m->prompt_attention, kRun * 2 * m->share,
-                                               "prompt attention", "single-token ones"))
+    if (m->prompt_attention &&
+        !report_threads(max_threads(m->prompt_attention) >= kRun * 2 * m->share,
+                        "prompt attention", "single-token ones"))
       m->prompt_attention = nil;
     m->gather = m->pipeline("gather");
     m->sample = m->pipeline("sample");
     if (!m->embed || !m->norm || !m->add_norm || !m->swiglu || !m->kv_write || !m->rotate ||
         !m->attention || !m->gather || !m->sample)
       return -1;
-    for (id<MTLComputePipelineState> p : {m->embed, m->norm, m->add_norm, m->swiglu})
-      if (p.maxTotalThreadsPerThreadgroup < 256)
+    for (id<MTLComputePipelineState> p : {m->embed, m->norm, m->add_norm, m->swiglu, m->gather})
+      if (max_threads(p) < 256)
         return fail("this GPU runs too few threads per threadgroup");
     // As many simdgroups as the threadgroup memory and the kernel's registers allow.
     const int memory = m->device.maxThreadgroupMemoryLength - 16;
