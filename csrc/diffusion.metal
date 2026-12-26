@@ -549,22 +549,29 @@ kernel void attention(device Code* q [[buffer(0)]],
 template [[host_name("attention64")]] kernel decltype(attention<64>) attention<64>;
 template [[host_name("attention128")]] kernel decltype(attention<128>) attention<128>;
 
-// ---------------------------------------------------------------- images
+// ---------------------------------------------------------------- images and videos
 
 // Convolutions are products too: every one of their taps multiplies 16 neighbouring pixels by
-// a matrix. Images lie in memory so:
-//   maps     [y][x][channels], in 16 bits, with room for a multiple of 16 pixels per row
-//   codes    [group][1 + y + 1][1 + x + 1][64], with a border of zeros
-//   steps    [group][1 + y + 1][1 + x + 1], whose sums nobody needs
+// a matrix. Images are videos of one frame, and lie in memory so:
+//   maps     [frame][y][x][channels], in 16 bits, with room for a multiple of 16 pixels per row
+//   codes    [frame][group][2 + y + 1][1 + x + 1][64], with a border of zeros
+//   steps    [frame][group][2 + y + 1][1 + x + 1], whose sums nobody needs
 //   weights  [outputs / 64][group][tap][64 outputs][64], 8-bit without a bias
 //   factors  [outputs / 64][group][tap][64 outputs]
 //   sums     [channels / 64][threadgroup][16], sums and sums of squares of 4 channels each
-constant int TAPS [[function_constant(15)]];  // 9 or 1
+constant int TAPS [[function_constant(15)]];  // 27 with the frames before and after, 9 or 1
 constant int UP [[function_constant(16)]];  // repeats every pixel this many times each way
+constant int REPEAT [[function_constant(21)]];  // the first and last frame outside of the video
+// Outputs become pixels: this many each way, and frames, the very first of which is left out.
+constant int WIDER [[function_constant(22)]];
+constant int LONGER [[function_constant(23)]];
+constant int SUMMED [[function_constant(24)]];  // collects sums for a group norm
 
 struct Size {
-  int strip, rows, width, height, room;  // room is the padded width
+  int strip, rows, width, height, room, frames;  // room is the padded width
 };
+
+inline int room_for(int width) { return (width + ROWS - 1) / ROWS * ROWS; }
 
 // Sums for the next norm of a tile of 16 pixels x 64 channels.
 inline void sum_up(thread float4 (&v)[8], int valid, device float2* sums, uint sg, uint lane,
@@ -608,8 +615,9 @@ kernel void convolve(device Code* codes [[buffer(0)]],
                      threadgroup float2* shared [[threadgroup(0)]]) {
   const Place at(tg, sg, size.strip, size.rows);
   const int tile = at.tok / ROWS, across = size.room / ROWS;
-  const int y = tile / across, x = tile % across * ROWS;
-  const bool used = y < size.height;
+  const int frame = tile / across / size.height, y = tile / across % size.height;
+  const int x = tile % across * ROWS;
+  const bool used = frame < size.frames;
   const uint row = lane_row(lane), col = lane_col(lane);
   float4 acc[8];
 #pragma clang loop unroll(full)
@@ -617,15 +625,20 @@ kernel void convolve(device Code* codes [[buffer(0)]],
   if (used) {
     Product product;
     const int line = size.room + 2;
-    const long plane = long(line) * (size.height + 2);
+    const long plane = long(line) * (size.height + 3);
     const ulong part_of = ulong(at.out / 64) * (IN / GROUP) * TAPS;
     weights += part_of * 64 * GROUP;
     factors += part_of * 64 + col;
     for (int g = 0; g < IN / GROUP; g++) {
 #pragma clang loop unroll(full)
       for (int t = 0; t < TAPS; t++) {
-        const int dy = TAPS == 9 ? t / 3 - 1 : 0, dx = TAPS == 9 ? t % 3 - 1 : 0;
-        const long from = g * plane + long(y + 1 + dy) * line + x + 1 + dx;
+        // CAUSAL looks at two rows above instead of one above and one below.
+        const int dy = TAPS > 1 ? t / 3 % 3 - 1 - CAUSAL : 0, dx = TAPS > 1 ? t % 3 - 1 : 0;
+        int other = frame + (TAPS == 27 ? t / 9 - 1 : 0);
+        if (REPEAT) other = clamp(other, 0, size.frames - 1);
+        if (TAPS == 27 && (other < 0 || other >= size.frames)) continue;
+        const long from =
+            (long(other) * (IN / GROUP) + g) * plane + long(y + 2 + dy) * line + x + 1 + dx;
         CodeRows a(codes + from * GROUP, extents<int, GROUP, ROWS>());
         Weights w(weights + long(g * TAPS + t) * 64 * GROUP, extents<int, GROUP, 64>());
         auto part = product.template get_destination_cooperative_tensor<CodeRows, Weights, Dot>();
@@ -644,15 +657,29 @@ kernel void convolve(device Code* codes [[buffer(0)]],
 #pragma clang loop unroll(full)
     for (int k = 0; k < 8; k++) {
       const int out = at.out + col + k / 2 * 16;
-      device half4* v =
-          (device half4*)(to + (ulong(y) * size.room + x + row + k % 2 * 8) * OUT + out);
+      const int px = x + row + k % 2 * 8;
       acc[k] += *(device const float4*)(bias + out);
+      if (WIDER * LONGER > 1) {
+        const int parts = WIDER * WIDER * LONGER, room = room_for(size.width * WIDER);
+        if (px >= size.width) continue;
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4; i++) {
+          const int o = out + i, f = frame * LONGER + o / (WIDER * WIDER) % LONGER - (LONGER > 1);
+          if (f < 0) continue;
+          const ulong line = ulong(f) * size.height * WIDER + y * WIDER + o / WIDER % WIDER;
+          to[(line * room + px * WIDER + o % WIDER) * (OUT / parts) + o / parts] = half(acc[k][i]);
+        }
+        continue;
+      }
+      device half4* v = (device half4*)(
+          to + ((ulong(frame) * size.height + y) * size.room + px) * OUT + out);
       if (ADDS) acc[k] += float4(*v);
       *v = half4(acc[k]);
     }
   }
-  sum_up(acc, used ? size.width - x : 0, sums + (at.out / 64 * size.rows + at.tok / 128) * 16, sg,
-         lane, shared);
+  if (SUMMED)
+    sum_up(acc, used ? size.width - x : 0, sums + (at.out / 64 * size.rows + at.tok / 128) * 16,
+           sg, lane, shared);
 }
 
 // Adds tokens to a map.
@@ -703,8 +730,33 @@ kernel void settle(device const float2* sums [[buffer(0)]],
   if (tid != 0) return;
   sum = 0;
   for (uint i = 0; i < sgs; i++) sum += shared[i];
-  sum /= float(size.width) * size.height * (IN / 32);
+  sum /= float(size.width) * size.height * size.frames * (IN / 32);
   norms[tg] = float2(sum.x, rsqrt(max(sum.y - sum.x * sum.x, 0.0f) + LAYER_EPS));
+}
+
+// Rounds 4 channels of a pixel. A simdgroup has 128 of them.
+inline void round_pixel(float4 v, device Code* codes, device float2* steps, int first, int frame,
+                        int y, int x, constant int* c, uint lane) {
+  const float4 m = abs(v);
+  float top = max(LIMIT * FLT_MIN, max(max(m.x, m.y), max(m.z, m.w)));
+#pragma clang loop unroll(full)
+  for (int bit = 1; bit < 16; bit *= 2) top = max(top, simd_shuffle_xor(top, bit));
+  const long line = c[2] + 2, plane = line * (c[1] + 3);
+  const long at = (long(frame) * (IN / GROUP) + first / GROUP) * plane + (y + 2) * line + x + 1;
+#if EXACT
+  *(device Code4*)(codes + at * GROUP + first % GROUP) = Code4(v * (LIMIT / top));
+#else
+  *(device Code4*)(codes + at * GROUP + first % GROUP) =
+      Code4(clamp(rint(v * (LIMIT / top)), -127.0f, 127.0f));
+#endif
+  if (lane % 16 != 0) return;
+  steps[at] = float2(top / LIMIT, 0);
+  // Pixels at the edge clear the border next to them. Zero steps are enough.
+  const int left = x == 0 ? -1 : 0, right = x == c[0] - 1 ? 1 : 0;
+  const int above = y == 0 ? -2 : 0, below = y == c[1] - 1 ? 1 : 0;
+  for (int i = above; i <= below; i++)
+    for (int j = left; j <= right; j++)
+      if (i != 0 || j != 0) steps[at + i * line + j] = 0;
 }
 
 // Makes the codes for a convolution, after a group norm and SiLU if NORMED. A simdgroup does
@@ -719,36 +771,77 @@ kernel void activate(device const half* from [[buffer(0)]],
                      uint3 tg [[threadgroup_position_in_grid]],
                      uint sg [[simdgroup_index_in_threadgroup]],
                      uint lane [[thread_index_in_simdgroup]]) {
-  const int x = tg.x * SGS + sg, y = tg.y, first = tg.z * 128 + lane * 4;
+  const int x = tg.x * SGS + sg, y = tg.y % c[1], frame = tg.y / c[1];
+  const int first = tg.z * 128 + lane * 4;
   if (x >= c[0]) return;
-  float4 v = float4(
-      *(device const half4*)(from + (ulong(y / UP) * c[3] + x / UP) * IN + first));
+  const ulong line = ulong(frame) * (c[1] / UP) + y / UP;
+  float4 v = float4(*(device const half4*)(from + (line * c[3] + x / UP) * IN + first));
   if (NORMED) {
     const float2 norm = norms[first * 32 / IN];
     v = (v - norm.x) * norm.y * *(device const float4*)(scale + first) +
         *(device const float4*)(shift + first);
     v = v / (1.0f + exp(-v));
   }
-  const float4 m = abs(v);
-  float top = max(LIMIT * FLT_MIN, max(max(m.x, m.y), max(m.z, m.w)));
-#pragma clang loop unroll(full)
-  for (int bit = 1; bit < 16; bit *= 2) top = max(top, simd_shuffle_xor(top, bit));
-  const long line = c[2] + 2, plane = line * (c[1] + 2);
-  const long at = first / GROUP * plane + (y + 1) * line + x + 1;
-#if EXACT
-  *(device Code4*)(codes + at * GROUP + first % GROUP) = Code4(v * (LIMIT / top));
-#else
-  *(device Code4*)(codes + at * GROUP + first % GROUP) =
-      Code4(clamp(rint(v * (LIMIT / top)), -127.0f, 127.0f));
-#endif
-  if (lane % 16 != 0) return;
-  steps[at] = float2(top / LIMIT, 0);
-  // Pixels at the edge clear the border next to them. Zero steps are enough.
-  const int left = x == 0 ? -1 : 0, right = x == c[0] - 1 ? 1 : 0;
-  const int above = y == 0 ? -1 : 0, below = y == c[1] - 1 ? 1 : 0;
-  for (int i = above; i <= below; i++)
-    for (int j = left; j <= right; j++)
-      if (i != 0 || j != 0) steps[at + i * line + j] = 0;
+  round_pixel(v, codes, steps, first, frame, y, x, c, lane);
+}
+
+// The same after an RMS norm over the channels of each pixel. A threadgroup does some pixels.
+kernel void activate_pixels(device const half* from [[buffer(0)]],
+                            device Code* codes [[buffer(1)]],
+                            device float2* steps [[buffer(2)]],
+                            constant int* c [[buffer(3)]],  // width, height, padded width
+                            uint2 tg [[threadgroup_position_in_grid]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint sgs [[simdgroups_per_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            threadgroup float* shared [[threadgroup(0)]]) {
+  const int per = IN / 128, x = tg.x * (sgs / per) + sg / per;
+  const int y = tg.y % c[1], frame = tg.y / c[1], first = sg % per * 128 + lane * 4;
+  float4 v = 0;
+  if (x < c[0]) v = float4(*(device const half4*)(from + (ulong(tg.y) * c[2] + x) * IN + first));
+  float square = simd_sum(dot(v, v));
+  if (per > 1) {
+    shared[sg] = square;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    square = 0;
+    for (int i = 0; i < per; i++) square += shared[sg / per * per + i];
+  }
+  if (x >= c[0]) return;
+  v *= rsqrt(square / IN + 1e-8f);
+  round_pixel(v / (1.0f + exp(-v)), codes, steps, first, frame, y, x, c, lane);
+}
+
+// map = silu(map + norm(from)). A thread does 4 channels.
+kernel void add_normed(device const half* from [[buffer(0)]],
+                       device const float2* norms [[buffer(1)]],
+                       device const float* scale [[buffer(2)]],
+                       device const float* shift [[buffer(3)]],
+                       device half* map [[buffer(4)]],
+                       constant int* c [[buffer(5)]],  // padded width
+                       uint2 tg [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]]) {
+  const int first = tid * 4;
+  const ulong at = (ulong(tg.y) * c[0] + tg.x) * IN + first;
+  const float2 norm = norms[first * 32 / IN];
+  const float4 v = (float4(*(device const half4*)(from + at)) - norm.x) * norm.y *
+                       *(device const float4*)(scale + first) +
+                   *(device const float4*)(shift + first);
+  const float4 sum = ADDS ? v + float4(*(device half4*)(map + at)) : v;
+  *(device half4*)(map + at) = half4(sum / (1.0f + exp(-sum)));
+}
+
+// The colors of 4 x 4 pixels from 48 channels, in 8 bits.
+kernel void show(device const half* from [[buffer(0)]],
+                 device uchar* pixels [[buffer(1)]],  // [frame][y][x][3]
+                 constant int* c [[buffer(2)]],       // width, padded width
+                 uint2 p [[thread_position_in_grid]]) {
+  if (int(p.x) >= c[0]) return;
+  from += (ulong(p.y) * c[1] + p.x) * IN;
+  for (int i = 0; i < 48; i++) {
+    const ulong line = ulong(p.y) * 4 + i % 4;
+    const float v = clamp(float(from[i]), -1.0f, 1.0f);
+    pixels[(line * c[0] * 4 + p.x * 4 + i / 4 % 4) * 3 + i / 16] = uchar(rint((v + 1) * 127.5f));
+  }
 }
 
 // A map after its group norm, as a stream of tokens. A thread does 4 channels.
@@ -816,6 +909,36 @@ kernel void quantize(device const T* weights [[buffer(0)]],  // [OUT][IN]
   }
   table[to] = bfloat2(scale, bias);
 }
+// The same for convolutions, without biases. What the kernels need beyond the real sizes is 0.
+template <typename T>
+kernel void quantize_taps(device const T* weights [[buffer(0)]],  // [output][tap][input]
+                          device char4* tiles [[buffer(1)]],
+                          device bfloat* factors [[buffer(2)]],
+                          constant int* c [[buffer(3)]],  // the real outputs and inputs
+                          uint2 p [[thread_position_in_grid]]) {
+  const int group = p.x / TAPS, tap = p.x % TAPS, out = p.y;
+  const ulong to = (ulong(out / 64) * (IN / GROUP * TAPS) + p.x) * 64 + out % 64;
+  float w[GROUP], top = 0;
+  for (int i = 0; i < GROUP; i++) {
+    const int in = group * GROUP + i;
+    const bool real = out < c[0] && in < c[1];
+    w[i] = real ? float(weights[(ulong(out) * TAPS + tap) * c[1] + in]) : 0.0f;
+    top = max(top, abs(w[i]));
+  }
+  // A little more than needed, as factors have 16 bits.
+  const bfloat factor = bfloat(max(top * (1.004f / 127), 1e-30f));
+  for (int i = 0; i < 16; i++) {
+    const float4 v(w[i * 4], w[i * 4 + 1], w[i * 4 + 2], w[i * 4 + 3]);
+    tiles[to * 16 + i] = char4(clamp(rint(v / float(factor)), -127.0f, 127.0f));
+  }
+  factors[to] = factor;
+}
+template [[host_name("quantize_taps_F32")]] kernel decltype(quantize_taps<float>)
+    quantize_taps<float>;
+template [[host_name("quantize_taps_BF16")]] kernel decltype(quantize_taps<bfloat>)
+    quantize_taps<bfloat>;
+template [[host_name("quantize_taps_F16")]] kernel decltype(quantize_taps<half>)
+    quantize_taps<half>;
 template [[host_name("quantize_F32")]] kernel decltype(quantize<float>) quantize<float>;
 template [[host_name("quantize_BF16")]] kernel decltype(quantize<bfloat>) quantize<bfloat>;
 template [[host_name("quantize_F16")]] kernel decltype(quantize<half>) quantize<half>;

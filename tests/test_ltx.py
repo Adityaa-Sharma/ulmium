@@ -3,7 +3,7 @@
 import numpy as np
 
 from test_diffusion import Files, kernels, layer_norm, off, rng, silu  # noqa: F401
-from ulmium import ltx
+from ulmium import ltx, video
 from ulmium.diffusion import Checkpoint, wave
 
 VIDEO, AUDIO, HEADS = 4096, 2048, 32
@@ -214,3 +214,138 @@ def test_connector(kernels, tmp_path):  # noqa: F811
             x = x + mlp(f.real, block + "ff.net.0.proj", block + "ff.net.2", rms(x))
         print(kind, off(result, rms(x)))
         assert off(result, rms(x)) < 0.02
+
+
+def convolve(x, w, b, before, repeat=False):
+    """x is [frame][y][x][in] and w [out][frames][y][x][in]. before is the padding there."""
+    size = w.shape[1:4]
+    pads = [(n, k - 1 - n) for n, k in zip(before, size, strict=True)]
+    x = np.pad(x, [pads[0], (0, 0), (0, 0), (0, 0)], "edge" if repeat else "constant")
+    x = np.pad(x, [(0, 0), *pads[1:], (0, 0)])
+    views = np.lib.stride_tricks.sliding_window_view(x, size, (0, 1, 2))
+    return np.einsum("fyxitkl,otkli->fyxo", views, w, optimize=True) + b
+
+
+class Convolutions(Files):
+    def convolution(self, name, outputs, size, inputs):
+        w = rng.normal(size=(outputs, *size, inputs)) / (np.prod(size) * inputs) ** 0.5
+        self.vector(name + ".weight", w)
+        self.vector(name + ".bias", 0.1 * rng.normal(size=outputs))
+
+    def run(self, name, x, before=(1, 1, 1), repeat=False):
+        w = self.real[name + ".weight"]
+        w = w if w.ndim == 5 else w[:, None]
+        before = before if w.shape[2] > 1 else (0, 0, 0)
+        return convolve(x, w, self.real[name + ".bias"], before, repeat)
+
+
+def shuffle(x, wider, longer):
+    f, h, w, c = x.shape
+    c //= wider * wider * longer
+    x = x.reshape(f, h, w, c, longer, wider, wider).transpose(0, 4, 1, 5, 2, 6, 3)
+    x = x.reshape(f * longer, h * wider, w * wider, c)
+    return x[1:] if longer > 1 else x
+
+
+def test_upscaler(kernels, tmp_path):  # noqa: F811
+    f, dim, cube = Convolutions(), 128, (3, 3, 3)
+    f.convolution("up.initial_conv", dim, cube, 128)
+    f.convolution("up.upsampler.0", 4 * dim, (3, 3), dim)
+    f.convolution("up.final_conv", 128, cube, dim)
+    names = ["up.res_blocks.0.", "up.post_upsample_res_blocks.0."]
+    for at in names:
+        for i in "12":
+            f.convolution(f"{at}conv{i}", dim, cube, dim)
+    for name in ["up.initial_norm"] + [f"{at}norm{i}" for at in names for i in "12"]:
+        f.vector(name + ".weight", rng.uniform(0.5, 1.5, dim))
+        f.vector(name + ".bias", 0.1 * rng.normal(size=dim))
+    f.write(tmp_path / "up.safetensors")
+
+    def norm(name, x):
+        g = x.reshape(-1, 32, dim // 32)
+        g = (g - g.mean((0, 2))[:, None]) / np.sqrt(g.var((0, 2))[:, None] + 1e-5)
+        return g.reshape(x.shape) * f.real[name + ".weight"] + f.real[name + ".bias"]
+
+    def block(at, x):
+        y = silu(norm(at + "norm1", f.run(at + "conv1", x)))
+        return silu(x + norm(at + "norm2", f.run(at + "conv2", y)))
+
+    latents = rng.normal(size=(3, 5, 7, 128)).astype(np.float32)
+    x = block(names[0], silu(norm("up.initial_norm", f.run("up.initial_conv", latents))))
+    x = shuffle(f.run("up.upsampler.0", x, (0, 1, 1)), 2, 1)
+    want = f.run("up.final_conv", block(names[1], x))
+    got = video.Upscaler(kernels, Checkpoint(tmp_path))(latents)
+    print(off(got, want))
+    assert got.shape == want.shape and off(got, want) < 0.03
+
+
+def test_video_decoder(kernels, tmp_path):  # noqa: F811
+    f, cube = Convolutions(), (3, 3, 3)
+    f.vector("vae.per_channel_statistics.mean", rng.normal(size=128))
+    f.vector("vae.per_channel_statistics.std", rng.uniform(0.5, 1.5, 128))
+    f.convolution("vae.conv_in.conv", 256, cube, 128)
+    sizes = 256, 256, 128, 128, 128
+    for i, dim in enumerate(sizes):
+        for x in "12":
+            f.convolution(f"vae.up_blocks.{2 * i}.res_blocks.0.conv{x}.conv", dim, cube, dim)
+        if i < 4:
+            wider, longer = video.VideoDecoder.GROWS[i]
+            f.convolution(f"vae.up_blocks.{2 * i + 1}.conv.conv",
+                          sizes[i + 1] * wider**2 * longer, cube, dim)  # fmt: skip
+    f.convolution("vae.conv_out.conv", 48, cube, 128)
+    f.write(tmp_path / "vae.safetensors")
+
+    def run(name, x):
+        return f.run(f"vae.{name}.conv", x, repeat=True)
+
+    latents = rng.normal(size=(2, 2, 3, 128)).astype(np.float32)
+    x = latents * f.real["vae.per_channel_statistics.std"]
+    x = run("conv_in", x + f.real["vae.per_channel_statistics.mean"])
+    for i in range(5):
+        at = f"up_blocks.{2 * i}.res_blocks.0.conv"
+        x = x + run(at + "2", silu(rms(run(at + "1", silu(rms(x, 1e-8))), 1e-8)))
+        if i < 4:
+            x = shuffle(run(f"up_blocks.{2 * i + 1}.conv", x), *video.VideoDecoder.GROWS[i])
+    x = run("conv_out", silu(rms(x, 1e-8)))
+    n, h, w, _ = x.shape
+    x = x.reshape(n, h, w, 3, 4, 4).transpose(0, 1, 5, 2, 4, 3).reshape(n, h * 4, w * 4, 3)
+    want = (np.clip(x, -1, 1) + 1) * 127.5
+    got = video.VideoDecoder(kernels, Checkpoint(tmp_path))(latents)
+    print(np.abs(got - want).mean(), want.std())
+    assert got.shape == want.shape == (9, 64, 96, 3)
+    assert np.abs(got - want).mean() < 0.03 * want.std()
+
+
+def test_audio_decoder(kernels, tmp_path):  # noqa: F811
+    f, square = Convolutions(), (3, 3)
+    f.vector("audio.per_channel_statistics.mean_of_means", rng.normal(size=128))
+    f.vector("audio.per_channel_statistics.std_of_means", rng.uniform(0.5, 1.5, 128))
+    f.convolution("audio.decoder.conv_in.conv", 256, square, 8)
+    blocks = [("mid.block_1", 256, 256), ("mid.block_2", 256, 256)]
+    blocks += [("up.2.block.0", 256, 256), ("up.1.block.0", 256, 256), ("up.0.block.0", 256, 128)]
+    for at, inputs, outputs in blocks:
+        f.convolution(f"audio.decoder.{at}.conv1.conv", outputs, square, inputs)
+        f.convolution(f"audio.decoder.{at}.conv2.conv", outputs, square, outputs)
+        if inputs != outputs:
+            f.convolution(f"audio.decoder.{at}.nin_shortcut.conv", outputs, (1, 1), inputs)
+    for i in (1, 2):
+        f.convolution(f"audio.decoder.up.{i}.upsample.conv.conv", 256, square, 256)
+    f.convolution("audio.decoder.conv_out.conv", 2, square, 128)
+    f.write(tmp_path / "audio.safetensors")
+
+    def run(name, x):
+        return f.run(f"audio.decoder.{name}.conv", x, (0, 2, 1))
+
+    latents = rng.normal(size=(5, 128)).astype(np.float32)
+    x = latents * f.real["audio.per_channel_statistics.std_of_means"]
+    x = x + f.real["audio.per_channel_statistics.mean_of_means"]
+    x = run("conv_in", x.reshape(1, 5, 8, 16).transpose(0, 1, 3, 2))
+    for at, inputs, outputs in blocks:
+        y = run(at + ".conv2", silu(rms(run(at + ".conv1", silu(rms(x))))))
+        x = y + (run(at + ".nin_shortcut", x) if inputs != outputs else x)
+        if at[:4] in ("up.2", "up.1"):
+            x = run(at[:4] + ".upsample.conv", x.repeat(2, 1).repeat(2, 2))[:, 1:]
+    want = run("conv_out", silu(rms(x)))[0]
+    got = video.AudioDecoder(kernels, Checkpoint(tmp_path))(latents)
+    print(off(got, want), got.shape)
+    assert got.shape == want.shape == (17, 64, 2) and off(got, want) < 0.03

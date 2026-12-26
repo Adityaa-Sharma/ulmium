@@ -8,35 +8,123 @@ from .gpu import Program
 
 class Convolution:
     def __init__(self, k: Kernels, checkpoint: Checkpoint, name):
-        w = checkpoint.read(name + ".weight")
-        if w.shape[1] != w.shape[2]:
-            w = w.transpose(0, 2, 3, 1)  # to [outputs][height][width][inputs]
-        self.real_outputs, kernel, _, inputs = w.shape
-        self.taps = kernel**2
+        shape, kind = checkpoint.shape(name + ".weight"), checkpoint.kind(name + ".weight")
+        if shape[1] != shape[2]:
+            # The inputs come second, and the kernels want them last.
+            w = checkpoint.read(name + ".weight").transpose(0, 2, 3, 1)
+            shape, kind, source = w.shape, "F32", k.floats(w)
+        else:
+            source = k.gpu.memory(checkpoint.size(name + ".weight"))
+            checkpoint.read_into(name + ".weight", source)
+        self.real_outputs, *kernel, inputs = shape
+        self.real_inputs = inputs
+        self.taps = int(np.prod(kernel))
         # Kernels take 64 outputs and 128 inputs at a time.
-        self.outputs, self.inputs = -(-w.shape[0] // 64) * 64, -(-inputs // 128) * 128
-        full = np.zeros((self.outputs, self.taps, self.inputs), np.float32)
-        full[: len(w), :, :inputs] = w.reshape(len(w), self.taps, inputs)
-        # To [outputs / 64][group][tap][64 outputs][64].
-        full = full.reshape(-1, 64, self.taps, self.inputs // GROUP, GROUP)
-        full = full.transpose(0, 3, 2, 1, 4)
-        # Factors in 16 bits, rounded up so that no weight is larger than 127 of them.
-        factors = np.abs(full).max(-1) / 127
-        bits = (np.maximum(factors, 1e-30).view(np.uint32) + 0xFFFF) >> 16
-        factors = (bits << 16).view(np.float32)
-        self.weights = k.gpu.put(np.rint(full / factors[..., None]).astype(np.int8))
-        self.factors = k.gpu.put(bits.astype(np.uint16))
+        self.outputs = -(-self.real_outputs // 64) * 64
+        self.inputs = -(-inputs // 128) * 128
+        size = self.outputs * self.taps * self.inputs
+        self.weights, self.factors = k.gpu.memory(size), k.gpu.memory(size // GROUP * 2)
+        p = Program()
+        pipeline = k._pipeline(
+            k.exact, "quantize_taps_" + kind, IN=self.inputs, OUT=self.outputs, TAPS=self.taps
+        )
+        p.add(pipeline, [source, self.weights, self.factors], [self.real_outputs, inputs],
+              (1, self.outputs), self.inputs // GROUP * self.taps)  # fmt: skip
+        k.gpu.run(p)
+        source.free()
         bias = np.zeros(self.outputs, np.float32)
-        bias[: len(w)] = checkpoint.read(name + ".bias")
+        bias[: self.real_outputs] = checkpoint.read(name + ".bias")
         self.bias = k.floats(bias)
 
 
-class Decoder:
+class Maps:
+    """The operations on a video or an image, whose size may change on the way."""
+
+    def __init__(self, kernels: Kernels, lib):
+        self.k, self.lib = kernels, lib
+        self.frames = 1
+        self.memory = []
+
+    def resize(self, frames, height, width):
+        self.frames, self.height, self.width = frames, height, width
+        self.room = -(-width // ROWS) * ROWS
+
+    def allocate(self, a, b, codes, channels, tiles):
+        """a and b are the elements of two maps, and the rest is for codes and sums."""
+        gpu = self.k.gpu
+        sizes = [a * 2, b * 2, codes * self.k.code_bytes(self.lib), codes // GROUP * 8]
+        sizes += [tiles * 128 * -(-channels // 64)] * 2 + [32 * 8]
+        self.memory = [gpu.memory(size) for size in sizes]
+        self.a, self.b, self.codes, self.steps, self.sums, self.other_sums, self.norms = self.memory
+
+    def free(self):
+        for m in self.memory:
+            m.free()
+        self.memory = []
+
+    def count(self):
+        """Pixels with padding, those of codes, and threadgroups for 128 pixels."""
+        pixels = self.frames * self.height * self.room
+        return (
+            pixels,
+            self.frames * (self.height + 3) * (self.room + 2),
+            -(-pixels // PAD_PIXELS),
+        )
+
+    def _size(self, channels):
+        """Constants and threadgroups for tiles of an image."""
+        rows = self.count()[2]
+        columns = channels // 64
+        strip = STRIP if columns % STRIP == 0 else columns
+        size = [strip, rows, self.width, self.height, self.room, self.frames]
+        return size, (columns * rows,)
+
+    def settle(self, channels):
+        settle = self.k._pipeline(self.lib, "settle", IN=channels)
+        self.p.add(settle, [self.sums, self.norms], self._size(channels)[0], (32,), 256, (64,))
+
+    def _activate(self, channels, source, norm=None, up=1):
+        """Fills codes from a map, after settling the sums of its norm."""
+        k, p = self.k, self.p
+        if norm:
+            self.settle(channels)
+        before = self.room
+        if up > 1:
+            self.resize(1, self.height * up, self.width * up)
+        pipeline = k._pipeline(self.lib, "activate", IN=channels, NORMED=int(bool(norm)), UP=up)
+        memory = [source, self.norms, *(norm or (k.ones, k.zeros)), self.codes, self.steps]
+        groups = -(-self.width // SGS), self.frames * self.height, channels // 128
+        p.add(pipeline, memory, [self.width, self.height, self.room, before], groups, 32 * SGS)
+
+    def _activate_pixels(self, channels, source):
+        """The same after a norm for each pixel."""
+        sgs = max(SGS, channels // 128)
+        pixels = sgs // (channels // 128)
+        pipeline = self.k._pipeline(self.lib, "activate_pixels", IN=channels)
+        groups = -(-self.width // pixels), self.frames * self.height
+        self.p.add(pipeline, [source, self.codes, self.steps],
+                   [self.width, self.height, self.room], groups, 32 * sgs, (64,))  # fmt: skip
+
+    def _convolve(self, c: Convolution, to, adds=False, wider=1, longer=1, **constants):
+        """Multiplies the codes. Outputs may become more pixels and frames of fewer channels."""
+        pipeline = self.k._pipeline(
+            self.lib, "convolve", IN=c.inputs, OUT=c.outputs, TAPS=c.taps, ADDS=int(adds),
+            WIDER=wider, LONGER=longer, **constants,
+        )  # fmt: skip
+        size, groups = self._size(c.outputs)
+        memory = [self.codes, self.steps, c.weights, c.factors, c.bias, to, self.sums]
+        self.p.add(pipeline, memory, size, groups, 32 * SGS, (16 * SGS * 8,))
+        if wider * longer > 1:
+            frames = self.frames * longer - (longer > 1)
+            self.resize(frames, self.height * wider, self.width * wider)
+
+
+class Decoder(Maps):
     """Maps of size height x width go through resnets, and grow in three places."""
 
     def __init__(self, kernels: Kernels, checkpoint: Checkpoint, prefix="decoder."):
-        self.k = k = kernels
-        c = checkpoint
+        super().__init__(kernels, kernels.fast)
+        k, c = kernels, checkpoint
 
         def norm(name):
             return [k.floats(c.read(f"{prefix}{name}.{x}")) for x in ("weight", "bias")]
@@ -72,38 +160,6 @@ class Decoder:
         k.loaded()
         self.size = None
 
-    def _size(self, conv_or_width):
-        """Constants and threadgroups for tiles of an image."""
-        rows = -(-self.height * self.room // PAD_PIXELS)
-        columns = conv_or_width // 64
-        strip = STRIP if columns % STRIP == 0 else columns
-        return [strip, rows, self.width, self.height, self.room], (columns * rows,)
-
-    def _activate(self, channels, source, norm=None, up=1):
-        """Fills codes from a map, after settling the sums of its norm."""
-        k, p = self.k, self.p
-        if norm:
-            constants, _ = self._size(channels)
-            settle = k._pipeline(k.fast, "settle", IN=channels)
-            p.add(settle, [self.sums, self.norms], constants, (32,), 256, (64,))
-        before = self.room
-        if up > 1:
-            self.width, self.height = self.width * up, self.height * up
-            self.room = -(-self.width // ROWS) * ROWS
-        pipeline = k._pipeline(k.fast, "activate", IN=channels, NORMED=int(bool(norm)), UP=up)
-        memory = [source, self.norms, *(norm or (k.ones, k.zeros)), self.codes, self.steps]
-        groups = -(-self.width // SGS), self.height, channels // 128
-        p.add(pipeline, memory, [self.width, self.height, self.room, before], groups, 32 * SGS)
-
-    def _convolve(self, c: Convolution, to, adds=False):
-        k = self.k
-        pipeline = k._pipeline(
-            k.fast, "convolve", IN=c.inputs, OUT=c.outputs, TAPS=c.taps, ADDS=int(adds)
-        )
-        constants, groups = self._size(c.outputs)
-        memory = [self.codes, self.steps, c.weights, c.factors, c.bias, to, self.sums]
-        self.p.add(pipeline, memory, constants, groups, 32 * SGS, (16 * SGS * 8,))
-
     def _resnet(self, block):
         norm1, conv1, norm2, conv2, short = block
         self._activate(conv1.inputs, self.a, norm1)
@@ -120,9 +176,7 @@ class Decoder:
     def _attend(self):
         k, p, lib = self.k, self.p, self.k.fast
         n, dim = self.width * self.height, self.attention[0][0].inputs
-        constants, _ = self._size(dim)
-        p.add(k._pipeline(lib, "settle", IN=dim), [self.sums, self.norms], constants, (32,), 256,
-              (64,))  # fmt: skip
+        self.settle(dim)
         p.add(k._pipeline(lib, "to_tokens", IN=dim),
               [self.a, self.norms, *self.attention_norm, self.stream],
               [self.width, self.room], (self.width, self.height), dim // 4)  # fmt: skip
@@ -145,43 +199,38 @@ class Decoder:
 
     def _start(self, height, width):
         k, gpu = self.k, self.k.gpu
-        if self.size:
-            for m in self.memory:
-                m.free()
+        self.free()
         self.size = height, width
-        code = k.code_bytes(k.fast)
         dim = self.first.outputs
         # The largest maps and codes, while walking through the blocks.
-        h, w, channels = height, width, dim
-        a, b, codes = h * (w + 16) * dim, h * (w + 16) * dim, (h + 2) * (w + 18) * dim
+        self.resize(1, height, width)
+        pixels, inner, tiles = self.count()
+        a, b, codes, channels = pixels * dim, pixels * dim, inner * dim, dim
         for resnets, up in self.blocks:
             for _, conv1, _, conv2, _ in resnets:
-                size = h * (w + 16)
-                a = max(a, size * max(conv1.inputs, conv2.outputs))
-                b = max(b, size * conv1.outputs)
-                codes = max(codes, (h + 2) * (w + 18) * max(conv1.inputs, conv2.inputs))
+                a = max(a, pixels * max(conv1.inputs, conv2.outputs))
+                b = max(b, pixels * conv1.outputs)
+                codes = max(codes, inner * max(conv1.inputs, conv2.inputs))
                 channels = conv2.outputs
             if up:
-                h, w = h * 2, w * 2
-                a = max(a, h * (w + 16) * up.outputs)
-                codes = max(codes, (h + 2) * (w + 18) * channels)
-        n = padded(height * width)
-        tiles = -(-h * (w + 16) // PAD_PIXELS) * 16 * 8
-        self.memory = [
+                self.resize(1, self.height * 2, self.width * 2)
+                pixels, inner, tiles = self.count()
+                a, codes = max(a, pixels * up.outputs), max(codes, inner * channels)
+        self.allocate(a, b, codes, dim, tiles)
+        n, code = padded(height * width), k.code_bytes(self.lib)
+        more = [
             gpu.memory(size)
             for size in (
-                a * 2, b * 2, codes * code, codes // GROUP * 8, tiles * dim // 64,
-                tiles * dim // 64, 32 * 8, n * dim * 4, 3 * n * dim * 2, n * dim * code, n * 4,
-                n * dim * code, n * 4, n * dim * code, n * dim // GROUP * 8, n * dim * 4,
+                n * dim * 4, 3 * n * dim * 2, n * dim * code, n * 4, n * dim * code, n * 4,
+                n * dim * code, n * dim // GROUP * 8, n * dim * 4,
             )
         ]  # fmt: skip
-        (self.a, self.b, self.codes, self.steps, self.sums, self.other_sums, self.norms,
-         self.stream, self.heads, q, qs, key, ks, tokens, token_steps,
-         self.still) = self.memory  # fmt: skip
+        self.memory += more
+        (self.stream, self.heads, q, qs, key, ks, tokens, token_steps, self.still) = more
         self.q, self.k_, self.token_codes = (q, qs), (key, ks), (tokens, token_steps)
         self.still.array(np.float32, n * dim // 2, 2)[:] = 1, 0
 
-        self.height, self.width, self.room = height, width, -(-width // ROWS) * ROWS
+        self.resize(1, height, width)
         p = self.p = Program()
         self._activate(self.first.inputs, self.b)
         self._convolve(self.first, self.a)

@@ -17,8 +17,9 @@ STRIP = 8
 # In the order of their numbers in diffusion.metal.
 CONSTANTS = (
     "IN OUT GOAL STRIDE TOKENS TO_GROUPS TO_FIRST SPLIT NORM ADDS WIDTH PAIRED NORMED CAUSAL SHARE "
-    "TAPS UP LOUD WHOLE STILL GATED"
+    "TAPS UP LOUD WHOLE STILL GATED REPEAT WIDER LONGER SUMMED"
 ).split()
+ONE = "SPLIT", "SHARE", "UP", "WIDER", "LONGER", "SUMMED"  # these are 1 if nobody sets them
 HEADS, STREAM, PLAIN = 0, 1, 2  # what products are for
 LAYER, RMS = 1, 2  # norms
 
@@ -178,7 +179,7 @@ class Kernels:
         return self.gpu.memory(n * self.code_bytes(lib)), self.gpu.memory(n // GROUP * 8)
 
     def _pipeline(self, lib, name, **constants):
-        values = [constants.get(c, 1 if c in ("SPLIT", "SHARE") else 0) for c in CONSTANTS]
+        values = [constants.get(c, int(c in ONE)) for c in CONSTANTS]
         return self.gpu.pipeline(lib, name, *values)
 
     def load(self, checkpoint: Checkpoint, name) -> Linear:
