@@ -232,10 +232,13 @@ class Model:
         weights = sum(f.stat().st_size for f in files)
         tables = 0
         if tensor and int8 and bits == 4 and group == 64:
+            # Those of the experts take the place of their scales and biases.
             tables = 4 * sum(
                 math.prod(v["shape"])
                 for k, v in tensors.items()
-                if k.startswith("model.layers.") and k.endswith("_proj.scales")
+                if k.startswith("model.layers.")
+                and k.endswith("_proj.scales")
+                and ".switch_mlp." not in k
             )
         self._plan(weights, tables, block_bytes, max_seqs, kv_gb)
         source = (HERE / "kernels.metal").read_bytes()

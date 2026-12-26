@@ -5,9 +5,11 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <map>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "engine.h"
@@ -31,10 +33,16 @@ struct Span {
 };
 
 struct File {
-  id<MTLBuffer> buffer = nil;
-  void* map = nullptr;  // null when the data was copied into the buffer
+  std::string path;
+  uint64_t size = 0, data_start = 0;
+  void* map = nullptr;  // null when tensors must be copied into their buffers
   size_t map_size = 0;
-  uint64_t data_start = 0;  // offset of the tensor data within the buffer
+};
+
+struct Tensor {
+  int file = 0;
+  uint64_t offset = 0;  // in the file
+  Span span;
 };
 
 struct Linear {
@@ -125,8 +133,9 @@ struct ulm_engine {
   std::atomic<uint64_t> last_step{0};
   std::atomic<bool> resting{false};  // the refresh timer has stopped
   std::vector<id<MTLBuffer>> resident;
+  std::vector<id<MTLBuffer>> loading;  // only needed until the 8-bit tables exist
   std::vector<File> files;
-  std::map<std::string, Span> tensors;
+  std::map<std::string, Tensor> tensors;
   std::map<std::string, id<MTLComputePipelineState>> pipelines;
   id<MTLComputePipelineState> embed, norm, add_norm, swiglu, kv_write, rotate, attention,
       prompt_attention, gather, sample;
@@ -194,7 +203,7 @@ struct ulm_engine {
       fail("missing tensor " + name);
       return false;
     }
-    span = it->second;
+    span = it->second.span;
     return true;
   }
 
@@ -657,6 +666,64 @@ bool slots_match(ulm_engine* m, const char* kernel, const char* what, const char
   return ok;
 }
 
+// Whether a tensor is only read to make the 8-bit tables. The experts' kernels find their
+// scales and biases there, and these take a tenth of the model's memory.
+bool only_for_tables(ulm_engine* m, const std::string& name) {
+  return m->rounded && name.find(".switch_mlp.") != std::string::npos && !name.ends_with(".weight");
+}
+
+// Bytes start to stop of a file. They stay in the file if they can, as macOS may then take
+// the memory back while the model rests.
+Span load(ulm_engine* m, const File& f, uint64_t start, uint64_t stop) {
+  if (f.map) {
+    const uint64_t page = getpagesize(), first = start / page * page;
+    id<MTLBuffer> b = [m->device newBufferWithBytesNoCopy:(char*)f.map + first
+                                                   length:(stop - first + page - 1) / page * page
+                                                  options:MTLResourceStorageModeShared
+                                              deallocator:nil];
+    if (b) return {b, start - first};
+  }
+  id<MTLBuffer> b = [m->device newBufferWithLength:MAX(stop - start, 16ull)
+                                           options:MTLResourceStorageModeShared];
+  const int fd = open(f.path.c_str(), O_RDONLY);
+  for (uint64_t done = start; b && done < stop;) {
+    const ssize_t got =
+        pread(fd, (char*)b.contents + done - start, MIN(stop - done, 1ull << 30), done);
+    if (got <= 0) b = nil;
+    else done += got;
+  }
+  if (fd >= 0) close(fd);
+  return {b, 0};
+}
+
+// Puts the tensors into buffers. Neighbours in a file share one if they are needed equally long.
+bool load_tensors(ulm_engine* m) {
+  std::vector<std::pair<Tensor*, bool>> all;  // and whether it is only for the tables
+  for (auto& [name, t] : m->tensors) all.push_back({&t, only_for_tables(m, name)});
+  std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) {
+    return std::tie(a.first->file, a.first->offset) < std::tie(b.first->file, b.first->offset);
+  });
+  for (size_t i = 0, end; i < all.size(); i = end) {
+    const auto [first, brief] = all[i];
+    const File& f = m->files[first->file];
+    uint64_t stop = f.size;
+    for (end = i + 1; end < all.size() && all[end].first->file == first->file; end++)
+      if (all[end].second != brief) {
+        stop = all[end].first->offset;
+        break;
+      }
+    const Span span = load(m, f, first->offset, stop);
+    if (!span.buffer) {
+      fail("cannot load " + f.path);
+      return false;
+    }
+    (brief ? m->loading : m->resident).push_back(span.buffer);
+    for (size_t j = i; j < end; j++)
+      all[j].first->span = {span.buffer, span.offset + all[j].first->offset - first->offset};
+  }
+  return true;
+}
+
 bool make_int8_tables(ulm_engine* m) {
   if (!m->rounded) return true;
   id<MTLCommandBuffer> commands = [m->queue commandBuffer];
@@ -884,13 +951,10 @@ void ulm_destroy(ulm_engine* m) {
       dispatch_source_cancel(m->refresh);
       dispatch_sync(m->refresh_queue, ^{});  // wait for a refresh that is running
     }
-    std::vector<File> files = m->files;
-    for (File& f : m->files) f.buffer = nil;
+    const std::vector<File> files = m->files;
     delete m;
-    for (File& f : files) {
-      f.buffer = nil;
+    for (const File& f : files)
       if (f.map) munmap(f.map, f.map_size);
-    }
   }
 }
 
@@ -903,40 +967,17 @@ int ulm_add_file(ulm_engine* m, const char* path, uint64_t data_start) {
       close(fd);
       return fail(std::string("cannot read ") + path);
     }
-    const uint64_t size = st.st_size;
     File f;
+    f.path = path;
+    f.size = st.st_size;
+    f.data_start = data_start;
     if (data_start % 16 == 0) {
       const size_t page = getpagesize();
-      f.map_size = (size + page - 1) / page * page;
+      f.map_size = (f.size + page - 1) / page * page;
       void* map = mmap(nullptr, f.map_size, PROT_READ, MAP_SHARED, fd, 0);
-      if (map != MAP_FAILED) {
-        f.map = map;
-        f.data_start = data_start;
-        f.buffer = [m->device newBufferWithBytesNoCopy:map
-                                                length:f.map_size
-                                               options:MTLResourceStorageModeShared
-                                           deallocator:nil];
-        if (!f.buffer) {
-          munmap(map, f.map_size);
-          f.map = nullptr;
-        }
-      }
-    }
-    if (!f.buffer) {  // misaligned data, or the file could not be mapped
-      const uint64_t bytes = size - data_start;
-      f.data_start = 0;
-      f.buffer = [m->device newBufferWithLength:MAX(bytes, 16ull)
-                                        options:MTLResourceStorageModeShared];
-      for (uint64_t done = 0; f.buffer && done < bytes;) {
-        ssize_t got = pread(fd, (char*)f.buffer.contents + done,
-                            MIN(bytes - done, 1ull << 30), data_start + done);
-        if (got <= 0) f.buffer = nil;
-        else done += got;
-      }
+      if (map != MAP_FAILED) f.map = map;
     }
     close(fd);
-    if (!f.buffer) return fail(std::string("cannot load ") + path);
-    m->resident.push_back(f.buffer);
     m->files.push_back(f);
     return (int)m->files.size() - 1;
   }
@@ -945,8 +986,8 @@ int ulm_add_file(ulm_engine* m, const char* path, uint64_t data_start) {
 int ulm_set_tensor(ulm_engine* m, const char* name, int file, uint64_t offset) {
   if (file < 0 || file >= (int)m->files.size()) return fail("no such file");
   const File& f = m->files[file];
-  if (f.data_start + offset >= f.buffer.length) return fail(std::string("bad offset for ") + name);
-  m->tensors[name] = Span{f.buffer, f.data_start + offset};
+  if (f.data_start + offset >= f.size) return fail(std::string("bad offset for ") + name);
+  m->tensors[name] = Tensor{file, f.data_start + offset, Span()};
   return 0;
 }
 
@@ -954,6 +995,7 @@ int ulm_finalize(ulm_engine* m) {
   @autoreleasepool {
     const ulm_config& c = m->c;
     const int q_out = c.heads * c.head_dim, kv_out = c.kv_heads * c.head_dim;
+    if (!load_tensors(m)) return -1;
     if (!m->find("model.embed_tokens", c.dim, c.vocab, m->embedding, kNever)) return -1;
     if (!m->find("model.norm.weight", m->final_norm)) return -1;
     if (m->tensors.count("lm_head.weight")) {
@@ -1006,6 +1048,12 @@ int ulm_finalize(ulm_engine* m) {
       if (!report_threads(enough, "8-bit prompt", "16-bit ones")) m->rounded = nil;
     }
     if (!make_int8_tables(m)) return -1;
+    if (m->rounded && c.experts)
+      for (Layer& l : m->layers)
+        for (Linear* i : {&l.gate, &l.up, &l.down}) i->scales = i->biases = Span();
+    if (!m->rounded) m->resident.insert(m->resident.end(), m->loading.begin(), m->loading.end());
+    m->loading.clear();
+    m->tensors.clear();
     if (c.experts) {
       const char *in[] = {"expert_in1", "expert_in4"}, *out[] = {"expert_out1", "expert_out4"};
       const bool tables = m->rounded != nil;

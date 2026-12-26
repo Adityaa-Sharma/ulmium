@@ -140,7 +140,8 @@ class Checkpoint:
         self.raw[name + ".biases"] = (self.kind, biases)
         self.w[name] = np.repeat(s, self.group, axis=-1) * q + np.repeat(b, self.group, axis=-1)
 
-    def save(self, path):
+    def save(self, path, offset=0):
+        """The data starts at this offset from a multiple of 16 bytes."""
         header, data = {}, b""
         for name, (kind, a) in self.raw.items():
             start = len(data)
@@ -151,6 +152,7 @@ class Checkpoint:
                 "data_offsets": [start, len(data)],
             }
         text = json.dumps(header).encode()
+        text += b" " * ((offset - 8 - len(text)) % 16)
         path.write_bytes(len(text).to_bytes(8, "little") + text + data)
 
     def forward(self, tokens, rounded=None):
@@ -425,6 +427,16 @@ def test_int8_extremes(tmp_path, value):
         close(got, checkpoint.forward(tokens)[-1], near)
     else:
         assert not np.isfinite(got).any()
+    model.close()
+
+
+@pytest.mark.parametrize("case", ["qwen3-4bit", "mixture-4bit"])
+def test_unaligned_file(tmp_path, case):
+    """The GPU cannot read the tensors of such a file in place."""
+    checkpoint = Checkpoint(tmp_path, *CASES[case])
+    checkpoint.save(tmp_path / "model.safetensors", offset=1)
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05)
+    check_steps(checkpoint, model, (1, 45, 100))
     model.close()
 
 
