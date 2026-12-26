@@ -21,7 +21,9 @@ class Build(build_py):
                 ["clang++", "-std=c++20", "-O3", "-fobjc-arc", "-Wall", "-shared", "-fPIC"]
                 + ["-arch", "arm64", "-mmacosx-version-min=14.0"]
                 + ["-framework", "Metal", "-framework", "Foundation"]
-                + [str(ROOT / "csrc" / name) for name in ("engine.mm", "gpu.mm")]
+                + ["-framework", "AVFoundation", "-framework", "CoreMedia"]
+                + ["-framework", "CoreVideo", "-framework", "AudioToolbox"]
+                + [str(ROOT / "csrc" / name) for name in ("engine.mm", "gpu.mm", "movie.mm")]
                 + ["-o", str(PACKAGE / "libengine.dylib")]
             )
         super().run()

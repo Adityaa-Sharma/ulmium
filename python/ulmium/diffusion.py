@@ -48,11 +48,11 @@ class Linear:
 
 
 class Checkpoint:
-    """The tensors of a folder of safetensors files."""
+    """The tensors of a safetensors file, or of all that are in a folder."""
 
     def __init__(self, path: Path):
         self.tensors = {}
-        for file in sorted(path.glob("*.safetensors")):
+        for file in sorted(path.glob("*.safetensors")) if path.is_dir() else [path]:
             header, start = read_header(file)
             for name, t in header.items():
                 first, end = t["data_offsets"]
