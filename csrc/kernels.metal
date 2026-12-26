@@ -649,10 +649,55 @@ kernel void rotate(device const T* q [[buffer(0)]],
   for (int i = 0; i < PER; i++) out[src + lane * PER + i] = T(r[i] * rsqrt(float(HEAD_DIM)));
 }
 
+// A running softmax for each query of a threadgroup of single-token attention. Scores
+// are relative to the best one so far.
+struct Running {
+  float best[SHARE], total[SHARE], acc[SHARE][PER];
+};
+
+// Takes N neighbouring keys of one KV block and their values, starting at element `at`.
+template <int N>
+inline void attend(device const T* keys, device const T* values, ulong at,
+                   thread const float (&q)[SHARE][PER], thread Running& run) {
+  float k[N][PER], v[N][PER];
+#pragma clang loop unroll(full)
+  for (int n = 0; n < N; n++) {
+#pragma clang loop unroll(full)
+    for (int i = 0; i < PER; i++) {
+      k[n][i] = keys[at + n * HEAD_DIM + i];
+      v[n][i] = values[at + n * HEAD_DIM + i];
+    }
+  }
+#pragma clang loop unroll(full)
+  for (int r = 0; r < SHARE; r++) {
+    float s[N], top = run.best[r];
+#pragma clang loop unroll(full)
+    for (int n = 0; n < N; n++) {
+      float part = 0;
+#pragma clang loop unroll(full)
+      for (int i = 0; i < PER; i++) part += q[r][i] * k[n][i];
+      s[n] = simd_sum(part);
+      top = max(top, s[n]);
+    }
+    const float keep = exp(run.best[r] - top);
+    run.best[r] = top;
+    run.total[r] *= keep;
+#pragma clang loop unroll(full)
+    for (int i = 0; i < PER; i++) run.acc[r][i] *= keep;
+#pragma clang loop unroll(full)
+    for (int n = 0; n < N; n++) {
+      const float add = exp(s[n] - top);
+      run.total[r] += add;
+#pragma clang loop unroll(full)
+      for (int i = 0; i < PER; i++) run.acc[r][i] += add * v[n][i];
+    }
+  }
+}
+
 // Attention for single tokens. SHARE query heads that read the same KV head make
-// one threadgroup, so each key and value is read once for all of them. Simdgroup
-// i of n takes every n-th key and keeps a running softmax per query, and the
-// partial results are merged at the end. A token attends to positions 0..pos of
+// one threadgroup, so each key and value is read once for all of them. The simdgroups
+// take turns through the keys and keep a running softmax per query, and the partial
+// results are merged at the end. A token attends to positions 0..pos of
 // its own sequence, so no mask is needed.
 kernel void attention(device const T* q [[buffer(0)]],
                       device const int* tokens [[buffer(1)]],
@@ -674,37 +719,28 @@ kernel void attention(device const T* q [[buffer(0)]],
   const int kv_head = tg.x * SHARE / (HEADS / KV_HEADS);
   const int p = pos[tok];
   device const int* table = tables + seq[tok] * MAX_BLOCKS;
-  float qv[SHARE][PER], acc[SHARE][PER], best[SHARE], total[SHARE];
+  float qv[SHARE][PER];
+  Running run;
   for (int r = 0; r < SHARE; r++) {
-    best[r] = LOWEST;
-    total[r] = 0;
+    run.best[r] = LOWEST;
+    run.total[r] = 0;
     for (int i = 0; i < PER; i++) {
       qv[r][i] = q[src + r * HEAD_DIM + lane * PER + i];
-      acc[r][i] = 0;
+      run.acc[r][i] = 0;
     }
   }
-  for (int j = sg; j <= p; j += sgs) {
+  // With many query heads per KV head, a simdgroup waits less for memory if it reads two
+  // keys at a time. With few, that costs more than it saves.
+  constexpr int TURN = SHARE > 2 ? 2 : 1;
+  for (int j = sg * TURN; j <= p; j += sgs * TURN) {
     const ulong at = kv_offset(table, j, kv_head) + lane * PER;
-    float k[PER], v[PER];
-    for (int i = 0; i < PER; i++) {
-      k[i] = kc[at + i];
-      v[i] = vc[at + i];
-    }
-#pragma clang loop unroll(full)
-    for (int r = 0; r < SHARE; r++) {
-      float s = 0;
-      for (int i = 0; i < PER; i++) s += qv[r][i] * k[i];
-      s = simd_sum(s);
-      const float top = max(best[r], s);
-      const float keep = exp(best[r] - top), add = exp(s - top);
-      best[r] = top;
-      total[r] = total[r] * keep + add;
-      for (int i = 0; i < PER; i++) acc[r][i] = acc[r][i] * keep + add * v[i];
-    }
+    if (j + TURN - 1 <= p) attend<TURN>(kc, vc, at, qv, run);
+    else attend<1>(kc, vc, at, qv, run);
   }
   for (int r = 0; r < SHARE; r++) {
-    for (int i = 0; i < PER; i++) outs[(sg * SHARE + r) * HEAD_DIM + lane * PER + i] = acc[r][i];
-    if (lane == 0) stats[sg * SHARE + r] = float2(best[r], total[r]);
+    const int at = (sg * SHARE + r) * HEAD_DIM + lane * PER;
+    for (int i = 0; i < PER; i++) outs[at + i] = run.acc[r][i];
+    if (lane == 0) stats[sg * SHARE + r] = float2(run.best[r], run.total[r]);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (int e = tid; e < SHARE * HEAD_DIM; e += sgs * 32) {
