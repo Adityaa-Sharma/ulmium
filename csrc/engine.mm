@@ -627,8 +627,10 @@ void encode_queries(ulm_engine* m, Encoder e, const Layer& l, const Slot& s) {
     [e setComputePipelineState:a.single];
     [e setThreadgroupMemoryLength:a.sgs * a.share * a.c.head_dim * 4 atIndex:0];
     [e setThreadgroupMemoryLength:(a.sgs * a.share * 8 + 15) / 16 * 16 atIndex:1];
-    // At most four parts, as each of them waits for the one before.
-    const int part = s.long_singles ? MAX(kOpen, (s.n_singles + 3) / 4) : s.n_singles;
+    // At most four parts, as each of them waits for the one before. If one threadgroup reads
+    // for all heads of a KV head, nothing is read twice.
+    const bool split = s.long_singles && a.share * a.c.kv_heads < heads;
+    const int part = split ? MAX(kOpen, (s.n_singles + 3) / 4) : s.n_singles;
     for (int i = 0; i < s.n_singles; i += part) {
       if (i) barrier(e);
       bind(e, 1, Span{s.singles, (uint64_t)i * 4});

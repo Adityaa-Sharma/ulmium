@@ -771,7 +771,7 @@ def test_sequences_come_and_go(loaded):
 @pytest.mark.parametrize("count", [4, 5, 9])
 def test_long_sequences_take_turns(tmp_path, count):
     """With many long sequences, attention for their next tokens goes in several parts."""
-    checkpoint = Checkpoint(tmp_path, *CASES["qwen3-10-2-heads"])
+    checkpoint = Checkpoint(tmp_path, *CASES["qwen3-12-2-heads"])
     model = Model(tmp_path, max_context=1024, max_seqs=9, max_tokens=128, kv_gb=0.1, int8=False)
     rng = np.random.default_rng(10)
     texts = [rng.integers(0, VOCAB, 550 + i) for i in range(count)]
