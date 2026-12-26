@@ -166,11 +166,8 @@ class AudioDecoder(Maps):
         super().__init__(kernels, kernels.exact)
         k, c = kernels, checkpoint
         root = _prefix(c, "decoder.conv_in.conv.weight")
-        # Some files have the statistics next to the decoder and some inside.
-        at = _prefix(c, "per_channel_statistics.mean_of_means")
-        at = at if at + "per_channel_statistics.mean_of_means" in c else root
         self.mean, self.deviation = (
-            c.read(f"{at}per_channel_statistics.{x}_of_means") for x in ("mean", "std")
+            c.read(f"{root}per_channel_statistics._{x}_of_means") for x in ("mean", "std")
         )
         root += "decoder."
 

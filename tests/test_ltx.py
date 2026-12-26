@@ -318,8 +318,8 @@ def test_video_decoder(kernels, tmp_path):  # noqa: F811
 
 def test_audio_decoder(kernels, tmp_path):  # noqa: F811
     f, square = Convolutions(), (3, 3)
-    f.vector("audio.per_channel_statistics.mean_of_means", rng.normal(size=128))
-    f.vector("audio.per_channel_statistics.std_of_means", rng.uniform(0.5, 1.5, 128))
+    f.vector("audio.per_channel_statistics._mean_of_means", rng.normal(size=128))
+    f.vector("audio.per_channel_statistics._std_of_means", rng.uniform(0.5, 1.5, 128))
     f.convolution("audio.decoder.conv_in.conv", 256, square, 8)
     blocks = [("mid.block_1", 256, 256), ("mid.block_2", 256, 256)]
     blocks += [("up.2.block.0", 256, 256), ("up.1.block.0", 256, 256), ("up.0.block.0", 256, 128)]
@@ -337,8 +337,8 @@ def test_audio_decoder(kernels, tmp_path):  # noqa: F811
         return f.run(f"audio.decoder.{name}.conv", x, (0, 2, 1))
 
     latents = rng.normal(size=(5, 128)).astype(np.float32)
-    x = latents * f.real["audio.per_channel_statistics.std_of_means"]
-    x = x + f.real["audio.per_channel_statistics.mean_of_means"]
+    x = latents * f.real["audio.per_channel_statistics._std_of_means"]
+    x = x + f.real["audio.per_channel_statistics._mean_of_means"]
     x = run("conv_in", x.reshape(1, 5, 8, 16).transpose(0, 1, 3, 2))
     for at, inputs, outputs in blocks:
         y = run(at + ".conv2", silu(rms(run(at + ".conv1", silu(rms(x))))))
