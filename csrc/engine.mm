@@ -655,7 +655,9 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const float
     m->tensor = tensor;
     m->has_accelerators = has_accelerators;
     m->share = share;
-    const uint64_t n = padded(c.max_tokens), outputs = padded(c.max_outputs), two = 2;
+    const uint64_t n = padded(c.max_tokens), two = 2;
+    // The output matrix always uses the 16-bit kernels, whose tiles have 32 rows.
+    const uint64_t outputs = (c.max_outputs + 31) / 32 * 32;
     m->inv_freq = m->allocate(c.head_dim / 2 * sizeof(float));
     m->h = m->allocate(n * c.dim * two);
     m->x = m->allocate(n * c.dim * two);
