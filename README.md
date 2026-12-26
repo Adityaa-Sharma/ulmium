@@ -1,6 +1,6 @@
 # Ulmium
 
-**A fast LLM inference engine for Apple silicon, with its own Metal kernels.**
+**A fast inference engine for Apple silicon, with its own Metal kernels.**
 
 Ulmium runs language models on your Mac and serves many requests at once, as vLLM and SGLang
 do on servers. It has an OpenAI-compatible server and a Python API. Everything from the
@@ -127,9 +127,35 @@ layers made of them. `llm.hidden_states(text)` returns that as an array
 `[layers + 1][tokens][dim]`, from the embeddings to the output of the last layer, before the
 final norm.
 
+### Images
+
+```sh
+ulmium image mflux-community/flux2-klein-4b-mflux-q8 "a red fox in fresh snow" -o fox.png
+```
+
+```python
+from ulmium.images import ImageModel, write_png
+
+model = ImageModel("Tongyi-MAI/Z-Image-Turbo")
+write_png("fox.png", model.generate("a red fox in fresh snow", height=1024, width=1024, seed=1))
+```
+
+Z-Image-Turbo is published with 32-bit weights, a download of 33 GB. Ulmium rounds them to 8
+bits while it loads them, so it needs about 13 GB of memory.
+
+### Videos with sound
+
+```sh
+ulmium video dgrauet/ltx-2.3-mlx-q8 "waves break on a beach at sunset" --size 768x512 --frames 97
+```
+
+This writes an MP4 file with the video encoder of macOS. The prompt is read by Gemma 3 12B
+(`mlx-community/gemma-3-12b-it-4bit`), which is downloaded too. The parts of the model take
+turns in memory, as they don't fit in 32 GB together.
+
 ## Models
 
-Ulmium loads 4-bit and 8-bit MLX checkpoints of these families. Text only, for now.
+Ulmium loads 4-bit and 8-bit MLX checkpoints of these families of language models.
 
 | Family | Run on our Mac |
 |---|---|
@@ -140,6 +166,16 @@ Ulmium loads 4-bit and 8-bit MLX checkpoints of these families. Text only, for n
 | Gemma 4 | 26B-A4B |
 | Llama | tested with small random models only |
 | Qwen3-Embedding | 0.6B |
+
+And these models for images and videos:
+
+| Model | Checkpoint | Makes |
+|---|---|---|
+| FLUX.2 klein 4B | `mflux-community/flux2-klein-4b-mflux-q8` | images |
+| Z-Image-Turbo | `Tongyi-MAI/Z-Image-Turbo` | images |
+| LTX-2.3, distilled | `dgrauet/ltx-2.3-mlx-q8` | videos with sound |
+
+Read the licenses of the models before you use them: that of LTX-2.3 has conditions for companies.
 
 ## How it works
 
@@ -165,7 +201,9 @@ Ulmium loads 4-bit and 8-bit MLX checkpoints of these families. Text only, for n
 Ulmium is at version 0.1 and changes quickly. These are missing:
 
 - GGUF files. For those, use llama.cpp.
-- Images and sound
+- Prompts with images or sound
+- Changing images, starting videos from an image, and LoRAs
+- Images and videos through the server
 - Structured output and tool call parsing
 - Reranking models, and embedding models that average their tokens
 - The smallest Gemma 4 models (E2B and E4B)
