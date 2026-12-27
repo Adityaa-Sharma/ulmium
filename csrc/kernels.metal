@@ -1375,6 +1375,25 @@ struct Few {
   float4 known[LATE];
 };
 
+// The keys of LATE notes, for fold. Metal has no lambda expressions.
+struct NotedKeys {
+  device const Notes* notes;
+  int first, key_head, part;
+  float4 operator()(int n, int j) const {
+    return notes->key[(first + n) % NOTES][key_head][part + j];
+  }
+};
+
+// The same if some of them are from this step.
+struct RecentKeys {
+  NotedKeys noted;
+  threadgroup const Few* few;
+  int first;  // counted from the start of the step
+  float4 operator()(int n, int j) const {
+    return first + n < 0 ? noted(n, j) : float4(few[first + n].key[noted.part + j]);
+  }
+};
+
 // Works notes into a lane's numbers of a row. The last of them decides how much S fades.
 template <typename Key>
 inline void fold(thread float4 (&s)[8], thread const float (&corrections)[LATE],
@@ -1492,8 +1511,7 @@ kernel void delta_few(device const T* inputs [[buffer(0)]],     // [token][CHANN
     if (full) {
       for (int n = 0; n < LATE; n++)
         corrections[n] = notes->correction[(base + n) % NOTES][head][r];
-      fold(s, corrections, old_weights, old_fade,
-           [&](int n, int j) { return notes->key[(base + n) % NOTES][key_head][part + j]; });
+      fold(s, corrections, old_weights, old_fade, NotedKeys{notes, base, key_head, part});
 #pragma clang loop unroll(full)
       for (int j = 0; j < 8; j++) mine[j] = s[j];
     }
@@ -1501,11 +1519,8 @@ kernel void delta_few(device const T* inputs [[buffer(0)]],     // [token][CHANN
       corrections[n] = notes->correction[(start - noted % LATE + n) % NOTES][head][r];
     for (int t = 0; t < tokens; t++) {
       if (t == turn)
-        fold(s, corrections, weights, fade, [&](int n, int j) {
-          const int i = turn - LATE + n;
-          return i < 0 ? float4(notes->key[(start + i) % NOTES][key_head][part + j])
-                       : float4(few[i].key[part + j]);
-        });
+        fold(s, corrections, weights, fade,
+             RecentKeys{{notes, start + turn - LATE, key_head, part}, few, turn - LATE});
       threadgroup Few& now = few[t];
       const int count = (noted + t) % LATE;
       float2 sums = 0;  // the products of a row with k and with q
