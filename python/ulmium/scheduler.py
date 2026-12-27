@@ -278,7 +278,8 @@ class Scheduler:
         self.cannot_grow = True
 
     def _reserve(self, request: Request, n: int, batch) -> bool:
-        missing = self._blocks_for(request.pos + n) - len(request.blocks)
+        # It may have more than that, for guesses that were wrong.
+        missing = max(0, self._blocks_for(request.pos + n) - len(request.blocks))
         self.make_room(missing, alone=len(self.running) == 1)
         while len(request.blocks) < self._blocks_for(request.pos + n):
             block = self.pool.allocate()

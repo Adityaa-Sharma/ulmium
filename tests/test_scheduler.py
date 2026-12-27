@@ -702,3 +702,21 @@ def test_cpu_sampling_is_the_same_with_guesses():
         return r.output
 
     assert answer(None) == answer(Guesser(Draft(FakeModel())))
+
+
+@pytest.mark.parametrize("size", range(1, 20))
+def test_wrong_guesses_leave_blocks_behind(size):
+    """In a cache that still grows, the next step may need fewer blocks than there are."""
+
+    class Bad:
+        count = 1
+
+        def guess(self, request, seeds, most):
+            self.count = 8 - self.count
+            return [VOCAB - 1] * min(self.count, most)
+
+    scheduler = Scheduler(FakeModel(blocks=16, usual=64), guesser=Bad())
+    r = Request(list(range(size)), 40)
+    run(scheduler, [r])
+    assert r.output == expected(r.prompt, 40)
+    assert_no_leak(scheduler)
