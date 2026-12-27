@@ -189,8 +189,8 @@ template [[host_name("qmv1")]] kernel decltype(qmv<1, 1>) qmv<1, 1>;
 template [[host_name("qmv2")]] kernel decltype(qmv<1, 4>) qmv<1, 4>;
 template [[host_name("qmv3")]] kernel decltype(qmv<3, 2>) qmv<3, 2>;
 template [[host_name("qmv4")]] kernel decltype(qmv<4, 2>) qmv<4, 2>;
-template [[host_name("qmv5")]] kernel decltype(qmv<5, 2>) qmv<5, 2>;
-template [[host_name("qmv6")]] kernel decltype(qmv<6, 2>) qmv<6, 2>;
+template [[host_name("qmv5")]] kernel decltype(qmv<5, 4>) qmv<5, 4>;
+template [[host_name("qmv6")]] kernel decltype(qmv<6, 4>) qmv<6, 4>;
 
 // Quantized matrix-matrix product for prompt batches. A threadgroup of 4
 // simdgroups makes a 32x32 output tile (tokens x outputs), dequantizing each

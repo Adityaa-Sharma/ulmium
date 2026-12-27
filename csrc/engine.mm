@@ -570,7 +570,7 @@ void encode_linear(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, 
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
   } else {
     // 5 or 6 at once, else fours first. Two tokens are faster with a product each.
-    const int outs[6] = {1, 4, 2, 2, 2, 2}, tokens[6] = {1, 1, 3, 4, 5, 6};
+    const int outs[6] = {1, 4, 2, 2, 4, 4}, tokens[6] = {1, 1, 3, 4, 5, 6};
     const bool whole = (n == 5 || n == 6) && l.qmv[n - 1];
     for (int done = 0; done < n;) {
       const int i = whole ? n - 1 : MIN(n - done, 4) - 1;
