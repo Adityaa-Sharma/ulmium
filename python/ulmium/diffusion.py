@@ -13,7 +13,7 @@ from .gpu import Gpu, GpuError, Memory, Program
 HERE = Path(__file__).parent
 GROUP, ROWS, SGS = 64, 16, 8
 PAD = ROWS * SGS  # tokens are padded to a multiple of this
-STRIP = 8
+STRIP = 5  # at most this many times 64 outputs before the next tokens
 # In the order of their numbers in diffusion.metal.
 CONSTANTS = (
     "IN OUT GOAL STRIDE TOKENS TO_GROUPS TO_FIRST SPLIT NORM ADDS WIDTH PAIRED NORMED CAUSAL SHARE "
@@ -23,6 +23,11 @@ CONSTANTS = (
 ONE = "SPLIT", "SHARE", "UP", "WIDER", "LONGER", "SUMMED", "STRIDE", "DILATION"
 HEADS, STREAM, PLAIN = 0, 1, 2  # what products are for
 LAYER, RMS = 1, 2  # norms
+
+
+def strips(columns):
+    """How many columns of 64 outputs a strip has. All strips have the same size."""
+    return next(n for n in range(STRIP, 0, -1) if columns % n == 0)
 
 
 def padded(tokens):
@@ -280,9 +285,13 @@ class Kernels:
 
     @staticmethod
     def _tiles(tokens, outputs):
-        columns, rows = outputs // 64, -(-tokens // PAD)
-        strip = STRIP if columns % STRIP == 0 else columns
-        return [strip, rows, tokens], (columns * rows,)
+        """Constants, threadgroups and threads of a product."""
+        columns, tiles = outputs // 64, -(-tokens // ROWS)
+        # Few threadgroups should be partly empty, as the GPU would do nothing there.
+        sgs = min(range(SGS, SGS // 2, -1), key=lambda n: -(-tiles // n) * n)
+        rows = -(-tiles // sgs)
+        strip = strips(columns)
+        return [strip, rows, tokens, sgs], (columns * rows,), 32 * sgs
 
     def _inputs(self, lib, codes, width, first):
         code, step = codes
@@ -300,33 +309,33 @@ class Kernels:
         """
         width, outputs = linear.inputs, linear.outputs
         pipeline = self._pipeline(lib, "product", IN=width, OUT=outputs, GOAL=goal, **k)
-        constants, groups = self._tiles(tokens, outputs)
+        constants, groups, threads = self._tiles(tokens, outputs)
         offset = first * (k["STRIDE"] * 2 if goal == HEADS else outputs * 4)
         gate = gate or (self.ones if goal == STREAM else self.zeros)
         memory = [*self._inputs(lib, codes, width, first), linear.weights, linear.table]
         p.add(pipeline, [*memory, to[offset:], gate, more or self.zeros], constants, groups,
-              32 * SGS, (), wait)  # fmt: skip
+              threads, (), wait)  # fmt: skip
 
     def gated_mlp(self, p, lib, gate, up, tokens, codes, to, to_width, to_first=0, first=0,
                   wait=True):  # fmt: skip
         """Fills groups of codes from to_first on with silu(gate) * up."""
         k = {"TO_GROUPS": to_width // GROUP, "TO_FIRST": to_first}
         pipeline = self._pipeline(lib, "gated_mlp", IN=gate.inputs, OUT=gate.outputs, **k)
-        constants, groups = self._tiles(tokens, gate.outputs)
+        constants, groups, threads = self._tiles(tokens, gate.outputs)
         memory = [
             *self._inputs(lib, codes, gate.inputs, first),
             gate.weights, gate.table, up.weights, up.table,
             *self._inputs(lib, to, to_width, first),
         ]  # fmt: skip
-        p.add(pipeline, memory, constants, groups, 32 * SGS, (), wait)
+        p.add(pipeline, memory, constants, groups, threads, (), wait)
 
     def gelu_mlp(self, p, lib, linear, bias, tokens, codes, to, wait=True):
         """The codes `to` become gelu(codes x linear + bias)."""
         n = linear.outputs
         pipeline = self._pipeline(lib, "gelu_mlp", IN=linear.inputs, OUT=n, TO_GROUPS=n // GROUP)
-        constants, groups = self._tiles(tokens, n)
+        constants, groups, threads = self._tiles(tokens, n)
         memory = [*codes, linear.weights, linear.table, bias, *to]
-        p.add(pipeline, memory, constants, groups, 32 * SGS, (), wait)
+        p.add(pipeline, memory, constants, groups, threads, (), wait)
 
     def rotate(self, p, lib, width, heads, stride, tokens, values, norm, turns, to, paired=True,
                eps=0.0, first=0, whole=False, wait=True):  # fmt: skip

@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from .diffusion import GROUP, HEADS, PLAIN, ROWS, SGS, STRIP, Checkpoint, Kernels, padded
+from .diffusion import GROUP, HEADS, PLAIN, ROWS, SGS, Checkpoint, Kernels, padded, strips
 from .gpu import Program
 
 
@@ -75,7 +75,7 @@ class Maps:
         """Constants and threadgroups for tiles of an image."""
         rows = self.count()[2]
         columns = channels // 64
-        strip = STRIP if columns % STRIP == 0 else columns
+        strip = strips(columns)
         size = [strip, rows, self.width, self.height, self.room, self.frames]
         return size, (columns * rows,)
 

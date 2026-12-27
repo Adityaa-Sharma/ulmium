@@ -132,13 +132,13 @@ inline void round_tile(thread float4 (&v)[8], device Code* codes, device float2*
 }
 
 // Large products go through their outputs in strips, so that the weights are still cached for
-// the next tokens. A threadgroup makes 64 outputs for 128 tokens.
+// the next tokens. A threadgroup makes 64 outputs for 16 tokens per simdgroup.
 struct Place {
   int out, tok;  // the first of each
-  Place(uint tg, uint sg, int strip, int rows) {
+  Place(uint tg, uint sg, int strip, int rows, int sgs) {
     const int per = strip * rows, i = tg % per;
     out = (tg / per * strip + i % strip) * 64;
-    tok = (i / strip * SGS + sg) * ROWS;
+    tok = (i / strip * sgs + sg) * ROWS;
   }
 };
 
@@ -162,11 +162,11 @@ kernel void product(device Code* codes [[buffer(0)]],
                     device float* plain [[buffer(4), function_constant(TO_PLAIN)]],
                     device const float* gate [[buffer(5)]],  // or a bias
                     device const float* more [[buffer(6)]],   // the gate times the bias
-                    constant int* c [[buffer(7)]],            // strip, rows of tiles, tokens
+                    constant int* c [[buffer(7)]],            // strip, rows of groups, tokens, simdgroups
                     uint tg [[threadgroup_position_in_grid]],
                     uint sg [[simdgroup_index_in_threadgroup]],
                     uint lane [[thread_index_in_simdgroup]]) {
-  const Place at(tg, sg, c[0], c[1]);
+  const Place at(tg, sg, c[0], c[1], c[3]);
   if (at.tok >= c[2]) return;
   const int groups = IN / GROUP;
   float4 y[8];
@@ -206,7 +206,7 @@ kernel void gated_mlp(device Code* codes [[buffer(0)]],
                       uint tg [[threadgroup_position_in_grid]],
                       uint sg [[simdgroup_index_in_threadgroup]],
                       uint lane [[thread_index_in_simdgroup]]) {
-  const Place at(tg, sg, c[0], c[1]);
+  const Place at(tg, sg, c[0], c[1], c[3]);
   if (at.tok >= c[2]) return;
   const int groups = IN / GROUP;
   const ulong w = ulong(at.out) * IN;
@@ -233,7 +233,7 @@ kernel void gelu_mlp(device Code* codes [[buffer(0)]],
                      uint tg [[threadgroup_position_in_grid]],
                      uint sg [[simdgroup_index_in_threadgroup]],
                      uint lane [[thread_index_in_simdgroup]]) {
-  const Place at(tg, sg, c[0], c[1]);
+  const Place at(tg, sg, c[0], c[1], c[3]);
   if (at.tok >= c[2]) return;
   const int groups = IN / GROUP;
   float4 y[8];
@@ -613,7 +613,7 @@ kernel void convolve(device Code* codes [[buffer(0)]],
                      uint sg [[simdgroup_index_in_threadgroup]],
                      uint lane [[thread_index_in_simdgroup]],
                      threadgroup float2* shared [[threadgroup(0)]]) {
-  const Place at(tg, sg, size.strip, size.rows);
+  const Place at(tg, sg, size.strip, size.rows, SGS);
   const int tile = at.tok / ROWS, across = size.room / ROWS;
   const int frame = tile / across / size.height, y = tile / across % size.height;
   const int x = tile % across * ROWS;
@@ -691,7 +691,7 @@ kernel void from_tokens(device const float* tokens [[buffer(0)]],
                         uint sg [[simdgroup_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]],
                         threadgroup float2* shared [[threadgroup(0)]]) {
-  const Place at(tg, sg, size.strip, size.rows);
+  const Place at(tg, sg, size.strip, size.rows, SGS);
   const int tile = at.tok / ROWS, across = size.room / ROWS;
   const int y = tile / across, x = tile % across * ROWS + lane_row(lane);
   float4 v[8];
