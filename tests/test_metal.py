@@ -1459,7 +1459,7 @@ def test_fewer_threads_are_enough(tmp_path, monkeypatch, capfd, case):
     checkpoint = make(tmp_path, case)
 
     def limit(source):
-        names = "qmm_tensor qmm_direct qmm_int8 mlp_int8 prompt_attention delta_one"
+        names = "qmm_tensor qmm_direct qmm_int8 mlp_int8 prompt_attention delta_few"
         for name in names.split():
             kernel = f"kernel void {name}("
             assert source.count(kernel) == 1
