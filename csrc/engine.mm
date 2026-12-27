@@ -122,7 +122,7 @@ struct Slot {
 
 // From this many tokens, tiles beat matrix-vector products: kTensorThreshold for
 // qmm_tensor, kDirectThreshold for qmm_direct, kMatrixThreshold without accelerators.
-constexpr int kTensorThreshold = 5, kDirectThreshold = 5, kMatrixThreshold = 21;
+constexpr int kTensorThreshold = 5, kDirectThreshold = 4, kMatrixThreshold = 21;
 // Narrower models than this use qmm_direct for steps of up to kDirectTokens tokens. On an
 // M6 it is 3 to 4% faster per step at a width of 1024, but up to 4% slower at 2560.
 constexpr int kDirectWidth = 2048, kDirectTokens = 16;
@@ -245,6 +245,7 @@ struct ulm_engine {
   id<MTLBuffer> router_x, router_sums, expert_x, expert_rounded, expert_steps, mixed;
   bool tensor = false, has_accelerators = false;
   bool direct = false;  // small tiles of 4-bit weights need no group sums
+  bool several = false;  // a sequence has several tokens in the step that is encoded now
   Slot slots[ULM_SLOTS];
   int next_slot = 0;
   int previous_slot = 0;
@@ -453,13 +454,16 @@ void start_refresh(ulm_engine* m) API_AVAILABLE(macos(15.0)) {
 // The encoder is concurrent, so this is where one stage waits for the last.
 void barrier(Encoder e) { [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
 
-bool uses_tensor(const Linear& l, int n) {
-  return l.group_sums && n >= (l.direct ? kDirectThreshold : kTensorThreshold);
+// The tiles round differently from the products for a few tokens. So a sequence with several
+// tokens only uses them when all models do, or else guesses could change an answer.
+bool uses_tensor(ulm_engine* m, const Linear& l, int n) {
+  const bool early = l.direct && !m->several;
+  return l.group_sums && n >= (early ? kDirectThreshold : kTensorThreshold);
 }
 
 // Whether something has to be worked out about a product's input first.
-bool needs_sums(const Linear& l, int n) {
-  return uses_tensor(l, n) && !(l.direct && n <= kDirectTokens);
+bool needs_sums(ulm_engine* m, const Linear& l, int n) {
+  return uses_tensor(m, l, n) && !(l.direct && n <= kDirectTokens);
 }
 
 // A step uses the 8-bit products for all of its tokens or for none.
@@ -479,7 +483,7 @@ void encode_round(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in,
 // must wait for it.
 bool encode_sums(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, int n,
                  id<MTLBuffer> sums = nil) {
-  if (!needs_sums(l, n)) return false;
+  if (!needs_sums(m, l, n)) return false;
   if (l.int8 && uses_int8(m, n)) {
     encode_round(m, e, l, in, m->rounded, m->steps, n);
     return true;
@@ -547,7 +551,7 @@ void encode_linear(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, 
   bind(e, 0, l.weight);
   bind(e, 1, l.scales);
   bind(e, 2, l.biases);
-  if (uses_tensor(l, n)) return encode_tiles(m, e, l, in, out, n, sums ? sums : m->sums);
+  if (uses_tensor(m, l, n)) return encode_tiles(m, e, l, in, out, n, sums ? sums : m->sums);
   if (matrix) {
     [e setComputePipelineState:l.qmm];
     bind(e, 3, in);
@@ -821,7 +825,7 @@ Stages expert_stages(ulm_engine* m, Encoder e, const Layer* l, int n) {
   };
   const MTLSize group = MTLSizeMake(int8 ? 128 : 64, 1, 1);
   Stages stages;
-  if (needs_sums(l->router, n))
+  if (needs_sums(m, l->router, n))
     stages.push_back([=] { encode_sums(m, e, l->router, m->router_x, n, m->router_sums); });
   stages.push_back([=] {
     encode_linear(m, e, l->router, m->router_x, m->scores, n, m->router_sums);
@@ -902,7 +906,7 @@ Stages plain_stages(ulm_engine* m, Encoder e, const Layer* l, int n) {
         [=] { encode_int8(e, l->down, m->up, m->mlp_steps, m->d, n); },
     };
   Stages stages;
-  if (needs_sums(l->gate, n)) stages.push_back([=] { encode_sums(m, e, l->gate, m->x, n); });
+  if (needs_sums(m, l->gate, n)) stages.push_back([=] { encode_sums(m, e, l->gate, m->x, n); });
   stages.push_back([=] {
     encode_linear(m, e, l->gate, m->x, m->gate, n);
     encode_linear(m, e, l->up, m->x, m->up, n);
@@ -914,7 +918,7 @@ Stages plain_stages(ulm_engine* m, Encoder e, const Layer* l, int n) {
     [e dispatchThreads:MTLSizeMake((NSUInteger)l->gate.out * n, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   });
-  if (needs_sums(l->down, n)) stages.push_back([=] { encode_sums(m, e, l->down, m->up, n); });
+  if (needs_sums(m, l->down, n)) stages.push_back([=] { encode_sums(m, e, l->down, m->up, n); });
   stages.push_back([=] { encode_linear(m, e, l->down, m->up, m->d, n); });
   return stages;
 }
@@ -2048,6 +2052,7 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
     id<MTLCommandBuffer> commands = [m->queue commandBufferWithUnretainedReferences];
     if (!copies.empty()) encode_copies(m, [commands blitCommandEncoder], copies);
     Encoder e = [commands computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    m->several = n > n_seqs;
     encode_step(m, e, s, m->slots[m->previous_slot].out, n);
     if (c.guesser.layers) encode_context(m, e, s, n);
     [e endEncoding];

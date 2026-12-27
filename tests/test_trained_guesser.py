@@ -105,9 +105,9 @@ class Small:
 
     def keys(self, x, layer, pos):
         w, p = self.w, f"layers.{layer}.self_attn."
-        k = (x @ w[p + "k_proj"].T).reshape(len(x), KV_HEADS, HEAD_DIM)
-        v = (x @ w[p + "v_proj"].T).reshape(len(x), KV_HEADS, HEAD_DIM)
-        k = self.turn(norm(k, w[p + "k_norm.weight"]), pos)
+        k = self.store(x @ w[p + "k_proj"].T).reshape(len(x), KV_HEADS, HEAD_DIM)
+        v = self.store(x @ w[p + "v_proj"].T).reshape(len(x), KV_HEADS, HEAD_DIM)
+        k = self.store(self.turn(norm(k, w[p + "k_norm.weight"]), pos))
         return (np.repeat(a, HEADS // KV_HEADS, axis=1) for a in (k, v))
 
     def mix(self, x, factors, base):
@@ -115,47 +115,54 @@ class Small:
         now, last = (np.repeat(factors[:, i], 16, axis=-1) + base[i] for i in range(2))
         return now * x + last * before
 
+    def store(self, a):
+        return from_bfloat(bfloat(a)) if self.coarse else a
+
     def layer(self, i, h, context, at):
-        w, size = self.w, len(h)
+        w, size, store = self.w, len(h), self.store
         first = max(0, at + size - self.window)
         p = f"layers.{i}."
 
         def around(h, name, part, between):
-            x = norm(h, w[p + name])
-            factors = (x @ w[f"{p}{part}.kernel_projection"].T).reshape(size, 2, 2, -1)
+            x = store(norm(h, w[p + name]))
+            factors = store(x @ w[f"{p}{part}.kernel_projection"].T).reshape(size, 2, 2, -1)
             base = w[f"{p}{part}.base_kernel"]
-            y = between(self.mix(x, factors[:, 0], base[0]))
-            return h + self.mix(y, factors[:, 1], base[1])
+            y = store(between(store(self.mix(x, factors[:, 0], base[0]))))
+            return store(h + store(self.mix(y, factors[:, 1], base[1])))
 
         def attend(x):
-            q = (x @ w[p + "self_attn.q_proj"].T).reshape(size, HEADS, HEAD_DIM)
-            q = self.turn(norm(q, w[p + "self_attn.q_norm.weight"]), range(at, at + size))
+            q = store(x @ w[p + "self_attn.q_proj"].T).reshape(size, HEADS, HEAD_DIM)
+            q = store(self.turn(norm(q, w[p + "self_attn.q_norm.weight"]), range(at, at + size)))
             kv = self.keys(context, i, range(at)), self.keys(x, i, range(at, at + size))
             k, v = (np.concatenate(a)[first:] for a in zip(*kv))
             score = np.einsum("ihd,jhd->hij", q, k) / np.sqrt(HEAD_DIM)
             score = np.exp(score - score.max(-1, keepdims=True))
             score /= score.sum(-1, keepdims=True)
-            y = np.einsum("hij,jhd->ihd", score, v).reshape(size, -1)
+            y = store(np.einsum("hij,jhd->ihd", score, v).reshape(size, -1))
             return y @ w[p + "self_attn.o_proj"].T
 
         def mlp(x):
-            g, u = (x @ w[f"{p}mlp.{name}_proj"].T for name in ("gate", "up"))
-            return (g / (1 + np.exp(-g)) * u) @ w[p + "mlp.down_proj"].T
+            g, u = (store(x @ w[f"{p}mlp.{name}_proj"].T) for name in ("gate", "up"))
+            return store(g / (1 + np.exp(-g)) * u) @ w[p + "mlp.down_proj"].T
 
         h = around(h, "input_layernorm.weight", "attention_conv", attend)
         return around(h, "post_attention_layernorm.weight", "mlp_conv", mlp)
 
-    def __call__(self, model, tokens, size):
-        """Logits and vectors for what comes after tokens, size - 1 of each."""
-        w = self.w
+    def __call__(self, model, tokens, size, coarse=False):
+        """Logits and vectors for what comes after tokens, size - 1 of each.
+
+        coarse rounds what the engine stores between its kernels to 16 bits, like the engine.
+        """
+        w, self.coarse = self.w, coarse
+        store = self.store
         at = len(tokens) - 1
         model.hidden(tokens)
-        seen = np.concatenate([model.trace[i + 1][:at] for i in SOURCES], -1)
-        context = norm(seen @ w["fc"].T, w["hidden_norm.weight"])
+        seen = store(np.concatenate([model.trace[i + 1][:at] for i in SOURCES], -1))
+        context = store(norm(store(seen @ w["fc"].T), w["hidden_norm.weight"]))
         h = model.w["model.embed_tokens"][[tokens[-1]] + [MASK] * (size - 1)]
         for i in range(LAYERS):
             h = self.layer(i, h, context, at)
-        x = norm(h, w["norm.weight"])[1:]
+        x = store(norm(h, w["norm.weight"]))[1:]
         return x @ model.w["lm_head"].T, x @ w["candidate_selector.hidden_projection"].T
 
 
@@ -198,13 +205,14 @@ def test_guesses(pair, window):
             blocks = table(model, 3, 1, 4, 0, 6, 2)[0]
             found, scores, vectors, _ = model.guess(int(tokens[at]), at, blocks, size, count)
             logits, want = small(large, tokens[: at + 1], size)
+            near = small(large, tokens[: at + 1], size, coarse=True)
             for i in range(count):
                 best = np.sort(logits[i])[::-1][:BEST]
-                room = 0.03 * np.abs(logits[i]).max()
+                room = 0.03 * np.abs(logits[i]).max() + 2 * np.abs(near[0][i] - logits[i]).max()
                 assert len(set(found[i])) == BEST
                 assert np.all(np.abs(logits[i][found[i]] - scores[i]) < room)
                 assert np.all(np.abs(best - scores[i]) < room)
-                close(vectors[i], want[i])
+                close(vectors[i], want[i], near[1][i])
         step = tokens[at : at + n].copy()
         step[right:] = rng.integers(0, VOCAB, n - right)
         feed(model, step, at)

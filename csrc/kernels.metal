@@ -2195,7 +2195,7 @@ kernel void quantize(device const bfloat* from [[buffer(0)]],
   for (int i = 0; i < GROUP; i += 8 / BITS) {
     uint packed = 0;
     for (int j = 0; j < 8 / BITS; j++) {
-      const float q = rint((float(from[i + j]) - float(bias)) / float(scale));
+      const float q = rint(precise::divide(float(from[i + j]) - float(bias), float(scale)));
       packed |= uint(clamp(q, 0.0f, float(LEVELS))) << (j * BITS);
     }
     w[i * BITS / 8] = uchar(packed);
