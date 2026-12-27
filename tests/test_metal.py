@@ -1086,7 +1086,8 @@ def test_scheduler_matches_single_step_runs(loaded):
 
 @pytest.mark.parametrize("temperature", [0.0, 1.0])
 def test_guesses_change_nothing(loaded, tmp_path, path, temperature):
-    """The draft is the same model, so nearly all of its guesses are right."""
+    """The draft is the same model, so nearly all of its guesses are right. Those from the text
+    are mostly wrong here."""
     _, model = loaded
     if model.config.states:
         pytest.skip("linear attention cannot take back tokens")
@@ -1103,9 +1104,11 @@ def test_guesses_change_nothing(loaded, tmp_path, path, temperature):
         return [r.output for r in requests], scheduler
 
     try:
+        want = run(None)[0]
+        got, scheduler = run(Draft(draft))
+        assert got == want and scheduler.accepted > 0.8 * scheduler.guessed > 0
         got, scheduler = run(Guesser(Draft(draft)))
-        assert got == run(None)[0]
-        assert scheduler.accepted > 0.8 * scheduler.guessed > 0
+        assert got == want and scheduler.accepted > 0
     finally:
         draft.close()
 

@@ -681,6 +681,7 @@ def test_guesses_from_the_text():
     r.tokens += [9, 1, 2, 3]
     assert repeats.guess(r, 2) == [9, 1]  # as it went on the last time
     assert repeats.guess(Request([1, 2, 3]), 2) == []
+    assert repeats.guess(Request([5, 1, 2, 1, 2, 1]), 5) == [2, 1, 2, 1, 2]
 
 
 def test_cpu_sampling_is_the_same_with_guesses():

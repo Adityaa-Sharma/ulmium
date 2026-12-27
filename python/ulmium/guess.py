@@ -99,7 +99,11 @@ class Repeats:
             self.after[tuple(tokens[end - MATCH : end])] = end
         self.seen = max(self.seen, len(tokens))
         start = self.after.get(tuple(tokens[-MATCH:]))
-        return [] if start is None else tokens[start : start + count]
+        if start is None:
+            return []
+        # If it reaches the end of the text, it goes round again.
+        period = len(tokens) - start
+        return [tokens[start + i % period] for i in range(count)]
 
 
 class Guesser:
