@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 
 from .engine import BLOCK_TOKENS, EngineError, Model, is_trained_guesser
-from .guess import GUESSES, MOST_GUESSES, Draft, Guesser, Trained
+from .guess import ALWAYS, GUESSES, MOST_GUESSES, Draft, Guesser, Trained
 from .scheduler import Request, Scheduler
 from .text import Text
 
@@ -58,8 +58,8 @@ class LLM:
         self.scheduler = Scheduler(self.model, guesser=Guesser(helper, guesses) if helper else None)
 
     def _load_draft(self, draft: str, options: dict) -> Model:
-        if options.get("max_seqs", GUESSES + 1) <= GUESSES:
-            raise EngineError(f"a draft model needs max_seqs of {GUESSES + 1} or more")
+        if options.get("max_seqs", ALWAYS + 1) <= ALWAYS:
+            raise EngineError(f"a draft model needs max_seqs of {ALWAYS + 1} or more")
         path = resolve(draft)
         if Text(path).tokenizer.get_vocab() != self.text.tokenizer.get_vocab():
             raise EngineError("the draft model has other tokens than the model")

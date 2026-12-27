@@ -16,7 +16,9 @@ MATCH = 3  # tokens that must have come before in the same order to guess what f
 # and 6 about 25% longer. All of them round the same way, so that guesses do not change the
 # answers. Steps of 7 and 8 round differently.
 GUESSES, MOST_GUESSES = 4, 7
-SURE = 0.5  # how likely all guesses so far have to be right for another one
+# A draft model makes this many in any case, and more while it is sure of them: if all guesses so
+# far are right with a probability above SURE.
+ALWAYS, SURE = 3, 0.5
 
 
 class Draft:
@@ -49,7 +51,7 @@ class Draft:
         return 1 / float(np.exp(logits - logits.max()).sum())
 
     def guess(self, request, seeds: list[int], count: int) -> list[int]:
-        """Makes GUESSES guesses, and up to count while they are likely to be right.
+        """Makes ALWAYS guesses, and up to count while they are likely to be right.
 
         seeds are those of the next tokens. With the same ones, both models make the same
         random choices, so they agree nearly as often as without any."""
@@ -87,11 +89,11 @@ class Draft:
             model.wait(submit(tokens[at : at + c.max_tokens], at), 0)
             at += c.max_tokens
         slots, guesses = [submit(tokens[at:], at, seeds[0])], []
-        for i in range(1, min(count, GUESSES)):  # each step takes the token of the last one
+        for i in range(1, min(count, ALWAYS)):  # each step takes the token of the last one
             slots.append(submit([-1], len(tokens) + i - 1, seeds[i]))
         for slot in slots:
             guesses += model.wait(slot, 1)[0]
-        if count > GUESSES:
+        if count > ALWAYS:
             likely = math.prod(self._best(slot) for slot in slots)
             while likely > SURE and len(guesses) < count:
                 i = len(guesses)
