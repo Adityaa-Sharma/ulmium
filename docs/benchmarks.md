@@ -5,7 +5,7 @@ of memory and macOS 27.3. It was on AC power with low power mode off.
 
 | Engine | Version |
 |---|---|
-| Ulmium | commit `e0bce11` for text with Qwen3-0.6B and 4B, `11fa6ff` for Gemma 4, Qwen3-30B-A3B, Qwen3.6 and Qwen3.8, `e724a9e` for Gemma 3, `90d1c22` for a draft model |
+| Ulmium | commit `e0bce11` for text with Qwen3-0.6B and 4B, `11fa6ff` for Gemma 4, Qwen3-30B-A3B, Qwen3.6 and Qwen3.8, `e724a9e` for Gemma 3, `90d1c22` for a draft model, `5629370` for more guesses |
 | mlx-lm | 0.32.2, with MLX 0.33.0 |
 | vLLM | 0.35.0, with vllm-metal 0.35.0 and MLX 0.32.5 |
 | llama.cpp | b13712, the official macOS arm64 release |
@@ -223,8 +223,8 @@ best:
 | Summary | 18.0 / 35.5 / **35.9** | 7.9 / **16.9** / 16.7 |
 
 - **Where mlx-lm is faster.** Where nearly all guesses are right, more of them at a time are
-  better. Ulmium stops at 3, because its steps of more than 4 tokens round differently, which can
-  change an answer.
+  better. Ulmium stops at 3 by default, because its steps of more than 4 tokens round
+  differently, which can change an answer.
 - **Same answers.** All 13 answers of both models were the same with and without the draft model.
   In mlx-lm at its best setting, 5 of 13 were.
 - **Several requests.** Ulmium guesses only while one request runs. Eight requests with 128 + 128
@@ -232,6 +232,30 @@ best:
 - **Memory.** The draft model added about 1 GB with 14B and 0.6 GB with 32B in these runs, which
   had room for 2,048 tokens per request. By default there is room for 8,192. With 32B and the
   draft model, a Mac with 32 GB lowers that to 7,680, and Ulmium says so when it starts.
+
+### More guesses at a time
+
+With `--guesses 7`, the draft model goes on after 3 tokens while it is sure of its guesses, up to
+7, and up to 7 tokens are guessed where the text repeats itself. Two runs each with commit
+`5629370`, in turns with 3 guesses. mlx-lm's numbers are those from above, at its best setting.
+
+| Text | 14B: 3 guesses / 7 / mlx-lm | 32B: 3 guesses / 7 / mlx-lm |
+|---|---|---|
+| Writing code | 42.4 / **46.8** / 38.7 | 19.8 / **22.1** / 19.1 |
+| Explanation | **35.5** / 35.0 / 32.6 | **14.8** / 14.7 / 12.2 |
+| Story | 29.4 / **30.0** / 25.7 | **12.0** / 11.7 / 9.9 |
+| List | **31.7** / 30.4 / 25.6 | 14.0 / **14.1** / 12.2 |
+| Translation | **37.7** / **37.7** / 30.0 | **19.9** / 18.5 / 18.4 |
+| Maths | 43.6 / **57.9** / 57.2 | 22.8 / 28.8 / **31.3** |
+| Changing given code | 53.5 / **92.3** / 63.9 | 24.8 / **37.8** / 33.7 |
+| Summary | 35.4 / **41.7** / 35.9 | 16.9 / **18.0** / 16.7 |
+| All 13 prompts | 38.0 / **41.9** / 36.4 | 17.3 / **18.8** / 16.6 |
+
+It is off by default because it changes answers. Only 4 of 13 with 14B and 5 of 13 with 32B were
+the same as without a draft model. Where they first differed, the two best tokens were always
+nearly tied, at most 0.25 apart in the logits. We read all nine changed answers of 14B and found
+no wrong code or maths, but two small slips of fact in the explanations. That is too little text
+to say whether the quality differs.
 
 ## Images and videos
 

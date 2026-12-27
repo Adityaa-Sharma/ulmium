@@ -73,6 +73,7 @@ class FakeModel:
         self.steps = []  # texts turned into vectors by each step
         self.sizes = []  # tokens in each step
         self.seeds = []
+        self.sure = False
         self.fed = 0
         self.slot = 0
 
@@ -132,6 +133,12 @@ class FakeModel:
         expected_slot, out = self.flight.popleft()
         assert slot == expected_slot and n_out == len(out)
         return list(out), 0.0
+
+    def logits(self, slot, row):
+        """Those of the draft model, which is sure of itself or not."""
+        logits = np.zeros(VOCAB, np.float32)
+        logits[0] = 100 if self.sure else 0
+        return logits
 
     def hidden(self, slot, rows):
         kept = self.kept.pop(slot)
@@ -607,7 +614,9 @@ def test_guesses_change_nothing(seed):
     draft = Wrong(rng.choice([2, 3, 7, 10_000]), blocks=2, most=16, max_tokens=rng.choice([3, 64]))
     options = {"max_tokens": rng.choice([3, 8, 64]), "max_outputs": rng.choice([1, 3, 8])}
     model = FakeModel(blocks=40, **options)
-    scheduler = Scheduler(model, rng.choice([1, 2, 3]), Guesser(Draft(draft)))
+    draft.sure = rng.random() < 0.5
+    guesser = Guesser(Draft(draft), rng.choice([1, 3, 7]))
+    scheduler = Scheduler(model, rng.choice([1, 2, 3]), guesser)
     prefix = [rng.randrange(VOCAB) for _ in range(20)]
     waiting, requests = [], []
     for _ in range(12):
@@ -649,6 +658,21 @@ def test_right_guesses_save_steps():
     run(Scheduler(plain), [Request([1, 2, 3], 33, seed=1)])
     assert model.seeds == plain.seeds[:33]
     assert set(draft.seeds) <= set(model.seeds)
+
+
+def test_a_sure_draft_guesses_more():
+    def answer(sure, most):
+        model, draft = FakeModel(), FakeModel()
+        draft.sure = sure
+        scheduler = Scheduler(model, guesser=Guesser(Draft(draft), most))
+        r = Request([1, 2, 3], 42)
+        run(scheduler, [r])
+        assert r.output == expected(r.prompt, 42)
+        assert scheduler.guessed == scheduler.accepted
+        return max(model.sizes)
+
+    assert answer(True, 7) == 8
+    assert answer(False, 7) == answer(True, 3) == 4
 
 
 def test_a_draft_goes_on_with_a_chat():

@@ -74,7 +74,8 @@ Ulmium is not ahead everywhere:
 - Qwen3.6-35B-A3B and Qwen3.8-27B take 21 to 24 GB of memory in Ulmium, which is close to the limit
   of a Mac with 32 GB.
 - With a draft model, Ulmium is about 6% faster than mlx-lm at its best setting over all our
-  prompts, but slower for maths and for changing given code.
+  prompts, but slower for maths and for changing given code. With `--guesses 7`, it is slower only
+  for maths with Qwen3-32B.
 - With a single request to Gemma 3 12B, mlx-lm needs less memory: 8.1 GB against 9.2.
 
 [docs/benchmarks.md](https://github.com/Ulmium/ulmium/blob/main/docs/benchmarks.md) has every
@@ -137,6 +138,11 @@ takes to make one. Words that repeat an earlier part of the text are guessed fro
 Mac, this made Qwen3-14B 2.1 times and Qwen3-32B 2.2 times as fast, from 1.5 times for stories to
 3 times for changing given code. The large model still decides every token, so apart from rounding
 the answers stay the same.
+
+`--guesses 7` lets the small model go on guessing where it is sure of itself. Changing given code
+was then about 1.7 times as fast again with Qwen3-14B, maths 1.3 times and other texts up to 1.2
+times, but explanations and lists were slightly slower. The large model rounds differently in these
+longer steps, so answers can differ. Most of ours were worded differently.
 
 Both models need the same tokens, as those of the Qwen3 family have. Guessing pauses while several
 requests run, and Qwen3.6 and Qwen3.8 can't use it yet.
