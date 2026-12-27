@@ -50,11 +50,19 @@ class Request:
     published: int = field(default=0, init=False)
     prefix: int = field(default=0, init=False)  # pool id of the published blocks
     source: tuple = field(default=(-1, 0), init=False)  # step and row of the last sample
+    seeds: deque[int] = field(default_factory=deque, init=False)  # of its next tokens
 
     def __post_init__(self):
         self.tokens = list(self.prompt)
         self.rng = random.Random(self.seed)
         self.numpy_rng = np.random.default_rng(self.seed)
+
+    def next_seeds(self, count: int) -> list[int]:
+        """Those of its next tokens, whether or not they are guessed. They stay the same until
+        used ones are removed."""
+        while len(self.seeds) < count:
+            self.seeds.append(self.rng.getrandbits(32))
+        return list(self.seeds)[:count]
 
     @property
     def on_cpu(self) -> bool:
@@ -87,7 +95,8 @@ class Step:
 
 
 class Scheduler:
-    def __init__(self, model, in_flight: int = 2):
+    def __init__(self, model, in_flight: int = 2, guesser=None):
+        """guesser makes guesses for a request that runs alone, see guess.py."""
         c = model.config
         self.model = model
         self.block_tokens = c.block_tokens
@@ -106,6 +115,9 @@ class Scheduler:
         self.steps: deque[Step] = deque()
         self.step_id = 0
         self.gpu_seconds = 0.0
+        # Linear attention cannot take back tokens that were guessed wrong.
+        self.guesser = None if self.has_states else guesser
+        self.guessed = self.accepted = 0  # tokens
 
     def add(self, request: Request):
         limit = self.max_blocks * self.block_tokens
@@ -142,6 +154,9 @@ class Scheduler:
 
         Returns the requests that got tokens or finished, with their new tokens.
         """
+        if self._alone():
+            # Guesses follow the last token, so that has to be known first.
+            return self._collect() if self.steps else self._guess()
         while len(self.steps) < self.in_flight and self._submit():
             pass
         return self._collect() if self.steps else []
@@ -402,7 +417,8 @@ class Scheduler:
                 r.pending += 1
                 rows.append(end - 1)
                 temperatures.append(0.0 if r.on_cpu else r.temperature)
-                seeds.append(r.rng.getrandbits(32))
+                seeds.append(r.next_seeds(1)[0])
+                r.seeds.popleft()
                 outputs.append(r)
             at = end
         slot = self.model.submit(
@@ -415,6 +431,63 @@ class Scheduler:
         for r in embeds:
             self.running.remove(r)
             self._release(r)
+
+    # ------------------------------------------------------------ guessing
+
+    def _alone(self) -> bool:
+        """Whether there is nothing to do but to generate for one request."""
+        if not self.guesser or self.waiting or len(self.running) != 1:
+            return False
+        r = self.running[0]
+        return not r.embed and r.pos >= len(r.tokens) - bool(r.output)
+
+    def _guess(self) -> list[tuple[Request, list[int]]]:
+        """Runs a step with the last token of the only request and guesses of the next ones.
+
+        Every token of the step gives the one that really follows it. That counts up to the
+        first wrong guess, so the output is the same as without guesses.
+        """
+        r = self.running[0]
+        most = min(r.max_tokens - len(r.output), self.max_outputs, self.max_tokens) - 1
+        guesses = self.guesser.guess(r, r.next_seeds(most + 1), most)
+        n = len(guesses) + 1
+        if not self._reserve(r, n, []):
+            return []
+        slot = self.model.submit(
+            [r.tokens[-1], *guesses],
+            np.arange(r.pos, r.pos + n),
+            [0] * n,
+            np.array([r.blocks + [0] * (self.max_blocks - len(r.blocks))]),
+            range(n),
+            [0.0 if r.on_cpu else r.temperature] * n,
+            r.next_seeds(n),
+        )
+        self.step_id += 1
+        sampled, seconds = self.model.wait(slot, n)
+        self.gpu_seconds += seconds
+        new, reason = [], None
+        for row, token in enumerate(sampled):
+            r.pos += 1
+            r.seeds.popleft()
+            if r.on_cpu:
+                token = sample_cpu(self.model.logits(slot, row), r)
+            if token in r.stop_ids:
+                reason = "stop"
+                break
+            new.append(token)
+            if len(r.output) + len(new) >= r.max_tokens:
+                reason = "length"
+                break
+            if row < len(guesses) and token != guesses[row]:
+                break
+        r.tokens += new
+        r.output += new
+        self.guessed += len(guesses)
+        self.accepted += r.pos - len(r.tokens) + len(new)
+        self._publish(r)
+        if reason:
+            self._finish(r, reason)
+        return [(r, new)]
 
     # ------------------------------------------------------------ collecting
 

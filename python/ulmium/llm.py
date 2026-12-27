@@ -4,7 +4,8 @@ from pathlib import Path
 
 import numpy as np
 
-from .engine import BLOCK_TOKENS, Model
+from .engine import BLOCK_TOKENS, EngineError, Model
+from .guess import FROM_DRAFT, Draft, Guesser
 from .scheduler import Request, Scheduler
 from .text import Text
 
@@ -26,11 +27,38 @@ class LLM:
     >>> llm.generate(["The capital of France is"], max_tokens=16)
     """
 
-    def __init__(self, model: str, **options):
+    def __init__(self, model: str, draft: str | None = None, **options):
+        """draft is a small model with the same tokens. While there is only one request, it
+        guesses what the large one will say, which can then check several tokens at a time."""
         path = resolve(model)
         self.text = Text(path)
-        self.model = Model(path, **options)
-        self.scheduler = Scheduler(self.model)
+        self.draft = self._load_draft(draft, options) if draft else None
+        try:
+            reserved = self.draft.bytes if self.draft else 0
+            self.model = Model(path, reserved=reserved, **options)
+            if self.draft and self.model.config.vocab != self.draft.config.vocab:
+                raise EngineError("the draft model has other tokens than the model")
+            if self.draft and self.model.config.states:
+                raise EngineError("models with linear attention cannot use a draft model yet")
+        except BaseException:
+            if self.draft:
+                self.draft.close()
+            raise
+        self.scheduler = Scheduler(
+            self.model, guesser=Guesser(Draft(self.draft)) if self.draft else None
+        )
+
+    def _load_draft(self, draft: str, options: dict) -> Model:
+        if options.get("max_seqs", FROM_DRAFT + 1) <= FROM_DRAFT:
+            raise EngineError(f"a draft model needs max_seqs of {FROM_DRAFT + 1} or more")
+        path = resolve(draft)
+        if Text(path).tokenizer.get_vocab() != self.text.tokenizer.get_vocab():
+            raise EngineError("the draft model has other tokens than the model")
+        model = Model(path, **{**options, "max_seqs": 1, "kv_gb": None})
+        if model.config.states or not model.can_generate:
+            model.close()
+            raise EngineError("this model cannot be a draft model")
+        return model
 
     def run(self, requests: list[Request]) -> list[Request]:
         for request in requests:
@@ -88,3 +116,5 @@ class LLM:
 
     def close(self):
         self.model.close()
+        if self.draft:
+            self.draft.close()

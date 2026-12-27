@@ -122,6 +122,21 @@ llm = LLM("mlx-community/Qwen3-0.6B-4bit")
 print(llm.generate(["The capital of France is"], max_tokens=16))
 ```
 
+### Faster single answers
+
+A large model can answer one person faster with the help of a small one:
+
+```sh
+ulmium serve mlx-community/Qwen3-14B-4bit --draft mlx-community/Qwen3-0.6B-4bit
+```
+
+The small model guesses the next tokens, and the large one checks several of them in the time it
+takes to make one. Words that repeat an earlier part of the text are guessed from there. The large
+model still decides every token, so apart from rounding the answers stay the same.
+
+Both models need the same tokens, as those of the Qwen3 family have. Guessing pauses while several
+requests run, and Qwen3.6 and Qwen3.8 can't use it yet.
+
 ### Embeddings
 
 Embedding models that use the last token of a text, such as Qwen3-Embedding, work

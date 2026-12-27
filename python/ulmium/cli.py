@@ -155,6 +155,11 @@ def main():
             action="store_false",
             help="read prompts with 16-bit instead of 8-bit activations: slower, a little more exact",
         )
+        p.add_argument(
+            "--draft",
+            metavar="MODEL",
+            help="a small model with the same tokens, which makes a single request faster",
+        )
         return p
 
     p = command("serve", serve, "start an OpenAI-compatible server")
@@ -219,6 +224,7 @@ def main():
             max_tokens=args.max_tokens_per_step,
             kv_gb=args.kv_gb,
             int8=args.int8,
+            draft=args.draft,
         )
     except EngineError as error:
         sys.exit(f"error: {error}")
