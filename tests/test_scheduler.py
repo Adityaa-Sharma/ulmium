@@ -615,7 +615,7 @@ def test_guesses_change_nothing(seed):
     options = {"max_tokens": rng.choice([3, 8, 64]), "max_outputs": rng.choice([1, 3, 8])}
     model = FakeModel(blocks=40, **options)
     draft.sure = rng.random() < 0.5
-    guesser = Guesser(Draft(draft), exact=rng.random() < 0.3)
+    guesser = Guesser(Draft(draft), rng.choice([1, 3, 7]))
     scheduler = Scheduler(model, rng.choice([1, 2, 3]), guesser)
     prefix = [rng.randrange(VOCAB) for _ in range(20)]
     waiting, requests = [], []
@@ -661,18 +661,18 @@ def test_right_guesses_save_steps():
 
 
 def test_a_sure_draft_guesses_more():
-    def answer(sure, exact):
+    def answer(sure, most):
         model, draft = FakeModel(), FakeModel()
         draft.sure = sure
-        scheduler = Scheduler(model, guesser=Guesser(Draft(draft), exact))
+        scheduler = Scheduler(model, guesser=Guesser(Draft(draft), most))
         r = Request([1, 2, 3], 42)
         run(scheduler, [r])
         assert r.output == expected(r.prompt, 42)
         assert scheduler.guessed == scheduler.accepted
         return max(model.sizes)
 
-    assert answer(True, exact=False) == 8
-    assert answer(False, exact=False) == answer(True, exact=True) == 4
+    assert answer(True, 7) == 8
+    assert answer(False, 7) == answer(True, 3) == 4
 
 
 def test_a_draft_goes_on_with_a_chat():

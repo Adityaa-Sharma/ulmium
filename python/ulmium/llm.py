@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 
 from .engine import BLOCK_TOKENS, EngineError, Model
-from .guess import GUESSES, Draft, Guesser
+from .guess import GUESSES, MOST_GUESSES, Draft, Guesser
 from .scheduler import Request, Scheduler
 from .text import Text
 
@@ -27,11 +27,14 @@ class LLM:
     >>> llm.generate(["The capital of France is"], max_tokens=16)
     """
 
-    def __init__(self, model: str, draft: str | None = None, exact: bool = False, **options):
+    def __init__(self, model: str, draft: str | None = None, guesses: int = GUESSES, **options):
         """draft is a small model with the same tokens. While there is only one request, it
         guesses what the large one will say, which can then check several tokens at a time.
-        exact makes fewer guesses at a time, so that the large model rounds as without them.
+        guesses is how many, from 1 to 7. More than 3 are faster for texts that are easy to
+        guess, but the large model then rounds differently, which can change an answer.
         """
+        if not 1 <= guesses <= MOST_GUESSES:
+            raise EngineError(f"guesses must be from 1 to {MOST_GUESSES}")
         path = resolve(model)
         self.text = Text(path)
         self.draft = self._load_draft(draft, options) if draft else None
@@ -47,7 +50,7 @@ class LLM:
                 self.draft.close()
             raise
         self.scheduler = Scheduler(
-            self.model, guesser=Guesser(Draft(self.draft), exact) if self.draft else None
+            self.model, guesser=Guesser(Draft(self.draft), guesses) if self.draft else None
         )
 
     def _load_draft(self, draft: str, options: dict) -> Model:

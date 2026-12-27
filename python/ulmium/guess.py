@@ -124,10 +124,10 @@ class Repeats:
 
 
 class Guesser:
-    def __init__(self, draft: Draft | None = None, exact: bool = False):
-        """exact keeps to as many guesses as do not change how the large models round."""
+    def __init__(self, draft: Draft | None = None, most: int = GUESSES):
+        """most is the number of guesses at a time, up to MOST_GUESSES."""
         self.draft = draft
-        self.most = GUESSES if exact else MOST_GUESSES
+        self.most = most
         self.repeats = Repeats()
 
     def guess(self, request, seeds: list[int], most: int) -> list[int]:
