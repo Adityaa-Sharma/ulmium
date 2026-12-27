@@ -11,8 +11,9 @@ import numpy as np
 from .engine import ULM_SLOTS, EngineError
 
 MATCH = 3  # tokens that must have come before in the same order to guess what follows them
-FROM_TEXT = 7  # guesses at most
-FROM_DRAFT = 3  # steps of up to 4 tokens take the big models as long as those of 1
+# Steps of up to 4 tokens take the large models hardly longer than those of 1, and they round
+# the same way, so that guesses do not change the answers. Longer steps do neither.
+GUESSES = 3
 
 
 class Draft:
@@ -115,7 +116,8 @@ class Guesser:
         """Up to this many tokens that may come next. seeds has at least as many."""
         if most < 1:
             return []
-        found = self.repeats.guess(request, min(most, FROM_TEXT))
+        count = min(most, GUESSES)
+        found = self.repeats.guess(request, count)
         if found or not self.draft:
             return found
-        return self.draft.guess(request, seeds, min(most, FROM_DRAFT))
+        return self.draft.guess(request, seeds, count)

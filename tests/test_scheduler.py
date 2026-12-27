@@ -15,7 +15,7 @@ import pytest
 
 from ulmium.blocks import BlockPool
 from ulmium.engine import EngineError, plan_memory
-from ulmium.guess import FROM_TEXT, Draft, Guesser, Repeats
+from ulmium.guess import Draft, Guesser, Repeats
 from ulmium.scheduler import Request, Scheduler, sample_cpu
 
 VOCAB, DIM = 1000, 8
@@ -674,9 +674,9 @@ def test_a_draft_without_memory_stops_guessing(capsys):
 def test_guesses_from_the_text():
     repeats = Repeats()
     r = Request([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2])
-    assert repeats.guess(r, FROM_TEXT) == []
+    assert repeats.guess(r, 7) == []
     r.tokens.append(3)
-    assert repeats.guess(r, FROM_TEXT) == [4, 5, 6, 7, 8, 9, 10]
+    assert repeats.guess(r, 7) == [4, 5, 6, 7, 8, 9, 10]
     assert repeats.guess(r, 2) == [4, 5]
     r.tokens += [9, 1, 2, 3]
     assert repeats.guess(r, 2) == [9, 1]  # as it went on the last time

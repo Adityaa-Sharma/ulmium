@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 
 from .engine import BLOCK_TOKENS, EngineError, Model
-from .guess import FROM_DRAFT, Draft, Guesser
+from .guess import GUESSES, Draft, Guesser
 from .scheduler import Request, Scheduler
 from .text import Text
 
@@ -49,8 +49,8 @@ class LLM:
         )
 
     def _load_draft(self, draft: str, options: dict) -> Model:
-        if options.get("max_seqs", FROM_DRAFT + 1) <= FROM_DRAFT:
-            raise EngineError(f"a draft model needs max_seqs of {FROM_DRAFT + 1} or more")
+        if options.get("max_seqs", GUESSES + 1) <= GUESSES:
+            raise EngineError(f"a draft model needs max_seqs of {GUESSES + 1} or more")
         path = resolve(draft)
         if Text(path).tokenizer.get_vocab() != self.text.tokenizer.get_vocab():
             raise EngineError("the draft model has other tokens than the model")
