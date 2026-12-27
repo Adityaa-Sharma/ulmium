@@ -196,8 +196,9 @@ Read the licenses of the models before you use them: that of LTX-2.3 has conditi
 - **Packed steps.** A step is a flat list of tokens from any mix of requests.
   Prompt and decode tokens run together without padding.
 - **Paged KV cache.** KV memory is split into 32-token blocks. Requests that start
-  with the same text share blocks, so a repeated system prompt is computed once. Linear
-  attention, as in Qwen3.5, has a state per request instead. Copies of it are kept at the
+  with the same text share blocks, so a repeated system prompt is computed once. The cache
+  starts small and grows when requests need it. `--kv-gb` gives it a fixed size instead.
+  Linear attention, as in Qwen3.5, has a state per request. Copies of it are kept at the
   end of prompts and after common starts, if there is memory for them.
 - **8-bit prompt math.** On chips with neural accelerators, prompts to 4-bit models are
   read with activations rounded to 8 bits. The weights stay exact. In our tests this made

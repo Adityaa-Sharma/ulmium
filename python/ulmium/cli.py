@@ -148,7 +148,7 @@ def main():
             default=1024,
             help="prompts get half of this while other requests generate",
         )
-        p.add_argument("--kv-gb", type=float, help="KV cache size (default: chosen from memory)")
+        p.add_argument("--kv-gb", type=float, help="KV cache size (default: grows as needed)")
         p.add_argument(
             "--no-int8",
             dest="int8",

@@ -22,7 +22,7 @@ typedef struct {
   int32_t vocab, dim, hidden, layers, heads;
   int32_t bits, group, qk_norm, bfloat;
   int32_t block_tokens;  // tokens per KV block
-  int32_t blocks;        // KV blocks in the pool
+  int32_t blocks;        // KV blocks in the pool, until ulm_grow
   int32_t max_blocks;    // block table entries per sequence
   int32_t max_tokens;    // tokens per step
   int32_t max_outputs;   // sampled outputs per step
@@ -73,6 +73,10 @@ int ulm_add_file(ulm_engine* e, const char* path, uint64_t data_start);
 int ulm_set_tensor(ulm_engine* e, const char* name, int file, uint64_t offset, uint64_t size);
 // Loads the tensors, checks that every weight is present and compiles the pipelines.
 int ulm_finalize(ulm_engine* e);
+
+// Makes the pool this many KV blocks. The ones there are now keep their numbers and contents.
+// Waits for the steps in flight, whose results can still be read.
+int ulm_grow(ulm_engine* e, int blocks);
 
 // Submits a step without waiting for it. tokens[i] < 0 means output -1-tokens[i]
 // of the step submitted just before. tables is [n_seqs][max_blocks]. out_rows

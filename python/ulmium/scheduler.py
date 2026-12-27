@@ -12,12 +12,14 @@ and where two requests turned out to have a common start.
 """
 
 import random
+import sys
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 
 import numpy as np
 
 from .blocks import BlockPool
+from .engine import EngineError
 
 STATE_GAP = 4  # keep a state if that can save a later request this many blocks of tokens
 
@@ -94,6 +96,7 @@ class Scheduler:
         self.max_outputs = c.max_outputs
         self.in_flight = in_flight
         self.pool = BlockPool(c.blocks)
+        self.cannot_grow = False  # the last try failed
         self.has_states = c.states > 0  # models with linear attention
         self.states = list(range(c.states))  # those that nothing uses
         self.kept = OrderedDict()  # prefix id -> state after it, last used last
@@ -175,6 +178,7 @@ class Scheduler:
             n = self._until_kept(request, min(self._remaining(request), budget))
             needed = self._blocks_for(len(request.tokens)) - len(request.blocks)
             # Leave each running request room to grow, or it would be preempted.
+            self.make_room(needed + len(self.running), alone=not self.running)
             if needed > self.pool.free - len(self.running) and self.running:
                 self._drop_kv(request)
                 break
@@ -219,7 +223,48 @@ class Scheduler:
     def _blocks_for(self, tokens: int) -> int:
         return -(-tokens // self.block_tokens)
 
+    def make_room(self, blocks: int, alone: bool = True):
+        """Grows the KV cache before this many blocks are allocated, if that helps.
+
+        It gets as large as the requests need it, up to a limit. Up to its usual size, it also
+        grows instead of forgetting texts that a later request may start with. alone means that
+        no other request could give up its blocks.
+        """
+        pool, model = self.pool, self.model
+        needed = blocks > pool.free
+        limit = model.most_blocks if needed else model.usual_blocks
+        # After a failure, only a request that has nothing to wait for tries again.
+        given_up = self.cannot_grow and not (needed and alone)
+        if given_up or pool.count >= limit or not pool.forgets(blocks):
+            return
+        # Growing takes time, so this counts what all requests will probably need, on top of
+        # the texts it remembers.
+        wanted = pool.remembered + sum(
+            self._blocks_for(len(r.tokens) + min(256, r.max_tokens - len(r.output)))
+            for r in (*self.running, *self.waiting)
+        )
+        short = pool.count + blocks - pool.free
+        sizes = [min(limit, max(2 * pool.count, wanted, short))]
+        if needed and short < sizes[0]:
+            sizes.append(short)  # if there is no memory for that
+        for size in sizes:
+            try:
+                model.grow(size)
+            except EngineError as error:
+                failure = error
+            else:
+                pool.grow(size)
+                self.cannot_grow = False
+                return
+        if needed and alone:
+            raise failure
+        # Requests can also take turns.
+        print(f"ulmium: {failure}, so it stays as it is", file=sys.stderr)
+        self.cannot_grow = True
+
     def _reserve(self, request: Request, n: int, batch) -> bool:
+        missing = self._blocks_for(request.pos + n) - len(request.blocks)
+        self.make_room(missing, alone=len(self.running) == 1)
         while len(request.blocks) < self._blocks_for(request.pos + n):
             block = self.pool.allocate()
             if block is not None:
