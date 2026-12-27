@@ -1119,7 +1119,10 @@ def test_guesses_change_nothing(loaded, tmp_path, path, temperature):
 
 @pytest.mark.parametrize(
     "case",
-    ["qwen3-4bit", "qwen3-8bit", "llama-4bit-f16", "qwen3-wide", "hybrid", "hybrid-24-heads"],
+    [
+        *("qwen3-4bit", "qwen3-8bit", "llama-4bit-f16", "qwen3-wide", "hybrid", "hybrid-24-heads"),
+        *("mixture-4bit", "mixture-128-experts", "mixture-8bit", "hybrid-mixture", "gemma-mixture"),
+    ],
 )
 def test_small_steps_round_the_same(tmp_path, path, case):
     """Up to 6 tokens of a sequence in a step give the same numbers as one at a time, and so do
