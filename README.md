@@ -151,11 +151,11 @@ code, and needs about 0.6 GB more memory. All 13 answers in our test were the sa
 
 `--guesses 7` lets a small model go on past 4 guesses where it is sure of itself. Changing given
 code was then about 1.4 times as fast again with Qwen3-14B, maths 1.2 times and other texts up to
-1.2 times, but explanations and lists were slightly slower. The large model rounds differently in these
+1.1 times, but explanations and lists were slightly slower. The large model rounds differently in these
 longer steps, so answers can differ. Most of ours were worded differently.
 
 A small model needs the same tokens as the large one, as those of the Qwen3 family have. Guessing
-pauses while several requests run.
+pauses while several requests run. For Qwen3.6, Ulmium has no guesser yet.
 
 ### Embeddings
 

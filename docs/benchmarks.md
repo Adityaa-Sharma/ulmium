@@ -228,6 +228,8 @@ best:
   differently, which can change an answer, and those of 6 take the large models longer.
 - **Same answers.** All 13 answers of both models were the same with and without the draft model.
   In mlx-lm at its best setting, 5 of 13 were.
+- **Smaller models.** With Qwen3-4B, 4 guesses gave 104.7 tokens per second, 3 gave 105.7 and none
+  63.5, two runs each. All answers were the same.
 - **Several requests.** Ulmium guesses only while one request runs. Eight requests with 128 + 128
   tokens to Qwen3-14B took as long with the draft model loaded as without.
 - **Memory.** The draft model added about 1 GB with 14B and 0.6 GB with 32B in earlier runs, which
@@ -239,7 +241,7 @@ best:
 With `--guesses 7`, the draft model goes on while it is sure of its guesses, up to 7, and up to 7
 tokens are guessed where the text repeats itself. Two runs each with commit `5629370`, in turns
 with 3 guesses, which was the default then. With `30d2015`, 7 guesses gave 42.4 and 42.1 over all
-prompts on 14B, against 40.0 with 4. mlx-lm's numbers are those from above, at its best setting.
+prompts on 14B, against 40.0 with 4, and 6 of 13 answers were the same. mlx-lm's numbers are those from above, at its best setting.
 
 | Text | 14B: 3 guesses / 7 / mlx-lm | 32B: 3 guesses / 7 / mlx-lm |
 |---|---|---|
@@ -295,9 +297,9 @@ default 26.5 to 27.8. This is Ulmium without the guesser, with it, and mlx-dspar
   tied, so this is rounding and not a fault. Ulmium's steps of up to 6 tokens round exactly like
   single ones.
 - **More guesses.** With 5, Ulmium gave 24.5 and 24.6, and 25.7 and 26.1 with 4 in the same
-  session. A step of 6 tokens takes 126 ms on the GPU, one of 5 takes 107, and one of 1 takes 103.
+  session. A step of 6 tokens takes 126 ms on the GPU, one of 5 takes 107, and one of 1 takes 102.
 - **Memory.** At its peak, Ulmium took 21.5 GB with the guesser and 20.9 without, with room for
-  2,048 tokens per request. mlx-dspark took 24.8 GB, and dflash 21.0.
+  2,048 tokens per request. mlx-dspark took about 25 GB, and dflash 21.0.
 - **Versions.** mlx-dspark 0.21.4 and dflash 0.1.1, called from Python with MLX 0.32.5.
 
 ## Images and videos
