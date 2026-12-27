@@ -1122,9 +1122,9 @@ def test_guesses_change_nothing(loaded, tmp_path, path, temperature):
     ["qwen3-4bit", "qwen3-8bit", "llama-4bit-f16", "qwen3-wide", "hybrid", "hybrid-24-heads"],
 )
 def test_small_steps_round_the_same(tmp_path, path, case):
-    """Up to 4 tokens in a step give the same numbers as one at a time, be they of one sequence
-    or of several. Else guesses could change an answer. Only narrow models take a faster way for
-    4 sequences, which rounds differently."""
+    """Up to 6 tokens of a sequence in a step give the same numbers as one at a time, and so do
+    those of 2 or 3 sequences. Else guesses could change an answer. More sequences may take a
+    faster way, which rounds differently."""
     make(tmp_path, case)
     model = Model(tmp_path, max_context=128, max_seqs=8, max_tokens=128, kv_gb=0.05, **path)
     tokens = np.random.default_rng(5).integers(0, VOCAB, (4, 41))
@@ -1145,7 +1145,7 @@ def test_small_steps_round_the_same(tmp_path, path, case):
         model.wait(slot, min(n, 8))
         return [model.logits(slot, row).copy() for row in range(min(n, 8))]
 
-    for size in (1, 2, 3, 4):
+    for size in range(1, 7):
         for own in range(8):
             step([own], 17, 0)
         want = [[step([own], 1, at)[0] for at in range(17, 41)] for own in range(4)]

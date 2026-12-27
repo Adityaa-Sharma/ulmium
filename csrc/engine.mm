@@ -52,7 +52,7 @@ struct Linear {
   int in = 0, out = 0;
   int count = 1;  // matrices of this size in the tensors, one per expert
   bool direct = false;  // its small tiles need no group sums
-  id<MTLComputePipelineState> qmv[4] = {}, qmm = nil;  // qmv for 1, 2, 3 and 4 tokens
+  id<MTLComputePipelineState> qmv[6] = {}, qmm = nil;  // qmv for 1 to 6 tokens
   // Neural accelerator kernels: tiles of 8, 16 and 32 tokens, and 2x2 tiles of 32.
   id<MTLComputePipelineState> group_sums = nil, tile[3] = {}, block = nil;
   int parts[3] = {};  // simdgroups per tile
@@ -123,6 +123,8 @@ struct Slot {
 // From this many tokens, tiles beat matrix-vector products: kTensorThreshold for
 // qmm_tensor, kDirectThreshold for qmm_direct, kMatrixThreshold without accelerators.
 constexpr int kTensorThreshold = 5, kDirectThreshold = 4, kMatrixThreshold = 21;
+// Steps of up to this many tokens round like single ones, if a sequence has several of them.
+constexpr int kExactTokens = 6;
 // Narrower models than this use qmm_direct for steps of up to kDirectTokens tokens. On an
 // M6 it is 3 to 4% faster per step at a width of 1024, but up to 4% slower at 2560.
 constexpr int kDirectWidth = 2048, kDirectTokens = 16;
@@ -372,11 +374,15 @@ struct ulm_engine {
     const auto build = [&](const char* kernel, int sgs = 1, int parts = 1) {
       return pipeline(kernel, in, out, false, sgs, sgs, parts, false, router);
     };
-    const char* small[] = {"qmv1", "qmv2", "qmv3", "qmv4"};
-    for (int i = 0; i < 4; i++) {
+    const char* small[] = {"qmv1", "qmv2", "qmv3", "qmv4", "qmv5", "qmv6"};
+    for (int i = 0; i < 6; i++) {
       l.qmv[i] = build(small[i]);
       if (!l.qmv[i]) return false;
       if (max_threads(l.qmv[i]) < 64) {
+        if (i >= 4) {  // then smaller ones do it
+          l.qmv[i] = nil;
+          continue;
+        }
         fail("this GPU runs too few threads per threadgroup");
         return false;
       }
@@ -455,10 +461,11 @@ void start_refresh(ulm_engine* m) API_AVAILABLE(macos(15.0)) {
 void barrier(Encoder e) { [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
 
 // The tiles round differently from the products for a few tokens. So a sequence with several
-// tokens only uses them when all models do, or else guesses could change an answer.
+// tokens only uses them for more than kExactTokens, or else guesses could change an answer.
 bool uses_tensor(ulm_engine* m, const Linear& l, int n) {
-  const bool early = l.direct && !m->several;
-  return l.group_sums && n >= (early ? kDirectThreshold : kTensorThreshold);
+  if (!l.group_sums) return false;
+  if (m->several) return n > kExactTokens;
+  return n >= (l.direct ? kDirectThreshold : kTensorThreshold);
 }
 
 // Whether something has to be worked out about a product's input first.
@@ -562,10 +569,12 @@ void encode_linear(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, 
     [e dispatchThreadgroups:MTLSizeMake(l.out / 32, (n + 31) / 32, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
   } else {
-    // Fours first. Two tokens are faster with a product each.
-    const int outs[4] = {1, 4, 2, 2}, tokens[4] = {1, 1, 3, 4};
+    // 5 or 6 at once, else fours first. Two tokens are faster with a product each.
+    const int outs[6] = {1, 4, 2, 2, 2, 2}, tokens[6] = {1, 1, 3, 4, 5, 6};
+    const bool whole = (n == 5 || n == 6) && l.qmv[n - 1];
     for (int done = 0; done < n;) {
-      const int i = MIN(n - done, 4) - 1, count = i == 3 ? (n - done) / 4 : i == 1 ? 2 : 1;
+      const int i = whole ? n - 1 : MIN(n - done, 4) - 1;
+      const int count = i == 3 ? (n - done) / 4 : i == 1 ? 2 : 1;
       [e setComputePipelineState:l.qmv[i]];
       [e setBuffer:in offset:(uint64_t)done * l.in * 2 atIndex:3];
       [e setBuffer:out offset:(uint64_t)done * l.out * 2 atIndex:4];
