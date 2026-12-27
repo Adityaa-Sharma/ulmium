@@ -5,7 +5,7 @@ of memory and macOS 27.3. It was on AC power with low power mode off.
 
 | Engine | Version |
 |---|---|
-| Ulmium | commit `e0bce11` for text with Qwen3-0.6B and 4B, `11fa6ff` for Gemma 4, Qwen3-30B-A3B, Qwen3.6 and Qwen3.8, `e724a9e` for Gemma 3 |
+| Ulmium | commit `e0bce11` for text with Qwen3-0.6B and 4B, `11fa6ff` for Gemma 4, Qwen3-30B-A3B, Qwen3.6 and Qwen3.8, `e724a9e` for Gemma 3, `90d1c22` for a draft model |
 | mlx-lm | 0.32.2, with MLX 0.33.0 |
 | vLLM | 0.35.0, with vllm-metal 0.35.0 and MLX 0.32.5 |
 | llama.cpp | b13712, the official macOS arm64 release |
@@ -188,6 +188,48 @@ have not run llama.cpp with this model.
 
 With 16 requests of 1024 prompt tokens, Ulmium took 25.6 and 25.4 seconds in two
 runs. In one run each, mlx-lm took 39.2 in its best mode, and llama.cpp 53.0.
+
+## With a draft model
+
+With `--draft`, a small model guesses the next 3 tokens of a single answer, and the large one
+checks them in one step. Here Qwen3-0.6B guesses for Qwen3-14B and 32B. The numbers are tokens
+per second after the first one, over 13 prompts one after the other, with answers of up to 256
+tokens at temperature 0 and thinking off. Two runs each, on AC power, with 8-bit prompts in both
+engines. The two runs were at most 2% apart.
+
+| Engine | 14B | 32B |
+|---|---|---|
+| Ulmium | 18.3 | 8.1 |
+| Ulmium, with the draft model | **38.6** | **17.6** |
+| mlx-lm | 18.1 | 8.0 |
+| mlx-lm, with the draft model, 2 tokens (its default) | 32.9 | not run |
+| mlx-lm, with the draft model, 3 tokens | 32.7 | 15.1 |
+| mlx-lm, with the draft model, at its best | 36.4 (6 tokens) | 16.6 (7 tokens) |
+
+We tried mlx-lm with 2 to 8 tokens on 14B and 3 to 9 on 32B. How much a draft model helps depends
+on the text. This is Ulmium without it, Ulmium with it, and mlx-lm with it at its best:
+
+| Text | 14B | 32B |
+|---|---|---|
+| Writing code | 18.5 / **42.8** / 38.7 | 8.1 / **19.9** / 19.1 |
+| Explanation | 18.4 / **35.6** / 32.6 | 8.2 / **15.5** / 12.2 |
+| Story | 18.4 / **29.6** / 25.7 | 8.2 / **12.4** / 9.9 |
+| List | 18.3 / **32.4** / 25.6 | 8.1 / **14.1** / 12.2 |
+| Translation | 17.9 / **38.9** / 30.0 | 7.9 / **20.1** / 18.4 |
+| Maths | 18.4 / 44.9 / **57.2** | 8.1 / 23.0 / **31.3** |
+| Changing given code | 18.0 / 54.3 / **63.9** | 8.0 / 24.9 / **33.7** |
+| Summary | 18.0 / 35.5 / **35.9** | 7.9 / **16.9** / 16.7 |
+
+- **Where mlx-lm is faster.** Where nearly all guesses are right, more of them at a time are
+  better. Ulmium stops at 3, because its steps of more than 4 tokens round differently, which can
+  change an answer.
+- **Same answers.** All 13 answers of both models were the same with and without the draft model.
+  In mlx-lm at its best setting, 5 of 13 were.
+- **Several requests.** Ulmium guesses only while one request runs. Eight requests with 128 + 128
+  tokens to Qwen3-14B took as long with the draft model loaded as without.
+- **Memory.** The draft model added about 1 GB with 14B and 0.6 GB with 32B in these runs, which
+  had room for 2,048 tokens per request. With the default of 8,192 tokens, a Mac with 32 GB has to
+  lower that a little for 32B, and Ulmium says so when it starts.
 
 ## Images and videos
 
