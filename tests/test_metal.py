@@ -10,6 +10,7 @@ import pytest
 
 from ulmium import engine
 from ulmium.engine import EngineError, Model, _library, inverse_frequencies, scratch_bytes
+from ulmium.guess import Draft, Guesser
 from ulmium.llm import LLM
 from ulmium.scheduler import Request, Scheduler
 
@@ -1081,6 +1082,35 @@ def test_scheduler_matches_single_step_runs(loaded):
         return [r.output for r in requests]
 
     assert run(1) == run(2) == run(3)
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_guesses_change_nothing(loaded, tmp_path, path, temperature):
+    """The draft is the same model, so nearly all of its guesses are right. Those from the text
+    are mostly wrong here."""
+    _, model = loaded
+    if model.config.states:
+        pytest.skip("linear attention cannot take back tokens")
+    draft = Model(tmp_path, max_context=256, max_seqs=1, max_tokens=128, **path)
+    prompts = [np.random.default_rng(4).integers(0, VOCAB, n).tolist() for n in (5, 100)]
+
+    def run(guesser):
+        scheduler = Scheduler(model, guesser=guesser)
+        requests = [Request(p, 60, temperature=temperature, seed=7) for p in prompts]
+        for r in requests:
+            scheduler.add(r)
+            while scheduler.busy:
+                scheduler.step()
+        return [r.output for r in requests], scheduler
+
+    try:
+        want = run(None)[0]
+        got, scheduler = run(Draft(draft))
+        assert got == want and scheduler.accepted > 0.8 * scheduler.guessed > 0
+        got, scheduler = run(Guesser(Draft(draft)))
+        assert got == want and scheduler.accepted > 0
+    finally:
+        draft.close()
 
 
 def test_gpu_sampling_follows_the_softmax(loaded):

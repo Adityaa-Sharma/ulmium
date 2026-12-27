@@ -15,6 +15,7 @@ import pytest
 
 from ulmium.blocks import BlockPool
 from ulmium.engine import EngineError, plan_memory
+from ulmium.guess import Draft, Guesser, Repeats
 from ulmium.scheduler import Request, Scheduler, sample_cpu
 
 VOCAB, DIM = 1000, 8
@@ -71,6 +72,7 @@ class FakeModel:
         self.kept = {}
         self.steps = []  # texts turned into vectors by each step
         self.sizes = []  # tokens in each step
+        self.seeds = []
         self.fed = 0
         self.slot = 0
 
@@ -81,9 +83,11 @@ class FakeModel:
         self.kv = np.concatenate([self.kv, more])
         c.blocks = blocks
 
-    def submit(self, tokens, pos, seq, tables, rows, temperatures, seeds, hidden_rows, states):
+    def submit(self, tokens, pos, seq, tables, rows, temps, seeds, hidden_rows=(), states=()):
         c = self.config
-        assert len(states) == len(tables)
+        assert len(rows) == len(temps) == len(seeds)
+        self.seeds += [int(s) for s in seeds]
+        assert not c.states or len(states) == len(tables)
         if c.states:
             used = [use[0] for use in states] + [use[3] for use in states if use[2]]
             sources = {use[1] for use in states} - {-1}
@@ -566,6 +570,11 @@ def test_memory_plan():
     assert plan(300, 100, 3200, 4, 200) == (200, 3200, True, 1)
     assert plan(250, 100, 3200, 4, 200) == (200, 3200, False, 1)
 
+    # The tables may take a part of the context.
+    assert plan_memory(180 * mb, 100 * mb, mb, 3200, 4, None, least=2400) == (80, 2560, True, 1)
+    assert plan_memory(170 * mb, 100 * mb, mb, 3200, 4, None, least=2400) == (170, 3200, False, 1)
+    assert plan_memory(250 * mb, 100 * mb, mb, 3200, 4, None, least=2400) == (150, 3200, True, 1)
+
     # Every request needs a state, and more of them share what one context leaves.
     assert plan(1000, 100, 3200, 4, state=50) == (400, 3200, True, 8)
     assert plan(3000, 100, 3200, 4, state=50) == (400, 3200, True, 8)
@@ -575,3 +584,144 @@ def test_memory_plan():
     assert plan(100, 100, 3200, 4, state=50) == (50, 1600, False, 1)
     assert plan(500, 100, 3200, 4, 200, state=50) == (200, 3200, True, 2)
     assert plan(100, 100, 3200, 4, 200, state=50) == (200, 3200, False, 1)
+
+
+class Wrong(FakeModel):
+    """Says something else after some texts, as a small model does."""
+
+    def __init__(self, every, **options):
+        super().__init__(**options)
+        self.every = every
+
+    def submit(self, *args, **options):
+        slot = super().submit(*args, **options)
+        out = self.flight[-1][1]
+        out[:] = [(t + 1) % VOCAB if t % self.every == 0 else t for t in out]
+        return slot
+
+
+@pytest.mark.parametrize("seed", range(30))
+def test_guesses_change_nothing(seed):
+    """Requests come alone and together, stop anywhere, and share their beginnings."""
+    rng = random.Random(seed)
+    draft = Wrong(rng.choice([2, 3, 7, 10_000]), blocks=2, most=16, max_tokens=rng.choice([3, 64]))
+    options = {"max_tokens": rng.choice([3, 8, 64]), "max_outputs": rng.choice([1, 3, 8])}
+    model = FakeModel(blocks=40, **options)
+    scheduler = Scheduler(model, rng.choice([1, 2, 3]), Guesser(Draft(draft)))
+    prefix = [rng.randrange(VOCAB) for _ in range(20)]
+    waiting, requests = [], []
+    for _ in range(12):
+        prompt = prefix[: rng.randint(0, 20)] + [rng.randrange(VOCAB)]
+        r = Request(prompt, rng.randint(1, 50), seed=rng.randrange(100))
+        want = expected(prompt, r.max_tokens)
+        if rng.random() < 0.3:
+            r.stop_ids = frozenset([rng.choice(want)])
+            want = want[: min(want.index(t) for t in r.stop_ids)]
+        waiting.append(r)
+        requests.append((r, want))
+    streamed = {}
+    while waiting or scheduler.busy:
+        if waiting and (not scheduler.busy or rng.random() < 0.05):
+            scheduler.add(waiting.pop())
+        for r, tokens in scheduler.step():
+            streamed.setdefault(id(r), []).extend(tokens)
+    for r, want in requests:
+        want = want[: r.max_tokens]
+        assert r.output == streamed[id(r)] == want
+    assert (scheduler.accepted > 0) == (model.config.max_outputs > 1)
+    assert not draft.flight and draft.config.blocks <= 16
+    assert_no_leak(scheduler)
+
+
+def test_right_guesses_save_steps():
+    model, draft = FakeModel(), FakeModel()
+    scheduler = Scheduler(model, guesser=Guesser(Draft(draft)))
+    r = Request([1, 2, 3], 33, seed=1)
+    run(scheduler, [r])
+    assert r.output == expected(r.prompt, 33)
+    assert scheduler.guessed == scheduler.accepted == 23
+    # The prompt, one step that was in flight with it, and 4 tokens in each of the others.
+    assert len(model.sizes) <= 10
+    # The draft reads the start once, and then what it has not guessed itself.
+    assert draft.fed <= 3 + 33
+    # Both models make the same random choices for the same token.
+    plain = FakeModel()
+    run(Scheduler(plain), [Request([1, 2, 3], 33, seed=1)])
+    assert model.seeds == plain.seeds[:33]
+    assert set(draft.seeds) <= set(model.seeds)
+
+
+def test_a_draft_goes_on_with_a_chat():
+    draft = FakeModel()
+    scheduler = Scheduler(FakeModel(), guesser=Guesser(Draft(draft)))
+    first = Request(list(range(20)), 10)
+    run(scheduler, [first])
+    draft.fed = 0
+    again = Request(first.prompt + first.output + [5], 5)
+    run(scheduler, [again])
+    assert again.output == expected(again.prompt, 5)
+    assert draft.fed < 10
+
+
+def test_a_draft_without_memory_stops_guessing(capsys):
+    def grow(blocks):
+        raise EngineError("not enough memory")
+
+    draft = FakeModel(blocks=4, most=16)
+    draft.grow = grow
+    scheduler = Scheduler(FakeModel(), guesser=Guesser(Draft(draft)))
+    r = Request([1, 2, 3], 40)
+    run(scheduler, [r])
+    assert r.output == expected(r.prompt, 40) and 0 < scheduler.accepted < 16
+    assert capsys.readouterr().err.count("not enough memory") == 1
+
+
+def test_guesses_from_the_text():
+    repeats = Repeats()
+    r = Request([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0, 1, 2])
+    assert repeats.guess(r, 7) == []
+    r.tokens.append(3)
+    assert repeats.guess(r, 7) == [4, 5, 6, 7, 8, 9, 10]
+    assert repeats.guess(r, 2) == [4, 5]
+    r.tokens += [9, 1, 2, 3]
+    assert repeats.guess(r, 2) == [9, 1]  # as it went on the last time
+    assert repeats.guess(Request([1, 2, 3]), 2) == []
+    assert repeats.guess(Request([5, 1, 2, 1, 2, 1]), 5) == [2, 1, 2, 1, 2]
+
+
+def test_cpu_sampling_is_the_same_with_guesses():
+    def answer(guesser):
+        model = FakeModel()
+        logits = {}
+        submit = model.submit
+
+        def spy(*args, **options):
+            slot = submit(*args, **options)
+            for row, token in enumerate(model.flight[-1][1]):
+                logits[slot, row] = np.random.default_rng(token).normal(size=VOCAB) * 5
+            return slot
+
+        model.submit, model.logits = spy, lambda slot, row: logits[slot, row].astype(np.float32)
+        r = Request([1, 2, 3], 40, temperature=0.7, top_k=5, seed=3)
+        run(Scheduler(model, guesser=guesser), [r])
+        return r.output
+
+    assert answer(None) == answer(Guesser(Draft(FakeModel())))
+
+
+@pytest.mark.parametrize("size", range(1, 20))
+def test_wrong_guesses_leave_blocks_behind(size):
+    """In a cache that still grows, the next step may need fewer blocks than there are."""
+
+    class Bad:
+        count = 1
+
+        def guess(self, request, seeds, most):
+            self.count = 8 - self.count
+            return [VOCAB - 1] * min(self.count, most)
+
+    scheduler = Scheduler(FakeModel(blocks=16, usual=64), guesser=Bad())
+    r = Request(list(range(size)), 40)
+    run(scheduler, [r])
+    assert r.output == expected(r.prompt, 40)
+    assert_no_leak(scheduler)

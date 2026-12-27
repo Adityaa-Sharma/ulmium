@@ -10,7 +10,7 @@ import numpy as np
 
 HERE = Path(__file__).parent
 BLOCK_TOKENS = 32
-MAX_IN_FLIGHT = 3  # ULM_SLOTS
+ULM_SLOTS = 3  # steps that can be in flight
 FIRST_BLOCKS = 64  # of the KV cache when a model loads
 MIN_CONTEXT = 256  # with less than this, a model does not load on its own
 CELL, TAPS = 128, 4  # the size of a head in linear attention, and of its convolution
@@ -199,7 +199,7 @@ def scratch_bytes(c: Config) -> int:
     cells, keys = c.delta_values * CELL, 2 * c.delta_keys * CELL  # of linear attention
     widest = max(c.dim, c.hidden, q, cells)
     half = 3 * c.dim + max(q * (1 + c.gated), keys + cells) + max(q, keys) + max(q, cells)
-    half += 2 * max(kv, cells) + cells + 8 * c.delta_values + MAX_IN_FLIGHT * c.dim
+    half += 2 * max(kv, cells) + cells + 8 * c.delta_values + ULM_SLOTS * c.dim
     rounding = widest + 12 * widest // c.group
     step = rows * (40 + 4 * c.max_blocks) + 2 * outputs * c.vocab
     mlp = rows * (4 * c.hidden + 8 * c.hidden // c.group)
@@ -210,7 +210,7 @@ def scratch_bytes(c: Config) -> int:
         mlp += inner * (4 + 2 * c.expert_hidden + 8 * c.expert_hidden // c.group)
         if c.hidden:  # both kinds of MLP at once, so not in the same memory
             mlp += rows * ((7 if c.gemma else 3) * c.dim + 12 * c.dim // c.group)
-    return rows * (2 * half + rounding) + mlp + 2 * outputs * c.dim + MAX_IN_FLIGHT * step
+    return rows * (2 * half + rounding) + mlp + 2 * outputs * c.dim + ULM_SLOTS * step
 
 
 def state_bytes(c: Config, layers: int) -> int:
@@ -221,18 +221,26 @@ def state_bytes(c: Config, layers: int) -> int:
 
 
 def plan_memory(
-    room: int, tables: int, block: int, context: int, seqs: int, kv: int | None, state: int = 0
+    room: int,
+    tables: int,
+    block: int,
+    context: int,
+    seqs: int,
+    kv: int | None,
+    state: int = 0,
+    least: int | None = None,
 ):
     """Splits what the weights leave free between the KV cache, the 8-bit tables and the
     states of linear attention.
 
     room, tables, block (one KV block), kv (the size asked for) and state (of one sequence)
-    are in bytes. Returns the KV blocks, the context they leave, whether the tables fit, and
+    are in bytes. The tables may take context until only least is left, which is normally all
+    of it. Returns the KV blocks, the context they leave, whether the tables fit, and
     the number of states.
     """
     most = math.ceil(context / BLOCK_TOKENS)
     room -= state  # nothing runs without one
-    needed = block * most if kv is None else kv
+    needed = block * math.ceil((least or context) / BLOCK_TOKENS) if kv is None else kv
     # A whole context is worth more than faster prompts.
     int8 = tables <= room - needed
     free = room - tables if int8 else room
@@ -281,11 +289,13 @@ class Model:
         kv_gb: float | None = None,
         tensor: bool = True,
         int8: bool = True,
+        reserved: int = 0,
     ):
         """tensor=False keeps to the kernels for GPUs without neural accelerators.
 
         int8 rounds activations to 8 bits in steps of more than 32 tokens, which only the
         accelerators can do. Prompts are read faster, with slightly different results.
+        reserved is memory in bytes that another model takes.
         """
         self._handle = None
         path = Path(path)
@@ -427,7 +437,7 @@ class Model:
                 and k.endswith(("_proj.scales", ".in_proj_qkv.scales", ".in_proj_z.scales"))
                 and ".switch_" not in k
             )
-        self._plan(weights, tables, block_bytes, max_seqs, kv_gb, layer_kinds.count(-1))
+        self._plan(weights, tables, block_bytes, max_seqs, kv_gb, layer_kinds.count(-1), reserved)
         source = (HERE / "kernels.metal").read_bytes()
         freq = np.concatenate(
             [inverse_frequencies(cfg, a.head_dim, name) for name, a in zip(names, kinds)]
@@ -453,16 +463,18 @@ class Model:
         self.uses_int8 = bool(lib.ulm_uses_int8(self._handle))
         self.has_accelerators = bool(lib.ulm_has_accelerators(self._handle))
 
-    def _plan(self, weights, tables, block_bytes, max_seqs, kv_gb, linear_layers):
+    def _plan(self, weights, tables, block_bytes, max_seqs, kv_gb, linear_layers, reserved):
         """Sizes the KV cache, and says what had to give if the model is large."""
         c, asked = self.config, self.max_context
         budget = self._lib.ulm_memory_budget()
         # Other programs draw with the GPU too, so they keep a tenth.
-        room = budget * 9 // 10 - weights - scratch_bytes(c)
+        room = budget * 9 // 10 - reserved - weights - scratch_bytes(c)
         kv = None if kv_gb is None else int(kv_gb * GB)
         state = state_bytes(c, linear_layers) if linear_layers else 0
+        # Next to another model, a little less context is better than losing the 8-bit prompts.
+        least = asked * 3 // 4 if reserved else asked
         c.blocks, self.max_context, fits, states = plan_memory(
-            room, tables, block_bytes, asked, max_seqs, kv, state
+            room, tables, block_bytes, asked, max_seqs, kv, state, least
         )
         c.states = states if state else 0
         # The KV cache starts small, and the scheduler lets it grow. It is usually this large
@@ -485,6 +497,9 @@ class Model:
                 f"{asked}: lower the context or raise the KV size"
             )
         c.max_blocks = math.ceil(self.max_context / BLOCK_TOKENS)
+        # What it takes with room for one full context.
+        self.bytes = weights + tables * fits + scratch_bytes(c) + state * states
+        self.bytes += block_bytes * c.max_blocks
         if not fits:
             c.int8 = False
             print(
