@@ -44,12 +44,22 @@ matrix kernels to the scheduler is written for Apple GPUs, without MLX, PyTorch 
   <img alt="Seconds to finish 16 requests of 1,024 prompt tokens. Qwen3-30B-A3B: Ulmium 12.0, mlx-lm 19.9, llama.cpp 22.7. Qwen3.6-35B-A3B: 13.2, 17.7, 24.1. Gemma 4 26B-A4B: 14.0, 20.6, 25.4. Qwen3.8-27B: 47.3, 69.2, 99.4." src="docs/charts/larger-models-light.svg">
 </picture>
 
+### Images and videos
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/images-and-videos-dark.svg">
+  <img alt="Seconds to make an image of 1024 x 1024 or 4 seconds of video with sound. FLUX.2 klein 4B: Ulmium 6.6, MLX 10.7. Z-Image-Turbo: 22.5, 29.4. LTX-2.3: 51.1, 83.4." src="docs/charts/images-and-videos-light.svg">
+</picture>
+
 ### How we measured
 
 All numbers come from one Mac with an Apple M6 (12 GPU cores) and 32 GB of memory, with 4-bit
 weights. mlx-lm is shown in the faster of its two modes, with or without 8-bit prompts. The vLLM
 runs were made separately on a warm chip, so don't compare them with the other charts. Other
 Macs can give a different order.
+
+For images and videos, MLX means mflux and ltx-2-mlx, with 8-bit weights and in the fastest mode
+we found. That needs a newer MLX than mflux installs.
 
 With the larger models, mlx-lm and llama.cpp ran once per row and Ulmium two or three times, so
 small gaps mean little there. With Qwen3.8-27B in this chart, mlx-lm ran out of memory at its
@@ -58,6 +68,7 @@ other two engines'.
 
 Ulmium is not ahead everywhere:
 
+- With images of 512 x 512, Z-Image-Turbo is only 8% faster than with MLX.
 - With a single request to Qwen3-4B, generation is a tie with mlx-lm and vLLM, and with a single
   request to Qwen3.8-27B it is a tie with mlx-lm. All of them mostly wait for memory.
 - The larger models took 17 to 24 GB of memory in Ulmium. From about 21 GB on, that is close to

@@ -1,6 +1,6 @@
 """Draws the README's charts: python docs/charts.py
 
-The numbers come from docs/benchmarks.md, with mlx-lm in the faster of its two modes. Every chart
+The numbers come from docs/benchmarks.md, with MLX in the fastest of its modes. Every chart
 is written twice, for light and dark pages.
 """
 
@@ -17,6 +17,7 @@ THEMES = {
         "mlx-lm": "#f47230",
         "llama.cpp": "#00b894",
         "vLLM": "#f2a600",
+        "MLX": "#f47230",
     },
     "dark": {
         "ink": "#efefef",
@@ -26,6 +27,7 @@ THEMES = {
         "mlx-lm": "#e76624",
         "llama.cpp": "#00a888",
         "vLLM": "#d28e05",
+        "MLX": "#e76624",
     },
 }
 WIDTH, LEFT, RIGHT = 800, 190, 70
@@ -75,6 +77,17 @@ CHARTS = {
             "Qwen3.6-35B-A3B": [13.18, 17.67, 24.10],
             "Gemma 4 26B-A4B": [13.96, 20.56, 25.39],
             "Qwen3.8-27B": [47.28, 69.19, 99.37],
+        },
+    },
+    "images-and-videos": {
+        "title": "Time to make an image or a video",
+        "note": "Seconds, lower is better. Images of 1024 x 1024, and 4 seconds of video with sound.",
+        "series": ["Ulmium", "MLX"],
+        "format": "{:.1f} s",
+        "rows": {
+            "FLUX.2 klein 4B": [6.6, 10.7],
+            "Z-Image-Turbo": [22.48, 29.35],
+            "LTX-2.3": [51.1, 83.4],
         },
     },
 }

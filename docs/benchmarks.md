@@ -161,6 +161,66 @@ The first three models in tokens per second, as prompt reading / generation:
 With Qwen3-14B and 16 requests of 1024 prompt tokens, Ulmium took 25.6 and 25.4 seconds in two
 runs. In one run each, mlx-lm took 39.2 in its best mode, and llama.cpp 53.0.
 
+## Images and videos
+
+Seconds for one image or video, lower is better, measured on 27 December 2026 with Ulmium at
+commit `fe62b9b`. The MLX programs are mflux 0.25.0 for images and ltx-2-mlx 0.19.1 (`09df30a`) for
+videos, both with MLX 0.33.0 and in the fastest mode we found.
+
+| Model | Size | Steps | Ulmium | MLX | MLX's time / Ulmium's |
+|---|---|---|---|---|---|
+| FLUX.2 klein 4B | 512 x 512 | 4 | **1.99** | 3.09 | 1.55 |
+| | 1024 x 1024 | 4 | **6.55** | 10.65 | 1.63 |
+| Z-Image-Turbo | 512 x 512 | 9 | **5.14** | 5.54 | 1.08 |
+| | 1024 x 1024 | 9 | **22.5** | 29.4 | 1.31 |
+| LTX-2.3, distilled | 768 x 512, 97 frames, with sound | 8 + 3 | **51.1** | 83.4 | 1.63 |
+
+The parts of the video:
+
+| Part | Ulmium | MLX |
+|---|---|---|
+| Reading the prompt with Gemma 3 12B, and loading the model | 9.5 | 8.8 |
+| 8 steps at half the size | **14.3** | 23.2 |
+| Making it larger | **0.5** | 1.3 |
+| 3 steps at the full size | **22.2** | 34.7 |
+| Turning the result into frames and sound | **4.9** | 16.0 |
+
+- **Runs.** The numbers are medians. For images, each has 6 to 9 images from three or four
+  processes, with 10 seconds of rest after each image and 45 after each process. The model was
+  loaded, and the first image of a process did not count. Each image had a new prompt. For videos
+  there were three runs of Ulmium and four of MLX, each in a new process, with loading included, as
+  the parts of the model take turns in memory. Some of MLX's runs were made up to two hours before
+  Ulmium's, with the same settings and rests.
+- **MLX's modes.** We tried MLX with and without `MLX_ENABLE_INT8_QMM=1`, with bfloat16 and float16,
+  and for videos also with float32. The 8-bit option with bfloat16 was the fastest every time. mflux
+  0.25.0 asks for an older MLX that does not have the option, so we gave it a newer one. As it
+  installs itself, it took 15 to 18 seconds for FLUX.2 and 39 to 41 for Z-Image-Turbo at 1024 x 1024.
+  ltx-2-mlx took 126 seconds at its default settings.
+- **8-bit activations.** Ulmium uses them by default, like MLX with that option. With `--no-int8` it
+  took 9.6 seconds for FLUX.2, 37 for Z-Image-Turbo and 77 for the video, so Z-Image-Turbo is then
+  slower than MLX with 8-bit activations.
+- **Weights.** Both sides had the same 8-bit files for FLUX.2 and LTX-2.3. The files of
+  Z-Image-Turbo have 32 bits, and both rounded them to 8 bits while they loaded.
+- **Exactness.** We gave both the same noise. For FLUX.2, the image of Ulmium was closer to that of
+  mflux with 32-bit floats (33 dB) than the image of mflux with bfloat16 and
+  without the 8-bit option was (27 dB). For
+  Z-Image-Turbo, the first step differed by 12% from one with 32-bit floats, and by 13% with mflux
+  and 8-bit activations. For LTX-2.3, one step of the video differed by 1.8% from MLX with 32-bit
+  floats. There MLX's 8-bit option was more exact, with 0.6%.
+- **Left out.** Neither side's time for a video has the writing of the MP4 file in it. macOS's
+  encoder does that for Ulmium, and ffmpeg for ltx-2-mlx.
+- **Memory.** For the video, Ulmium's memory reached 27 GB, which is close to the limit of 32 GB.
+
+```sh
+ulmium image mflux-community/flux2-klein-4b-mflux-q8 "$PROMPT" --size 1024x1024
+ulmium image Tongyi-MAI/Z-Image-Turbo "$PROMPT" --size 1024x1024
+ulmium video dgrauet/ltx-2.3-mlx-q8 "$PROMPT" --size 768x512 --frames 97
+```
+
+These commands also load the model. For images, the runs above called `ImageModel.generate` and
+mflux's `generate_image` from Python instead. The videos of MLX came from
+`DistilledPipeline.generate_two_stage`, with `LTX2_COMPUTE_DTYPE=bfloat16`.
+
 ## 8-bit prompts
 
 In steps of more than 32 tokens, Ulmium rounds the activations of 4-bit models to 8 bits,

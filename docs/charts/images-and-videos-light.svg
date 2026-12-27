@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="250" viewBox="0 0 800 250" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img">
+<title>Time to make an image or a video</title>
+<text x="0" y="20" font-size="18" fill="#191919" font-weight="600">Time to make an image or a video</text>
+<text x="0" y="42" font-size="13" fill="#666666" >Seconds, lower is better. Images of 1024 x 1024, and 4 seconds of video with sound.</text>
+<rect x="190" y="64" width="12" height="12" rx="3" fill="#257de0"/>
+<text x="208" y="75" font-size="13" fill="#191919" >Ulmium</text>
+<rect x="282" y="64" width="12" height="12" rx="3" fill="#f47230"/>
+<text x="300" y="75" font-size="13" fill="#191919" >MLX</text>
+<text x="178" y="121.5" font-size="13" fill="#191919" text-anchor="end">FLUX.2 klein 4B</text>
+<path fill="#257de0" d="M190 100h38.7q4 0 4 4v8q0 4 -4 4h-38.7z"/>
+<text x="239.7" y="112.5" font-size="12" fill="#191919" font-weight="600">6.6 s</text>
+<path fill="#f47230" d="M190 118h65.3q4 0 4 4v8q0 4 -4 4h-65.3z"/>
+<text x="266.3" y="130.5" font-size="12" fill="#191919" >10.7 s</text>
+<text x="178" y="173.5" font-size="13" fill="#191919" text-anchor="end">Z-Image-Turbo</text>
+<path fill="#257de0" d="M190 152h141.6q4 0 4 4v8q0 4 -4 4h-141.6z"/>
+<text x="342.6" y="164.5" font-size="12" fill="#191919" font-weight="600">22.5 s</text>
+<path fill="#f47230" d="M190 170h186.0q4 0 4 4v8q0 4 -4 4h-186.0z"/>
+<text x="387.0" y="182.5" font-size="12" fill="#191919" >29.4 s</text>
+<text x="178" y="225.5" font-size="13" fill="#191919" text-anchor="end">LTX-2.3</text>
+<path fill="#257de0" d="M190 204h326.9q4 0 4 4v8q0 4 -4 4h-326.9z"/>
+<text x="527.9" y="216.5" font-size="12" fill="#191919" font-weight="600">51.1 s</text>
+<path fill="#f47230" d="M190 222h536.0q4 0 4 4v8q0 4 -4 4h-536.0z"/>
+<text x="737.0" y="234.5" font-size="12" fill="#191919" >83.4 s</text>
+<path d="M189.5 94V244" stroke="#c2c2c2" fill="none"/>
+</svg>
