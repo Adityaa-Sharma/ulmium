@@ -10,6 +10,15 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
+keywords = ["llm", "inference", "metal", "apple-silicon", "macos", "openai-api"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: GPU",
+  "Intended Audience :: Developers",
+  "Operating System :: MacOS :: MacOS X",
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
 dependencies = [
   "numpy",
   "tokenizers>=1.0",
@@ -21,6 +30,11 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = ["pytest", "httpx", "ruff"]
+
+[project.urls]
+Repository = "https://github.com/Ulmium/ulmium"
+Benchmarks = "https://github.com/Ulmium/ulmium/blob/main/docs/benchmarks.md"
+Issues = "https://github.com/Ulmium/ulmium/issues"
 
 [project.scripts]
 ulmium = "ulmium.cli:main"
