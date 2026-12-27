@@ -159,7 +159,8 @@ def main():
         p.add_argument(
             "--draft",
             metavar="MODEL",
-            help="a small model with the same tokens, which makes a single request faster",
+            help="a small model with the same tokens, or a DFlash 2 guesser trained for this model, "
+            "which makes a single request faster",
         )
         p.add_argument(
             "--guesses",

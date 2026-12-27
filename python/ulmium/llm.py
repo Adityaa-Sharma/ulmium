@@ -29,8 +29,9 @@ class LLM:
     """
 
     def __init__(self, model: str, draft: str | None = None, guesses: int = GUESSES, **options):
-        """draft is a small model with the same tokens. While there is only one request, it
-        guesses what the large one will say, which can then check several tokens at a time.
+        """draft is a small model with the same tokens, or a guesser trained for this model. While
+        there is only one request, it guesses what the large one will say, which can then check
+        several tokens at a time.
         guesses is how many, from 1 to 7. More than 3 are faster for texts that are easy to
         guess, but the large model then rounds differently, which can change an answer.
         """

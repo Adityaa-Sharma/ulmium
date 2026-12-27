@@ -136,16 +136,25 @@ ulmium serve mlx-community/Qwen3-14B-4bit --draft mlx-community/Qwen3-0.6B-4bit
 The small model guesses the next tokens, and the large one checks several of them in the time it
 takes to make one. Words that repeat an earlier part of the text are guessed from there. On our
 Mac, this made Qwen3-14B 2.1 times and Qwen3-32B 2.2 times as fast, from 1.5 times for stories to
-3 times for changing given code. The large model still decides every token, so apart from rounding
-the answers stay the same.
+3 times for changing given code. The large model still decides every token, and checking a few at
+once rounds exactly like making them one by one, so the answers stay the same.
+
+Qwen3.8-27B can use a guesser that was trained for it, which reads along inside the large model:
+
+```sh
+ulmium serve mlx-community/Qwen3.8-27B-4bit --draft incoai/Qwen3.8-27B-DFlash2
+```
+
+This made it 2.4 times as fast on our Mac, from 1.9 times for lists to 3.1 times for changing given
+code, and needs about 0.6 GB more memory. All 13 answers in our test were the same as without it.
 
 `--guesses 7` lets the small model go on guessing where it is sure of itself. Changing given code
 was then about 1.7 times as fast again with Qwen3-14B, maths 1.3 times and other texts up to 1.2
 times, but explanations and lists were slightly slower. The large model rounds differently in these
 longer steps, so answers can differ. Most of ours were worded differently.
 
-Both models need the same tokens, as those of the Qwen3 family have. Guessing pauses while several
-requests run, and Qwen3.6 and Qwen3.8 can't use it yet.
+A small model needs the same tokens as the large one, as those of the Qwen3 family have. Guessing
+pauses while several requests run.
 
 ### Embeddings
 
