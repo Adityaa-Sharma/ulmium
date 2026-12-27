@@ -142,7 +142,7 @@ the answers stay the same.
 `--guesses 7` lets the small model go on guessing where it is sure of itself. Changing given code
 was then about 1.7 times as fast again with Qwen3-14B, maths 1.3 times and other texts up to 1.2
 times, but explanations and lists were slightly slower. The large model rounds differently in these
-longer steps, so answers can differ slightly, and most of ours were worded a little differently.
+longer steps, so answers can differ. Most of ours were worded differently.
 
 Both models need the same tokens, as those of the Qwen3 family have. Guessing pauses while several
 requests run, and Qwen3.6 and Qwen3.8 can't use it yet.

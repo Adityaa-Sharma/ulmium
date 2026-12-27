@@ -223,8 +223,8 @@ best:
 | Summary | 18.0 / 35.5 / **35.9** | 7.9 / **16.9** / 16.7 |
 
 - **Where mlx-lm is faster.** Where nearly all guesses are right, more of them at a time are
-  better. Ulmium stops at 3 by default, because its steps of more than 4 tokens round differently, which can
-  change an answer.
+  better. Ulmium stops at 3 by default, because its steps of more than 4 tokens round
+  differently, which can change an answer.
 - **Same answers.** All 13 answers of both models were the same with and without the draft model.
   In mlx-lm at its best setting, 5 of 13 were.
 - **Several requests.** Ulmium guesses only while one request runs. Eight requests with 128 + 128
@@ -236,8 +236,8 @@ best:
 ### More guesses at a time
 
 With `--guesses 7`, the draft model goes on after 3 tokens while it is sure of its guesses, up to
-7. Two runs each with commit `5629370`, in turns with 3 guesses. mlx-lm's numbers are those from
-above, at its best setting.
+7, and up to 7 tokens are guessed where the text repeats itself. Two runs each with commit
+`5629370`, in turns with 3 guesses. mlx-lm's numbers are those from above, at its best setting.
 
 | Text | 14B: 3 guesses / 7 / mlx-lm | 32B: 3 guesses / 7 / mlx-lm |
 |---|---|---|
@@ -249,7 +249,7 @@ above, at its best setting.
 | Maths | 43.6 / **57.9** / 57.2 | 22.8 / 28.8 / **31.3** |
 | Changing given code | 53.5 / **92.3** / 63.9 | 24.8 / **37.8** / 33.7 |
 | Summary | 35.4 / **41.7** / 35.9 | 16.9 / **18.0** / 16.7 |
-| All 13 prompts | 38.0 / **42.0** / 36.4 | 17.3 / **18.8** / 16.6 |
+| All 13 prompts | 38.0 / **41.9** / 36.4 | 17.3 / **18.8** / 16.6 |
 
 It is off by default because it changes answers. Only 4 of 13 with 14B and 5 of 13 with 32B were
 the same as without a draft model. Where they first differed, the two best tokens were always
