@@ -1601,6 +1601,54 @@ int ulm_finalize(ulm_engine* m) {
   }
 }
 
+int ulm_grow(ulm_engine* m, int blocks) {
+  @autoreleasepool {
+    ulm_config& c = m->c;
+    if (blocks <= c.blocks) return fail("the KV cache can only grow");
+    for (const Slot& s : m->slots) [s.commands waitUntilCompleted];
+    // One layer at a time, so that few of them are in memory twice.
+    for (Layer& l : m->layers) @autoreleasepool {
+      if (l.kind < 0) continue;
+      const ulm_attention& a = c.attention[l.kind];
+      const uint64_t block = (uint64_t)a.kv_heads * c.block_tokens * a.head_dim * 2;
+      id<MTLCommandBuffer> commands = [m->queue commandBuffer];
+      id<MTLBlitCommandEncoder> e = [commands blitCommandEncoder];
+      std::vector<id<MTLBuffer>> added, removed;
+      for (id<MTLBuffer> __strong* old : {&l.keys, &l.values}) {
+        if ((*old).length >= blocks * block) continue;  // a call before ran out of memory
+        id<MTLBuffer> larger = [m->device newBufferWithLength:blocks * block
+                                                      options:MTLResourceStorageModeShared];
+        if (!larger) {
+          [e endEncoding];
+          return fail("not enough memory for a larger KV cache");
+        }
+        [e copyFromBuffer:*old sourceOffset:0 toBuffer:larger destinationOffset:0
+                     size:c.blocks * block];
+        added.push_back(larger), removed.push_back(*old);
+      }
+      [e endEncoding];
+      [commands commit];
+      [commands waitUntilCompleted];
+      if (commands.error) return fail("cannot grow the KV cache: " + describe(commands.error));
+      if (added.empty()) continue;
+      l.keys = added[0], l.values = added[1];
+      for (int i = 0; i < 2; i++)
+        std::replace(m->resident.begin(), m->resident.end(), removed[i], added[i]);
+      if (!m->residency) continue;
+      dispatch_sync(m->refresh_queue, ^{  // which uses the set too
+        if (@available(macOS 15.0, *)) {
+          id<MTLResidencySet> set = m->residency;
+          for (id<MTLBuffer> b : removed) [set removeAllocation:b];
+          for (id<MTLBuffer> b : added) [set addAllocation:b];
+          [set commit];
+        }
+      });
+    }
+    c.blocks = blocks;
+    return 0;
+  }
+}
+
 int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, const int32_t* seq,
               int n_seqs, const int32_t* tables, int n_out, const int32_t* out_rows,
               const ulm_sample* samples, int n_hidden, const int32_t* hidden_rows,

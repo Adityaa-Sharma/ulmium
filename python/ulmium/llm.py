@@ -69,6 +69,7 @@ class LLM:
             raise ValueError(f"the text must have 1 to {model.max_context} tokens")
         if c.states:
             raise ValueError("models with linear attention are not supported here yet")
+        self.scheduler.make_room(-(-len(tokens) // BLOCK_TOKENS))
         blocks = [pool.allocate() for _ in range(0, len(tokens), BLOCK_TOKENS)]
         table = blocks + [0] * (c.max_blocks - len(blocks))
         parts = []

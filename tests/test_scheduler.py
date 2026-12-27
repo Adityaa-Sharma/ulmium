@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from ulmium.blocks import BlockPool
-from ulmium.engine import plan_memory
+from ulmium.engine import EngineError, plan_memory
 from ulmium.scheduler import Request, Scheduler, sample_cpu
 
 VOCAB, DIM = 1000, 8
@@ -43,8 +43,17 @@ class FakeModel:
     can_generate = can_embed = True
 
     def __init__(
-        self, blocks=64, max_blocks=16, max_tokens=64, max_outputs=8, block_tokens=4, states=0
+        self,
+        blocks=64,
+        max_blocks=16,
+        max_tokens=64,
+        max_outputs=8,
+        block_tokens=4,
+        states=0,
+        usual=0,
+        most=0,
     ):
+        self.usual_blocks, self.most_blocks = usual or blocks, max(usual, most) or blocks
         self.config = SimpleNamespace(
             blocks=blocks,
             max_blocks=max_blocks,
@@ -64,6 +73,13 @@ class FakeModel:
         self.sizes = []  # tokens in each step
         self.fed = 0
         self.slot = 0
+
+    def grow(self, blocks):
+        c = self.config
+        assert c.blocks < blocks <= self.most_blocks
+        more = np.full((blocks - c.blocks, c.block_tokens), -1)
+        self.kv = np.concatenate([self.kv, more])
+        c.blocks = blocks
 
     def submit(self, tokens, pos, seq, tables, rows, temperatures, seeds, hidden_rows, states):
         c = self.config
@@ -164,6 +180,102 @@ def test_preemption_keeps_outputs_right(seed):
     for r in requests:
         assert r.output == expected(r.prompt, r.max_tokens)
     assert_no_leak(scheduler)
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_growing_cache_keeps_outputs_right(seed):
+    rng = random.Random(seed)
+    most = rng.choice([17, 40, 1000])
+    model = FakeModel(blocks=4, usual=16, most=most, max_tokens=rng.choice([3, 8, 64]))
+    scheduler = Scheduler(model, rng.choice([1, 2, 3]))
+    requests = [
+        Request([rng.randrange(VOCAB) for _ in range(rng.randint(1, 30))], rng.randint(1, 30))
+        for _ in range(15)
+    ]
+    run(scheduler, requests)
+    for r in requests:
+        assert r.output == expected(r.prompt, r.max_tokens)
+    assert 16 <= model.config.blocks == scheduler.pool.count <= most
+    assert_no_leak(scheduler)
+
+
+def test_cache_grows_only_when_needed():
+    model = FakeModel(blocks=4, usual=16, most=64, max_outputs=16)
+    scheduler = Scheduler(model)
+    run(scheduler, [Request([1, 2, 3], 5), Request([3, 2, 1], 5)])
+    assert model.config.blocks == 4
+    # Up to the usual size it grows to remember texts, and no further.
+    first = Request(list(range(8)), 1)
+    for r in [first, *(Request([100 + i] * 8, 1) for i in range(5))]:
+        run(scheduler, [r])
+    again = Request(first.prompt + [9], 1)
+    run(scheduler, [again])
+    assert again.cached_tokens == 8 and 4 < model.config.blocks <= 16
+    for i in range(30):
+        run(scheduler, [Request([200 + i] * 8, 1)])
+    assert model.config.blocks == 16
+    # Requests that run at the same time may need more.
+    run(scheduler, [Request([300 + i] * 8, 8) for i in range(12)])
+    assert 48 <= model.config.blocks <= 64
+    assert_no_leak(scheduler)
+
+
+def test_cache_grows_once_for_a_batch():
+    """Next to a text that it remembers already."""
+    model = FakeModel(blocks=8, usual=64, max_outputs=16)
+    scheduler = Scheduler(model)
+    run(scheduler, [Request([1] * 16, 1)])
+    sizes, grow = [], model.grow
+    model.grow = lambda blocks: (sizes.append(blocks), grow(blocks))
+    run(scheduler, [Request([10 + i] * 12, 8) for i in range(8)])
+    assert sizes == [44]
+
+
+def test_cache_that_cannot_grow(capsys):
+    """Requests take turns in the KV cache there is, and it does not try again."""
+    model = FakeModel(blocks=8, usual=16, most=64, max_blocks=8, max_outputs=16)
+    tried = []
+
+    def grow(blocks):
+        tried.append(blocks)
+        raise EngineError("not enough memory")
+
+    model.grow = grow
+    scheduler = Scheduler(model)
+    requests = [Request([i] * 8, 8) for i in range(12)]
+    run(scheduler, requests)
+    for r in requests:
+        assert r.output == expected(r.prompt, r.max_tokens)
+    assert 1 <= len(tried) <= 2 and model.config.blocks == 8
+    assert "not enough memory" in capsys.readouterr().err
+    assert_no_leak(scheduler)
+
+    # Without the memory to remember more texts, it forgets some.
+    model = FakeModel(blocks=8, usual=16, most=64)
+    model.grow = grow
+    tried.clear()
+    scheduler = Scheduler(model)
+    for i in range(8):
+        r = Request([i] * 8, 1)
+        run(scheduler, [r])
+        assert r.output == expected(r.prompt, 1)
+    assert tried == [16]
+
+    # While others run, a request waits for them instead.
+    model = FakeModel(blocks=8, most=64)
+    model.grow = grow
+    tried.clear()
+    scheduler = Scheduler(model)
+    requests = [Request([i] * 8, 8) for i in range(12)]
+    run(scheduler, requests)
+    assert all(r.output == expected(r.prompt, 8) for r in requests)
+    assert 1 <= len(tried) <= 2
+
+    # With less than one context, a long request could never run.
+    model = FakeModel(blocks=4, most=64)
+    model.grow = grow
+    with pytest.raises(EngineError):
+        run(Scheduler(model), [Request(list(range(30)), 1)])
 
 
 def test_prefix_is_reused():

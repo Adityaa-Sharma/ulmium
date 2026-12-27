@@ -1867,17 +1867,22 @@ kernel void prompt_attention(device const T* q [[buffer(0)]],
                              threadgroup float* sums [[threadgroup(0)]],
 #endif
                              uint tg [[threadgroup_position_in_grid]],
+                             uint tgs [[threadgroups_per_grid]],
                              uint sg [[simdgroup_index_in_threadgroup]],
                              uint lane [[thread_index_in_simdgroup]]) {
   constexpr int STRIDE = HEADS * HEAD_DIM;
+  // Threadgroups that start one after the other have the same head and different runs, so
+  // they read the same keys and values at about the same time. With the heads of a run next to
+  // each other, late steps of long prompts took up to a quarter longer. A grid with one
+  // dimension for the runs and one for the heads did not help.
 #if SPLIT > 1
-  const int2 run = runs[tg / (HEADS * 2)];
-  const int head = tg / 2 % HEADS, half_run = tg % 2, part_at = sg * PART;
+  const uint n_runs = tgs / (HEADS * 2), of_run = tg / n_runs;
+  const int head = of_run / 2, half_run = of_run % 2, part_at = sg * PART;
 #else
-  constexpr int GROUPS = HEADS / SHARE;
-  const int2 run = runs[tg / GROUPS];
-  const int head = tg % GROUPS * SHARE + sg / 2, half_run = sg % 2, part_at = 0;
+  const uint n_runs = tgs / (HEADS / SHARE), of_run = tg / n_runs;
+  const int head = of_run * SHARE + sg / 2, half_run = sg % 2, part_at = 0;
 #endif
+  const int2 run = runs[tg % n_runs];
   const int tok = run.x + half_run * 16, count = run.y - half_run * 16;
   if (count <= 0) return;
   const int kv_head = head / (HEADS / KV_HEADS);

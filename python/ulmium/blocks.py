@@ -1,6 +1,7 @@
 """KV block pool with reference counts and prefix reuse."""
 
 from collections import Counter, OrderedDict
+from itertools import islice
 
 
 class BlockPool:
@@ -21,6 +22,27 @@ class BlockPool:
     @property
     def free(self) -> int:
         return len(self._free)
+
+    @property
+    def remembered(self) -> int:
+        """Free blocks with contents that a later request may use."""
+        return sum(block in self._key_of for block in self._free)
+
+    @property
+    def count(self) -> int:
+        return len(self._refs)
+
+    def grow(self, count: int):
+        """Adds empty blocks, which are used first, until there are this many."""
+        for block in range(self.count, count):
+            self._free[block] = None
+            self._free.move_to_end(block, last=False)
+            self._refs.append(0)
+
+    def forgets(self, blocks: int) -> bool:
+        """Whether allocating this many blocks loses the contents of others, or fails."""
+        # The ones without contents come first.
+        return blocks > self.free or any(b in self._key_of for b in islice(self._free, blocks))
 
     def allocate(self) -> int | None:
         if not self._free:

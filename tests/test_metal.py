@@ -953,6 +953,37 @@ def record_rounding(model, monkeypatch):
     return seen
 
 
+def test_growing_cache(loaded):
+    """The KV cache grows between steps that are still running, twice, and keeps its contents."""
+    _, model = loaded
+    rng, outputs = np.random.default_rng(6), []
+    prompts = [rng.integers(0, VOCAB, n).tolist() for n in (5, 33, 90)]
+    for grows in (False, True):
+        scheduler = Scheduler(model)
+        requests = [Request(p, 12) for p in prompts]
+        for r in requests:
+            scheduler.add(r)
+        steps = 0
+        while scheduler.busy:
+            scheduler.step()
+            steps += 1
+            if grows and steps in (2, 6):
+                model.grow(2 * model.config.blocks)
+                scheduler.pool.grow(model.config.blocks)
+        outputs.append([r.output for r in requests])
+        # The new blocks are the first to be used, by texts that nothing knows yet.
+        if grows:
+            last = Request([1, *prompts[2]], 5)
+            scheduler.add(last)
+            scheduler.step()
+            assert last.blocks[0] >= model.config.blocks // 2
+            while scheduler.busy:
+                scheduler.step()
+    assert outputs[0] == outputs[1]
+    with pytest.raises(EngineError):
+        model.grow(model.config.blocks)
+
+
 @pytest.mark.parametrize("n", [1, 9, 128, 200])
 def test_hidden_states(loaded, n):
     """What comes out of every layer, for texts of one step and of two."""

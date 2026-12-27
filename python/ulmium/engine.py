@@ -11,6 +11,7 @@ import numpy as np
 HERE = Path(__file__).parent
 BLOCK_TOKENS = 32
 MAX_IN_FLIGHT = 3  # ULM_SLOTS
+FIRST_BLOCKS = 64  # of the KV cache when a model loads
 MIN_CONTEXT = 256  # with less than this, a model does not load on its own
 CELL, TAPS = 128, 4  # the size of a head in linear attention, and of its convolution
 LATE = 8  # generated tokens after which a state is written
@@ -56,6 +57,7 @@ def _library():
         ("ulm_add_file", i, [p, s, C.c_uint64]),
         ("ulm_set_tensor", i, [p, s, i, C.c_uint64, C.c_uint64]),
         ("ulm_finalize", i, [p]),
+        ("ulm_grow", i, [p, i]),
         ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p, i, p, p]),
         ("ulm_wait", i, [p, i, p, C.POINTER(C.c_double)]),
         ("ulm_logits", p, [p, i]),
@@ -463,6 +465,15 @@ class Model:
             room, tables, block_bytes, asked, max_seqs, kv, state
         )
         c.states = states if state else 0
+        # The KV cache starts small, and the scheduler lets it grow. It is usually this large
+        # at most, and the largest only if so many tokens are in use at the same time.
+        self.usual_blocks = self.most_blocks = c.blocks
+        if kv is None:
+            left = room - tables * fits - state * states
+            context = math.ceil(self.max_context / BLOCK_TOKENS)
+            most = min(left // 2 // block_bytes, context * max_seqs)
+            self.most_blocks = max(c.blocks, most)
+            c.blocks = min(c.blocks, FIRST_BLOCKS)
         if kv is None and self.max_context < min(asked, MIN_CONTEXT):
             raise EngineError(
                 f"this model is too large: its weights take {weights / GB:.1f} GB, and the GPU "
@@ -496,6 +507,11 @@ class Model:
         if code < 0:
             raise EngineError(self._lib.ulm_error().decode())
         return code
+
+    def grow(self, blocks: int):
+        """Makes the KV cache this many blocks. What it holds stays where it is."""
+        self._check(self._lib.ulm_grow(self._handle, blocks))
+        self.config.blocks = blocks
 
     def submit(
         self, tokens, pos, seq, tables, out_rows, temperatures, seeds, hidden_rows=(), states=None
