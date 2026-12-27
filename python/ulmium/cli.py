@@ -1,4 +1,4 @@
-"""Command line: ulmium serve | generate | bench."""
+"""Command line: ulmium serve | generate | bench | image | video."""
 
 import argparse
 import json
@@ -102,6 +102,36 @@ def bench(args, llm):
         )
 
 
+def size(args):
+    try:
+        width, height = (int(n) for n in args.size.lower().split("x"))
+    except ValueError:
+        raise ValueError("--size must look like 1024x768") from None
+    return width, height
+
+
+def image(args):
+    from .images import ImageModel, write_png
+
+    width, height = size(args)
+    model = ImageModel(args.model, int8=args.int8)
+    pixels = model.generate(args.prompt, height, width, args.steps, args.seed)
+    write_png(args.output, pixels)
+    print(f"{args.output}: {model.seconds['total']:.1f} s")
+
+
+def video(args):
+    from .videos import VideoModel, write_mp4
+
+    model = VideoModel(args.model, args.text_encoder, args.int8)
+    width, height = size(args)
+    frames, samples = model.generate(
+        args.prompt, height, width, args.frames, args.frame_rate, args.seed
+    )
+    write_mp4(args.output, frames, args.frame_rate, samples)
+    print(f"{args.output}: {model.seconds['total']:.1f} s")
+
+
 def main():
     parser = argparse.ArgumentParser(prog="ulmium")
     commands = parser.add_subparsers(required=True)
@@ -145,7 +175,42 @@ def main():
     p.add_argument("--repeat", type=int, default=3)
     p.add_argument("--json", action="store_true")
 
+    def maker(name, run, help, model, output, size, multiple):
+        p = commands.add_parser(name, help=help)
+        p.set_defaults(make=run)
+        p.add_argument("model", help=f"{model}: a folder or Hugging Face id")
+        p.add_argument("prompt")
+        p.add_argument("-o", "--output", default=output, help="the file to write")
+        p.add_argument("--size", default=size, help=f"width x height, in multiples of {multiple}")
+        p.add_argument("--seed", type=int, default=0)
+        p.add_argument(
+            "--no-int8",
+            dest="int8",
+            action="store_false",
+            help="use 16-bit instead of 8-bit activations: slower, a little more exact",
+        )
+        return p
+
+    p = maker("image", image, "make an image from text", "FLUX.2 klein 4B or Z-Image-Turbo",
+              "image.png", "1024x1024", 16)  # fmt: skip
+    p.add_argument("--steps", type=int, help="default: what the model was made for")
+
+    p = maker("video", video, "make a video with sound from text", "LTX-2.3", "video.mp4",
+              "768x512", 64)  # fmt: skip
+    p.add_argument("--frames", type=int, default=97, help="8 times any number, plus 1")
+    p.add_argument("--frame-rate", type=float, default=24.0)
+    p.add_argument(
+        "--text-encoder",
+        default="mlx-community/gemma-3-12b-it-4bit",
+        help="Gemma 3 12B: a folder or Hugging Face id",
+    )
+
     args = parser.parse_args()
+    if hasattr(args, "make"):
+        try:
+            return args.make(args)
+        except (EngineError, ValueError) as error:
+            sys.exit(f"error: {error}")
     try:
         llm = LLM(
             args.model,

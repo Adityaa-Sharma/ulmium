@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="800" height="374" viewBox="0 0 800 374" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img">
 <title>Time to finish 16 requests, larger models</title>
 <text x="0" y="20" font-size="18" fill="#191919" font-weight="600">Time to finish 16 requests, larger models</text>
-<text x="0" y="42" font-size="13" fill="#666666" >Seconds, lower is better. 1,024 prompt and 128 new tokens per request. One run each.</text>
+<text x="0" y="42" font-size="13" fill="#666666" >Seconds, lower is better. 1,024 prompt and 128 new tokens per request.</text>
 <rect x="190" y="64" width="12" height="12" rx="3" fill="#257de0"/>
 <text x="208" y="75" font-size="13" fill="#191919" >Ulmium</text>
 <rect x="282" y="64" width="12" height="12" rx="3" fill="#f47230"/>
@@ -9,29 +9,29 @@
 <rect x="374" y="64" width="12" height="12" rx="3" fill="#00b894"/>
 <text x="392" y="75" font-size="13" fill="#191919" >llama.cpp</text>
 <text x="178" y="130.5" font-size="13" fill="#191919" text-anchor="end">Qwen3-30B-A3B</text>
-<path fill="#257de0" d="M190 100h71.9q4 0 4 4v8q0 4 -4 4h-71.9z"/>
-<text x="272.9" y="112.5" font-size="12" fill="#191919" font-weight="600">14.0 s</text>
+<path fill="#257de0" d="M190 100h61.0q4 0 4 4v8q0 4 -4 4h-61.0z"/>
+<text x="262.0" y="112.5" font-size="12" fill="#191919" font-weight="600">12.0 s</text>
 <path fill="#f47230" d="M190 118h103.9q4 0 4 4v8q0 4 -4 4h-103.9z"/>
 <text x="304.9" y="130.5" font-size="12" fill="#191919" >19.9 s</text>
 <path fill="#00b894" d="M190 136h119.6q4 0 4 4v8q0 4 -4 4h-119.6z"/>
 <text x="320.6" y="148.5" font-size="12" fill="#191919" >22.7 s</text>
 <text x="178" y="200.5" font-size="13" fill="#191919" text-anchor="end">Qwen3.6-35B-A3B</text>
-<path fill="#257de0" d="M190 170h74.1q4 0 4 4v8q0 4 -4 4h-74.1z"/>
-<text x="275.1" y="182.5" font-size="12" fill="#191919" font-weight="600">14.4 s</text>
+<path fill="#257de0" d="M190 170h67.6q4 0 4 4v8q0 4 -4 4h-67.6z"/>
+<text x="268.6" y="182.5" font-size="12" fill="#191919" font-weight="600">13.2 s</text>
 <path fill="#f47230" d="M190 188h92.0q4 0 4 4v8q0 4 -4 4h-92.0z"/>
 <text x="293.0" y="200.5" font-size="12" fill="#191919" >17.7 s</text>
 <path fill="#00b894" d="M190 206h127.0q4 0 4 4v8q0 4 -4 4h-127.0z"/>
 <text x="328.0" y="218.5" font-size="12" fill="#191919" >24.1 s</text>
 <text x="178" y="270.5" font-size="13" fill="#191919" text-anchor="end">Gemma 4 26B-A4B</text>
-<path fill="#257de0" d="M190 240h81.4q4 0 4 4v8q0 4 -4 4h-81.4z"/>
-<text x="282.4" y="252.5" font-size="12" fill="#191919" font-weight="600">15.7 s</text>
+<path fill="#257de0" d="M190 240h71.9q4 0 4 4v8q0 4 -4 4h-71.9z"/>
+<text x="272.9" y="252.5" font-size="12" fill="#191919" font-weight="600">14.0 s</text>
 <path fill="#f47230" d="M190 258h107.7q4 0 4 4v8q0 4 -4 4h-107.7z"/>
 <text x="308.7" y="270.5" font-size="12" fill="#191919" >20.6 s</text>
 <path fill="#00b894" d="M190 276h134.0q4 0 4 4v8q0 4 -4 4h-134.0z"/>
 <text x="335.0" y="288.5" font-size="12" fill="#191919" >25.4 s</text>
 <text x="178" y="340.5" font-size="13" fill="#191919" text-anchor="end">Qwen3.8-27B</text>
-<path fill="#257de0" d="M190 310h276.3q4 0 4 4v8q0 4 -4 4h-276.3z"/>
-<text x="477.3" y="322.5" font-size="12" fill="#191919" font-weight="600">51.6 s</text>
+<path fill="#257de0" d="M190 310h252.9q4 0 4 4v8q0 4 -4 4h-252.9z"/>
+<text x="453.9" y="322.5" font-size="12" fill="#191919" font-weight="600">47.3 s</text>
 <path fill="#f47230" d="M190 328h372.0q4 0 4 4v8q0 4 -4 4h-372.0z"/>
 <text x="573.0" y="340.5" font-size="12" fill="#191919" >69.2 s</text>
 <path fill="#00b894" d="M190 346h536.0q4 0 4 4v8q0 4 -4 4h-536.0z"/>

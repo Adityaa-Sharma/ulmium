@@ -13,6 +13,7 @@ BLOCK_TOKENS = 32
 MAX_IN_FLIGHT = 3  # ULM_SLOTS
 MIN_CONTEXT = 256  # with less than this, a model does not load on its own
 CELL, TAPS = 128, 4  # the size of a head in linear attention, and of its convolution
+LATE = 8  # generated tokens after which a state is written
 KEPT_STATES = 4  # for the starts of later requests, if there is room
 GB = 2**30
 
@@ -34,7 +35,7 @@ class Config(C.Structure):
                 "expert_hidden router_bits gemma gated delta_keys delta_values states"
             ).split()
         ]
-        + [("eps", C.c_float), ("softcap", C.c_float)]
+        + [(name, C.c_float) for name in ("eps", "softcap", "score_scale")]
     )
 
 
@@ -59,6 +60,8 @@ def _library():
         ("ulm_wait", i, [p, i, p, C.POINTER(C.c_double)]),
         ("ulm_logits", p, [p, i]),
         ("ulm_hidden", p, [p, i]),
+        ("ulm_set_trace", i, [p, i]),
+        ("ulm_trace", p, [p]),
         ("ulm_multiply", i, [p, s, p, i, p]),
         ("ulm_uses_tensor", i, [p]),
         ("ulm_uses_int8", i, [p]),
@@ -105,6 +108,41 @@ def attention_kinds(cfg: dict) -> tuple[list[str], list[Attention], list[int]]:
         rope, _ = rope_settings(cfg, name)
         kinds.append(Attention(kv_heads, head_dim, window, shared, rotary_size(rope, head_dim)))
     return names, kinds, [names.index(n) if n in names else -1 for n in layers]
+
+
+def gemma3_config(cfg: dict) -> dict:
+    """Adds what a Gemma 3 config leaves out, in the names that later models use."""
+    defaults = {
+        "head_dim": 256,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 4,
+        "vocab_size": 262208,
+        "max_position_embeddings": 131072,
+        "rms_norm_eps": 1e-6,
+        "query_pre_attn_scalar": 256,
+        "sliding_window": 4096,
+    }
+    cfg = defaults | cfg
+    every = cfg.get("sliding_window_pattern") or 6  # one in so many layers sees all tokens
+    cfg.setdefault(
+        "layer_types",
+        [
+            "sliding_attention" if (i + 1) % every else "full_attention"
+            for i in range(cfg["num_hidden_layers"])
+        ],
+    )
+    if "full_attention" not in (cfg.get("rope_parameters") or {}):
+        cfg["rope_parameters"] = {
+            "full_attention": {"rope_type": "default"}
+            | (cfg.get("rope_scaling") or {})
+            | {"rope_theta": cfg.get("rope_theta") or 1000000.0},
+            "sliding_attention": {
+                "rope_type": "default",
+                "rope_theta": cfg.get("rope_local_base_freq") or 10000.0,
+            },
+        }
+    cfg["rope_scaling"] = None  # it is for some layers only
+    return cfg
 
 
 def rope_settings(cfg: dict, layer_type: str = "") -> tuple[dict, float]:
@@ -176,7 +214,8 @@ def scratch_bytes(c: Config) -> int:
 def state_bytes(c: Config, layers: int) -> int:
     """What a sequence keeps for this many layers with linear attention."""
     channels = (2 * c.delta_keys + c.delta_values) * CELL
-    return layers * (4 * c.delta_values * CELL * CELL + 2 * TAPS * channels)
+    notes = LATE * ((c.delta_keys + c.delta_values) * CELL + c.delta_values)
+    return layers * (4 * (c.delta_values * CELL * CELL + notes) + 2 * TAPS * channels)
 
 
 def plan_memory(
@@ -229,7 +268,7 @@ def read_header(path: Path) -> tuple[dict, int]:
 
 
 class Model:
-    """A quantized Llama, Qwen or Gemma 4 checkpoint in the MLX safetensors format."""
+    """A quantized Llama, Qwen or Gemma checkpoint in the MLX safetensors format."""
 
     def __init__(
         self,
@@ -255,11 +294,14 @@ class Model:
         cfg |= cfg.get("text_config", {})
         kind = cfg.get("model_type")
         hybrid = kind in ("qwen3_5_text", "qwen3_5_moe_text")  # linear attention in most layers
-        if not hybrid and kind not in ("llama", "qwen3", "qwen3_moe", "gemma4_text"):
+        gemma = {"gemma3_text": 3, "gemma4_text": 4}.get(kind, 0)
+        if not hybrid and not gemma and kind not in ("llama", "qwen3", "qwen3_moe"):
             raise EngineError(
                 f"unsupported model type {kind!r}: this version runs llama, qwen3, qwen3_moe, "
-                "qwen3_5, qwen3_5_moe and gemma4"
+                "qwen3_5, qwen3_5_moe, gemma3 and gemma4"
             )
+        if gemma == 3:
+            cfg = gemma3_config(cfg)
         if cfg.get("attention_bias") or cfg.get("mlp_bias"):
             raise EngineError("models with bias terms are not supported yet")
         if cfg.get("use_sliding_window"):
@@ -299,8 +341,7 @@ class Model:
                 raise EngineError("layers without experts among others are not supported yet")
             if not cfg.get("norm_topk_prob"):
                 raise EngineError("norm_topk_prob=false is not supported yet")
-        gemma = kind == "gemma4_text"
-        if gemma:
+        if gemma == 4:
             if cfg.get("hidden_size_per_layer_input") or cfg.get("num_kv_shared_layers"):
                 raise EngineError("the smallest Gemma 4 models (E2B, E4B) are not supported yet")
             if cfg.get("enable_moe_block"):  # beside a plain MLP
@@ -371,6 +412,7 @@ class Model:
             delta_values=delta_values,
             eps=cfg["rms_norm_eps"],
             softcap=(gemma and cfg.get("final_logit_softcapping")) or 0,
+            score_scale=cfg["query_pre_attn_scalar"] ** -0.5 if gemma == 3 else gemma == 4,
         )
         weights = sum(v["data_offsets"][1] - v["data_offsets"][0] for v in tensors.values())
         tables = 0
@@ -511,6 +553,20 @@ class Model:
     def hidden(self, slot: int, rows: int) -> np.ndarray:
         """Copies the hidden states that a finished step kept, as float32."""
         return self._read(self._lib.ulm_hidden(self._handle, slot), 0, rows, self.config.dim)
+
+    def set_trace(self, on: bool):
+        """While on, every step keeps the hidden states between the layers. See trace."""
+        self._check(self._lib.ulm_set_trace(self._handle, on))
+
+    def trace(self, tokens: int) -> np.ndarray:
+        """Copies what the last step, which had this many tokens, kept as float32.
+
+        The shape is [layers + 1][tokens][dim], from the first layer's input to the last
+        one's output, before the final norm. Wait for the step first.
+        """
+        c = self.config
+        out = self._read(self._lib.ulm_trace(self._handle), 0, (c.layers + 1) * tokens, c.dim)
+        return out.reshape(c.layers + 1, tokens, c.dim)
 
     def _read(self, address: int, first: int, rows: int, width: int) -> np.ndarray:
         raw = (C.c_uint16 * (rows * width)).from_address(address + first * width * 2)

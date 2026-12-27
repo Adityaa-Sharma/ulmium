@@ -7,6 +7,7 @@ from ulmium.engine import (
     Config,
     EngineError,
     attention_kinds,
+    gemma3_config,
     inverse_frequencies,
     router_bits,
     state_bytes,
@@ -95,10 +96,38 @@ def test_rotary_frequencies():
     assert [k.rotary for k in attention_kinds(GEMMA)[1]] == [256, 512]
 
 
+def test_gemma3_config():
+    """All that the config of a Gemma 3 12B checkpoint says about attention."""
+    cfg = gemma3_config(
+        {
+            "hidden_size": 3840,
+            "num_attention_heads": 16,
+            "num_hidden_layers": 12,
+            "num_key_value_heads": 8,
+            "rope_scaling": {"factor": 8.0, "rope_type": "linear"},
+            "sliding_window": 1024,
+        }
+    )
+    names, kinds, layers = attention_kinds(cfg)
+    assert names == ["sliding_attention", "full_attention"]
+    assert sizes(kinds) == [(8, 256, 1024, 0), (8, 256, 0, 0)]
+    assert layers == [0, 0, 0, 0, 0, 1] * 2
+    powers = -np.arange(128) / 128
+    sliding, full = (inverse_frequencies(cfg, 256, name) for name in names)
+    np.testing.assert_allclose(sliding, 10000.0**powers, rtol=1e-6)
+    np.testing.assert_allclose(full, 1000000.0**powers / 8, rtol=1e-6)
+    assert cfg["vocab_size"] == 262208 and cfg["query_pre_attn_scalar"] == 256
+    # Without scaling, as in the 1B model, and with everything written out, as newer files do.
+    assert inverse_frequencies(gemma3_config({"num_hidden_layers": 1}), 256, names[1])[0] == 1
+    assert gemma3_config(cfg)["rope_parameters"] == cfg["rope_parameters"]
+
+
 def test_state_bytes():
-    """The inputs of the last 4 tokens and 128 x 128 numbers per head, for every layer."""
+    """128 x 128 numbers per head, the inputs of the last 4 tokens, and for up to 8 tokens
+    a key, corrections and a number per head, for every layer."""
     c = Config(delta_keys=16, delta_values=32)
-    assert state_bytes(c, 30) == 30 * (2 * 4 * 64 * 128 + 4 * 32 * 128 * 128)
+    notes = 8 * (16 * 128 + 32 * 128 + 32)
+    assert state_bytes(c, 30) == 30 * (2 * 4 * 64 * 128 + 4 * (32 * 128 * 128 + notes))
 
 
 def test_router_bits():

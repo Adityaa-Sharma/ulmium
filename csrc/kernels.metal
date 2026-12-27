@@ -12,7 +12,8 @@
 //   GATED    whether attention's results are multiplied by a gate, which comes with the query
 //   DELTA_KEYS, DELTA_VALUES  heads of linear attention, or 0 for models without it
 //   EXPERTS, CHOSEN  experts per layer and per token, or 0 for models without them
-//   GEMMA    whether it is a Gemma model, whose layers have more norms and scales
+//   GEMMA    3 or 4 for these generations of Gemma, whose layers have more norms, or 0
+//   SCORE_SCALE  what attention scores are multiplied by
 //   SOFTCAP  limit of the logits, which come close to it but do not pass it, or 0
 //   SHARE    query heads per attention threadgroup, which read one KV head
 //   SPLIT    simdgroups that share the head elements of a query in prompt_attention
@@ -34,6 +35,9 @@ constant int IN [[function_constant(0)]];
 constant int OUT [[function_constant(1)]];
 
 inline float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
+
+// What a norm multiplies by. Gemma 3 stores how far that is from 1.
+inline float gain(T weight) { return GEMMA == 3 ? 1.0f + float(weight) : float(weight); }
 
 #if TENSOR
 constant constexpr auto ADD_UP = mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate;
@@ -791,11 +795,18 @@ kernel void add_norm(device T* h [[buffer(0)]],
   }
   const float inv = inverse_rms(ss, sg, sums);
   for (int i = tid; i < DIM; i += NORM_SGS * 32)
-    out[i] = T(float(h[i]) * inv * float(weight[i]));
+    out[i] = T(float(h[i]) * inv * gain(weight[i]));
 }
 
 #if GEMMA
 // Gemma also normalizes what attention and the MLPs made before it adds them to h.
+
+// Rounds a value of h. Those of Gemma 3 can be too large for half, which must not make them
+// infinite.
+inline T round_sum(float v) {
+  constexpr float MOST = float(numeric_limits<T>::max());
+  return T(clamp(v, -MOST, MOST));
+}
 
 // h += rms_norm(d) * after. The MLPs then read h through norms that differ in their
 // weights only.
@@ -820,14 +831,14 @@ kernel void add_attention(device T* h [[buffer(0)]],
   const float inv_d = inverse_rms(ss, sg, sums);
   ss = 0;
   for (int i = start, w = tid; i < stop; i += NORM_SGS * 32, w += NORM_SGS * 32) {
-    const T v = T(float(h[i]) + float(d[i]) * inv_d * float(after[w]));
+    const T v = round_sum(float(h[i]) + float(d[i]) * inv_d * gain(after[w]));
     h[i] = v;
     ss += float(v) * float(v);
   }
   const float inv = inverse_rms(ss, sg, sums + NORM_SGS);
   for (int i = start, w = tid; i < stop; i += NORM_SGS * 32, w += NORM_SGS * 32) {
     const float v = float(h[i]) * inv;
-    x[i] = T(v * float(weight[w]));
+    x[i] = T(v * gain(weight[w]));
 #if EXPERTS
     expert_x[i] = T(v * float(expert_weight[w]));
     router_x[i] = T(v * float(router_weight[w]) * rsqrt(float(DIM)));
@@ -836,6 +847,7 @@ kernel void add_attention(device T* h [[buffer(0)]],
 }
 
 // h = (h + rms_norm(d) * after) * scale, then x = rms_norm(h) * weight for the next layer.
+// Only Gemma 4 has the scale.
 // With experts, d is first replaced by the sum of two norms: of what the plain MLP made and
 // of what the experts made.
 kernel void add_mlps(device T* h [[buffer(0)]],
@@ -843,7 +855,9 @@ kernel void add_mlps(device T* h [[buffer(0)]],
                      device const T* after [[buffer(2)]],
                      device const T* weight [[buffer(3)]],
                      device T* x [[buffer(4)]],
+#if GEMMA == 4
                      device const T* scale [[buffer(5)]],
+#endif
 #if EXPERTS
                      device const T* after_plain [[buffer(6)]],
                      device const T* mixed [[buffer(7)]],
@@ -881,13 +895,17 @@ kernel void add_mlps(device T* h [[buffer(0)]],
   const float inv_made = inverse_rms(ss, sg, sums);
   ss = 0;
   for (int k = 0, i = 0; k < mine; k++, i += NORM_SGS * 32) {
-    const T v = T((float(h[i]) + made[k] * inv_made * float(after[tid + i])) * float(*scale));
+    float sum = float(h[i]) + made[k] * inv_made * gain(after[tid + i]);
+#if GEMMA == 4
+    sum *= float(*scale);
+#endif
+    const T v = round_sum(sum);
     h[i] = v;
     ss += float(v) * float(v);
   }
   const float inv = inverse_rms(ss, sg, sums + NORM_SGS);
   for (int k = 0, i = 0; k < mine; k++, i += NORM_SGS * 32)
-    x[i] = T(float(h[i]) * inv * float(weight[tid + i]));
+    x[i] = T(float(h[i]) * inv * gain(weight[tid + i]));
 }
 #endif
 
@@ -1045,9 +1063,45 @@ struct AnyTokens {
   device const T* row(int t) const { return x[t]; }
 };
 
-// The gate and up products and SwiGLU. inner is [tile][ROWS][OUT]. A threadgroup is 2
+// With several requests, most tiles are not full: few tokens choose the same expert. So the
+// kernels only calculate the rows a tile has. Tiles have up to MOST rows, of which `rows.run`
+// gets the number as a constant.
+template <int MOST, typename Rows>
+inline void run_rows(uint count, thread const Rows& rows) {
+  if (MOST == 1 || count == 1) return rows.template run<1>();
+  if (count == 2) return rows.template run<2>();
+  if (count == 3) return rows.template run<3>();
+  rows.template run<4>();
+}
+
+// The gate and up products and SwiGLU. inner is [tile][MOST][OUT]. A threadgroup is 2
 // simdgroups with OUTS outputs each.
-template <int ROWS, int OUTS>
+template <int OUTS>
+struct InnerRows {
+  device const uchar *gate, *up;
+  Stacked<true> gate_scales, up_scales;
+  device const T* x;
+  device const uint* pairs;
+  device T* inner;
+  uint lane;
+  template <int ROWS>
+  void run() const {
+    AnyTokens<ROWS> inputs;
+#pragma clang loop unroll(full)
+    for (int r = 0; r < ROWS; r++) inputs.x[r] = x + pairs[r] / CHOSEN * IN;
+    float g[ROWS][OUTS] = {}, u[ROWS][OUTS] = {};
+    add_products(gate, gate_scales, inputs, lane, g);
+    add_products(up, up_scales, inputs, lane, u);
+#pragma clang loop unroll(full)
+    for (int r = 0; r < ROWS; r++)
+#pragma clang loop unroll(full)
+      for (int o = 0; o < OUTS; o++) {
+        const float a = simd_sum(g[r][o]), b = simd_sum(u[r][o]);
+        inner[r * OUT + o] = T(activate(a) * b);
+      }
+  }
+};
+template <int MOST, int OUTS>
 kernel void expert_in(device const uchar* gate [[buffer(0)]],
                       device const T* gate_scales [[buffer(1)]],
                       device const T* gate_biases [[buffer(2)]],
@@ -1064,27 +1118,38 @@ kernel void expert_in(device const uchar* gate [[buffer(0)]],
   const Tile tile = tiles[tg.y];
   const uint col = (tg.x * 2 + sg) * OUTS;
   const ulong out0 = ulong(tile.expert) * OUT + col, start = out0 * (IN * BITS / 8);
-  AnyTokens<ROWS> inputs;
-#pragma clang loop unroll(full)
-  for (uint r = 0; r < ROWS; r++)  // rows past the last pair repeat the first
-    inputs.x[r] = x + pairs[tg.y * ROWS + (r < tile.count ? r : 0)] / CHOSEN * IN;
-  float g[ROWS][OUTS] = {}, u[ROWS][OUTS] = {};
-  add_products(gate + start, Stacked<true>{gate_scales, gate_biases, out0}, inputs, lane, g);
-  add_products(up + start, Stacked<true>{up_scales, up_biases, out0}, inputs, lane, u);
-  inner += tg.y * ROWS * OUT + col;
-#pragma clang loop unroll(full)
-  for (int r = 0; r < ROWS; r++)
-#pragma clang loop unroll(full)
-    for (int o = 0; o < OUTS; o++) {
-      const float a = simd_sum(g[r][o]), b = simd_sum(u[r][o]);
-      inner[r * OUT + o] = T(activate(a) * b);
-    }
+  run_rows<MOST>(tile.count, InnerRows<OUTS>{gate + start,
+                                             up + start,
+                                             {gate_scales, gate_biases, out0},
+                                             {up_scales, up_biases, out0},
+                                             x,
+                                             pairs + tg.y * MOST,
+                                             inner + tg.y * MOST * OUT + col,
+                                             lane});
 }
 template [[host_name("expert_in1")]] kernel decltype(expert_in<1, 1>) expert_in<1, 1>;
-template [[host_name("expert_in4")]] kernel decltype(expert_in<4, 2>) expert_in<4, 2>;
+template [[host_name("expert_in4")]] kernel decltype(expert_in<4, 4>) expert_in<4, 4>;
 
 // The down product. y is [pair][OUT].
-template <int ROWS, int OUTS>
+template <int OUTS>
+struct OuterRows {
+  device const uchar* w;
+  Stacked<false> scales;
+  device const T* inner;
+  device const uint* pairs;
+  device T* y;
+  uint lane;
+  template <int ROWS>
+  void run() const {
+    float acc[ROWS][OUTS] = {};
+    add_products(w, scales, InOrder{inner}, lane, acc);
+#pragma clang loop unroll(full)
+    for (int r = 0; r < ROWS; r++)
+#pragma clang loop unroll(full)
+      for (int o = 0; o < OUTS; o++) y[pairs[r] * OUT + o] = T(simd_sum(acc[r][o]));
+  }
+};
+template <int MOST, int OUTS>
 kernel void expert_out(device const uchar* w [[buffer(0)]],
                        device const T* scales [[buffer(1)]],
                        device const T* biases [[buffer(2)]],
@@ -1098,20 +1163,15 @@ kernel void expert_out(device const uchar* w [[buffer(0)]],
   const Tile tile = tiles[tg.y];
   const uint col = (tg.x * 2 + sg) * OUTS;
   const ulong out0 = ulong(tile.expert) * OUT + col;
-  float acc[ROWS][OUTS] = {};
-  add_products(w + out0 * (IN * BITS / 8), Stacked<false>{scales, biases, out0},
-               InOrder{inner + tg.y * ROWS * IN}, lane, acc);
-#pragma clang loop unroll(full)
-  for (uint r = 0; r < ROWS; r++)
-#pragma clang loop unroll(full)
-    for (int o = 0; o < OUTS; o++) {
-      const float v = simd_sum(acc[r][o]);
-      // Rows past the last pair have no place of their own in y.
-      if (r < tile.count) y[pairs[tg.y * ROWS + r] * OUT + col + o] = T(v);
-    }
+  run_rows<MOST>(tile.count, OuterRows<OUTS>{w + out0 * (IN * BITS / 8),
+                                             {scales, biases, out0},
+                                             inner + tg.y * MOST * IN,
+                                             pairs + tg.y * MOST,
+                                             y + col,
+                                             lane});
 }
 template [[host_name("expert_out1")]] kernel decltype(expert_out<1, 4>) expert_out<1, 4>;
-template [[host_name("expert_out4")]] kernel decltype(expert_out<4, 2>) expert_out<4, 2>;
+template [[host_name("expert_out4")]] kernel decltype(expert_out<4, 4>) expert_out<4, 4>;
 
 // Adds up what the experts of a token made, one thread for 4 values.
 kernel void expert_sum(device const packed_vec<T, 4>* y [[buffer(0)]],
@@ -1211,8 +1271,21 @@ constant constexpr int CHANNELS = (2 * DELTA_KEYS + DELTA_VALUES) * CELL;  // qu
 constant constexpr int QUADS = CELL / 4;  // a lane has one of them in most kernels
 using Four = vec<T, 4>;
 
-// What a step does with the state of a sequence, see ulm_state in engine.h.
-struct Use { int state, from, keep_at, keep_in; };
+// S is large, and steps with one token per sequence would read and write all of it. So they
+// only write it every LATE tokens. Until then they leave it as it was and note, per token,
+// its key and its corrections. With forget as the sum of -log(fade) so far, S is really
+//   exp(-forget) S + sum over notes j of exp(forget_j - forget) correction_j key_j^T
+constant constexpr int LATE = 8;
+
+struct Notes {
+  float4 key[LATE][DELTA_KEYS][QUADS];
+  float correction[LATE][DELTA_VALUES][CELL];
+  float forget[LATE][DELTA_VALUES];
+};
+
+// What a step does with the state of a sequence, see ulm_state in engine.h. It starts with
+// this many notes.
+struct Use { int state, notes, keep_at, keep_in; };
 
 // The inputs of a token and of those before it, oldest first.
 struct Recent {
@@ -1245,12 +1318,16 @@ struct Recent {
 
 struct Gate { float fade, rate, match; };  // match is q . k
 
-// How much of S a token keeps and how much it learns. decay is exp(A_log) and dt_bias.
-inline Gate make_gate(float a, float b, float2 decay, float match) {
+// -log of how much of S a token keeps. decay is exp(A_log) and dt_bias.
+inline float forget_more(float a, float2 decay) {
   const float x = a + decay.y, e = exp(-abs(x));
   // softplus(x), which often is so small that log would lose it
   const float soft = max(x, 0.0f) + (e < 1e-3f ? e - 0.5f * e * e : precise::log(1.0f + e));
-  return {exp(-decay.x * soft), sigmoid(b), match};
+  return decay.x * soft;
+}
+
+inline Gate make_gate(float a, float b, float2 decay, float match) {
+  return {exp(-forget_more(a, decay)), sigmoid(b), match};
 }
 
 // A lane's quad of a head's query and key, which are scaled to a length of 1 / sqrt(CELL)
@@ -1300,14 +1377,20 @@ kernel void delta_one(device const T* inputs [[buffer(0)]],     // [token][CHANN
                       device const T* norm [[buffer(10)]],
                       device const T* gate [[buffer(11)]],       // [token][head][CELL]
                       device T* out [[buffer(12)]],              // the same
+                      device Notes* notes [[buffer(13)]],        // [state]
                       uint2 tg [[threadgroup_position_in_grid]],
                       uint sg [[simdgroup_index_in_threadgroup]],
                       uint sgs [[simdgroups_per_threadgroup]],
                       uint lane [[thread_index_in_simdgroup]],
                       threadgroup float4* shared [[threadgroup(0)]]) {
   const int head = tg.x, tok = tg.y, p = pos[tok], state = uses[seq[tok]].state;
+  const int i = tok * DELTA_VALUES + head, count = uses[seq[tok]].notes;
+  const bool write = p == 0 || count == LATE - 1;
+  notes += state;
   threadgroup float4 *query = shared, *key = query + QUADS, *value = key + QUADS;
   threadgroup float4 *y = value + QUADS, *match = y + QUADS;
+  // For every note: its key times ours and times the query, and its weight, which is in both.
+  threadgroup float4* known = match + 1;
   if (sg == 0) {
     ring += ulong(state) * TAPS * CHANNELS;
     const Recent recent(inputs, ring, tok, p, seq);
@@ -1316,13 +1399,24 @@ kernel void delta_one(device const T* inputs [[buffer(0)]],     // [token][CHANN
     query[lane] = q;
     key[lane] = k;
     value[lane] = recent.mix(conv, (2 * DELTA_KEYS + head) * CELL + lane * 4);
-    if (lane == 0) match[0].x = product;
+    const float before = count ? notes->forget[count - 1][head] : 0.0f;
+    const float forget = before + forget_more(a[i], decay[head]);
+    if (lane == 0) match[0] = float4(product, sigmoid(b[i]), exp(-forget), 0.0f);
+    for (int j = 0; j < count; j++) {
+      const float4 old = notes->key[j][head / SHARED][lane];
+      const float2 sums = simd_sum(float2(dot(old, k), dot(old, q)));
+      const float weight = exp(notes->forget[j][head] - forget);
+      if (lane == 0) known[j] = float4(sums * weight, weight, 0.0f);
+    }
+    if (!write) {
+      if (head % SHARED == 0) notes->key[count][head / SHARED][lane] = k;
+      if (lane == 0) notes->forget[count][head] = forget;
+    }
     remember(inputs + tok * CHANNELS, ring + p % TAPS * CHANNELS, head, lane);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  const int i = tok * DELTA_VALUES + head;
-  const Gate g = make_gate(a[i], b[i], decay[head], match[0].x);
+  const float product = match[0].x, rate = match[0].y, fade = match[0].z;
   const int part = lane % 4 * 8;
   for (uint r = sg * 8 + lane / 4; r < CELL; r += sgs * 8) {
     device float4* mine = states + ((ulong(state) * DELTA_VALUES + head) * CELL + r) * QUADS + part;
@@ -1335,10 +1429,27 @@ kernel void delta_one(device const T* inputs [[buffer(0)]],     // [token][CHANN
     }
     sums += simd_shuffle_xor(sums, 1);
     sums += simd_shuffle_xor(sums, 2);
-    const float d = g.rate * (((threadgroup float*)value)[r] - g.fade * sums.x);
+    sums *= fade;
+    float corrections[LATE];
+    for (int j = 0; j < count; j++) {
+      corrections[j] = notes->correction[j][head][r];
+      sums += corrections[j] * float2(known[j].xy);
+    }
+    const float d = rate * (((threadgroup float*)value)[r] - sums.x);
+    if (part == 0) ((threadgroup float*)y)[r] = sums.y + d * product;
+    if (!write) {
+      if (part == 0) notes->correction[count][head][r] = d;
+      continue;
+    }
 #pragma clang loop unroll(full)
-    for (int j = 0; j < 8; j++) mine[j] = g.fade * s[j] + d * key[part + j];
-    if (part == 0) ((threadgroup float*)y)[r] = g.fade * sums.y + d * g.match;
+    for (int j = 0; j < 8; j++) s[j] = fade * s[j] + d * key[part + j];
+    for (int n = 0; n < count; n++) {
+      const float times = corrections[n] * known[n].z;
+#pragma clang loop unroll(full)
+      for (int j = 0; j < 8; j++) s[j] += times * notes->key[n][head / SHARED][part + j];
+    }
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 8; j++) mine[j] = s[j];
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg == 0) {
@@ -1402,6 +1513,7 @@ kernel void delta_run(device float4* states [[buffer(0)]],
                       device const int* seq [[buffer(7)]],
                       device const Use* uses [[buffer(8)]],
                       constant int& tokens [[buffer(12)]],
+                      device const Notes* notes [[buffer(13)]],
                       uint2 tg [[threadgroup_position_in_grid]],
                       uint lane [[thread_index_in_simdgroup]]) {
   const int head = tg.x / (CELL / 8), row = tg.x % (CELL / 8) * 8 + lane / 4, part = lane % 4 * 8;
@@ -1416,6 +1528,17 @@ kernel void delta_run(device float4* states [[buffer(0)]],
   float factor = 1;
 #pragma clang loop unroll(full)
   for (int j = 0; j < 8; j++) s[j] = pos[first] ? float4(states[j]) : float4(0.0f);
+  if (use.notes) {
+    notes += use.state;
+    const float forget = notes->forget[use.notes - 1][head];
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 8; j++) s[j] *= exp(-forget);
+    for (int n = 0; n < use.notes; n++) {
+      const float times = notes->correction[n][head][row] * exp(notes->forget[n][head] - forget);
+#pragma clang loop unroll(full)
+      for (int j = 0; j < 8; j++) s[j] += times * notes->key[n][head / SHARED][part + j];
+    }
+  }
   for (int t = 0; t < count; t++) {
     const Gate g = gates[t];
     factor *= g.fade;
@@ -1493,8 +1616,8 @@ inline void head_vector(device const T* v, device const T* norm, device const fl
     const int o = e >= ROTARY ? e : low ? e + half_dim : e - half_dim;
     float a = float(v[e]) * inv, b = float(v[o]) * inv;
 #if QK_NORM
-    a *= float(norm[e]);
-    b *= float(norm[o]);
+    a *= gain(norm[e]);
+    b *= gain(norm[o]);
 #endif
     if (e >= ROTARY) {
       out[i] = a;
@@ -1527,7 +1650,7 @@ kernel void kv_write(device const T* k [[buffer(0)]],
   float r[PER];
   head_vector(k + src, norm, inv_freq, float(p), lane, r);
   v += src + lane * PER;
-#if GEMMA  // values have a norm without weights
+#if GEMMA == 4  // values have a norm without weights
   float ss = 0;
   for (int i = 0; i < PER; i++) ss += float(v[i]) * float(v[i]);
   const float inv = rsqrt(simd_sum(ss) / HEAD_DIM + EPS);
@@ -1554,8 +1677,7 @@ kernel void rotate(device const T* q [[buffer(0)]],
   const int src = (tg.y * HEADS + tg.x) * HEAD_DIM;
   float r[PER];
   head_vector(q + src * (GATED ? 2 : 1), norm, inv_freq, float(pos[tg.y]), lane, r);
-  const float scale = GEMMA ? 1.0f : rsqrt(float(HEAD_DIM));
-  for (int i = 0; i < PER; i++) out[src + lane * PER + i] = T(r[i] * scale);
+  for (int i = 0; i < PER; i++) out[src + lane * PER + i] = T(r[i] * SCORE_SCALE);
 }
 
 // The first position that a token attends to.
@@ -1883,6 +2005,13 @@ kernel void gather(device const T* x [[buffer(0)]],
                    device T* out [[buffer(2)]],
                    uint2 p [[thread_position_in_grid]]) {
   out[p.y * DIM + p.x] = x[rows[p.y] * DIM + p.x];
+}
+
+// Copies h for those who want the hidden states between the layers.
+kernel void keep(device const T* h [[buffer(0)]],
+                 device T* out [[buffer(1)]],
+                 uint2 p [[thread_position_in_grid]]) {
+  out[p.y * DIM + p.x] = h[p.y * DIM + p.x];
 }
 
 inline uint hash(uint x) {

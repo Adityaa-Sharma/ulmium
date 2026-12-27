@@ -78,7 +78,7 @@ struct Layer {
   // convolution, the gate for what its heads make, and how much they forget and learn.
   Linear inputs, head_gate, fade, rate;
   Span conv, head_norm;
-  id<MTLBuffer> decay = nil, states = nil, ring = nil;
+  id<MTLBuffer> decay = nil, states = nil, ring = nil, notes = nil;
   id<MTLBuffer> share = nil;  // a vector that weighs the plain MLP beside the experts, if any
   int kind = 0;               // of attention, or -1 for linear attention
 
@@ -108,7 +108,7 @@ struct Slot {
   id<MTLBuffer> singles, runs;  // how attention splits the step
   id<MTLBuffer> states, stretches;  // of each sequence, for linear attention
   int n_out = 0, n_hidden = 0, n_singles = 0, n_runs = 0, n_stretches = 0;
-  bool keeps_state = false;
+  bool alone = false;  // one token per sequence, and no state to keep
   bool long_singles = false;  // whether they have many tokens before them
 };
 
@@ -127,6 +127,8 @@ constexpr int kOpen = 4, kOpenLong = 512;
 
 // The size of a head in linear attention, and the tokens its convolution covers.
 constexpr int kCell = 128, kTaps = 4;
+// Steps with one token per sequence write a state only every so many tokens, see kernels.metal.
+constexpr int kLate = 8;
 
 // Steps with at least this many tokens round their activations to 8 bits. With fewer, the
 // 16-bit kernels are as fast.
@@ -136,7 +138,7 @@ constexpr int kInt8Threshold = 33;
 // other steps with 16-bit products and 64 with 8-bit ones.
 constexpr int kPairs[3] = {1, 4, 64};
 // Outputs of a threadgroup of expert_in and expert_out for such a tile.
-constexpr int kInnerOuts[3] = {2, 4, 64}, kOuterOuts[3] = {8, 4, 64};
+constexpr int kInnerOuts[3] = {2, 8, 64}, kOuterOuts[3] = {8, 8, 64};
 
 // Simdgroups that share one tile of 8, 16 or 32 tokens. More of them read the weights
 // faster, until their sums no longer fit in the 32 KB of threadgroup memory.
@@ -190,10 +192,13 @@ struct ulm_engine {
   Attention attention[ULM_KINDS];
   bool prompt_attention = false;  // every kind has its prompt kernel
   std::vector<Layer> layers;
+  std::vector<int> notes;  // that each state of linear attention has after the last step
   id<MTLComputePipelineState> mlp_int8 = nil;
   // For models with experts, with kernels for each tile size in kPairs.
   id<MTLComputePipelineState> route = nil, expert_sum = nil, expert_in[3] = {}, expert_out[3] = {};
   Linear embedding, head;
+  id<MTLComputePipelineState> keep = nil;
+  id<MTLBuffer> trace = nil;  // h before every layer and after the last, if asked for
   Span final_norm;
   // up becomes the input of the down product, in 16 bits or rounded to 8.
   id<MTLBuffer> h, x, q, rotated, k, v, a, d, gate, up, last, sums;
@@ -580,7 +585,7 @@ void encode_after_mlps(ulm_engine* m, Encoder e, const Layer& l, const Span& nex
   bind(e, 2, l.after_mlps);
   bind(e, 3, next);
   bind(e, 4, m->x);
-  bind(e, 5, l.scale);
+  if (l.scale.buffer) bind(e, 5, l.scale);
   if (m->c.experts) {
     bind(e, 6, l.after_plain);
     bind(e, 7, m->mixed);
@@ -704,8 +709,7 @@ void encode_delta(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, int n
   encode_linear(m, e, l.rate, m->x, m->rates, n);
   barrier(e);
 
-  const bool alone = s.n_stretches == n && !s.keeps_state;  // one token per sequence
-  [e setComputePipelineState:alone ? m->delta_one : m->delta_inputs];
+  [e setComputePipelineState:s.alone ? m->delta_one : m->delta_inputs];
   bind(e, 0, inputs);
   bind(e, 1, l.ring);
   bind(e, 2, l.conv);
@@ -715,12 +719,13 @@ void encode_delta(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, int n
   bind(e, 6, s.pos);  // these three and the number of tokens are the same in every kernel
   bind(e, 7, s.seq);
   bind(e, 8, s.states);
-  if (alone) {
+  bind(e, 13, l.notes);
+  if (s.alone) {
     bind(e, 9, l.states);
     bind(e, 10, l.head_norm);
     bind(e, 11, gate);
     bind(e, 12, m->a);
-    [e setThreadgroupMemoryLength:(4 * kCell / 4 + 1) * 16 atIndex:0];
+    [e setThreadgroupMemoryLength:(4 * kCell / 4 + 1 + kLate) * 16 atIndex:0];
     [e dispatchThreadgroups:MTLSizeMake(heads, n, 1)
         threadsPerThreadgroup:MTLSizeMake(32 * m->delta_sgs, 1, 1)];
     return;
@@ -880,6 +885,16 @@ void encode_mlps(ulm_engine* m, Encoder e, const Layer& l, int n) {
   }
 }
 
+// Copies h to its place in the trace, if there is one: before this layer, or after the last.
+void encode_trace(ulm_engine* m, Encoder e, int layer, int n) {
+  if (!m->trace) return;
+  const uint64_t size = (uint64_t)n * m->c.dim * 2;
+  [e setComputePipelineState:m->keep];
+  bind(e, 0, m->h);
+  [e setBuffer:m->trace offset:layer * size atIndex:1];
+  [e dispatchThreads:MTLSizeMake(m->c.dim, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
 void encode_step(ulm_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int n) {
   const ulm_config& c = m->c;
   [e setComputePipelineState:m->embed];
@@ -898,6 +913,7 @@ void encode_step(ulm_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int 
     else encode_norm(m, e, l.attention_norm, false, n);
     before = &l;
     barrier(e);
+    encode_trace(m, e, (int)(&l - m->layers.data()), n);  // while attention reads x
     if (l.kind < 0) encode_delta(m, e, l, s, n);
     else encode_attention(m, e, l, s, n);
     barrier(e);
@@ -910,10 +926,11 @@ void encode_step(ulm_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int 
     encode_mlps(m, e, l, n);
     barrier(e);
   }
-  if (!s.n_out && !s.n_hidden) return;
+  if (!s.n_out && !s.n_hidden && !m->trace) return;
 
   encode_after_mlps(m, e, *before, m->final_norm, n);
   barrier(e);
+  encode_trace(m, e, c.layers, n);
   if (s.n_hidden) encode_gather(m, e, s.hidden_rows, s.hidden, s.n_hidden);
   if (!s.n_out) return;
   encode_gather(m, e, s.out_rows, m->last, s.n_out);
@@ -1109,11 +1126,13 @@ NSString* macros(const ulm_config& c, const Attention& a, int bits, bool attenti
                         "#define BLOCK %d\n#define MAX_BLOCKS %d\n#define EXPERTS %d\n"
                         "#define CHOSEN %d\n#define GEMMA %d\n#define SOFTCAP %.9ef\n"
                         "#define ROTARY %d\n#define GATED %d\n#define DELTA_KEYS %d\n"
-                        "#define DELTA_VALUES %d\n#define ATTENTION_ONLY %d\n",
+                        "#define DELTA_VALUES %d\n#define ATTENTION_ONLY %d\n"
+                        "#define SCORE_SCALE %.9ef\n",
                        c.bfloat ? "bfloat" : "half", bits, c.group, c.dim, c.heads, a.c.kv_heads,
                        a.c.head_dim, a.c.window, c.vocab, c.qk_norm, c.eps, a.share, a.split,
                        c.block_tokens, c.max_blocks, c.experts, c.chosen, c.gemma, c.softcap,
-                       a.c.rotary, c.gated, c.delta_keys, c.delta_values, attention_only];
+                       a.c.rotary, c.gated, c.delta_keys, c.delta_values, attention_only,
+                       c.score_scale ? c.score_scale : 1 / sqrtf(a.c.head_dim)];
 }
 
 }  // namespace
@@ -1346,6 +1365,7 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
       s.logits = m->allocate(c.vocab % 8 ? 0 : outputs * c.vocab * two);
     }
     m->layers.resize(c.layers);
+    m->notes.resize(c.states);
     for (Layer& l : m->layers) {
       l.kind = *layer_kinds++;
       bool enough;
@@ -1353,7 +1373,9 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
         l.states = m->allocate(c.states * cells * kCell * sizeof(float));
         l.ring = m->allocate(c.states * kTaps * (keys + cells) * two);
         l.decay = m->allocate(c.delta_values * 2 * sizeof(float));
-        enough = l.states && l.ring && l.decay;
+        const uint64_t noted = c.delta_keys * kCell + cells + c.delta_values;
+        l.notes = m->allocate(c.states * kLate * noted * sizeof(float));
+        enough = l.states && l.ring && l.decay && l.notes;
       } else {
         const ulm_attention& a = c.attention[l.kind];
         const uint64_t kv_bytes =
@@ -1451,8 +1473,8 @@ int ulm_finalize(ulm_engine* m) {
                           c.gemma ? l.after_attention : l.mlp_norm);
       if (c.gemma)
         found = found && vector("pre_feedforward_layernorm.weight", c.dim, l.mlp_norm) &&
-                vector("post_feedforward_layernorm.weight", c.dim, l.after_mlps) &&
-                vector("layer_scalar", 1, l.scale);
+                vector("post_feedforward_layernorm.weight", c.dim, l.after_mlps);
+      if (c.gemma == 4) found = found && vector("layer_scalar", 1, l.scale);
       if (c.gemma && c.experts)
         found = found && vector("pre_feedforward_layernorm_2.weight", c.dim, l.expert_norm) &&
                 vector("post_feedforward_layernorm_1.weight", c.dim, l.after_plain) &&
@@ -1642,10 +1664,19 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
     memcpy(s.out_rows.contents, out_rows, n_out * 4);
     memcpy(s.samples.contents, samples, n_out * sizeof(ulm_sample));
     memcpy(s.hidden_rows.contents, hidden_rows, n_hidden * 4);
-    if (c.delta_values) memcpy(s.states.contents, states, n_seqs * sizeof(ulm_state));
-    s.keeps_state = keeps;
     memcpy(s.stretches.contents, stretches.data(), stretches.size() * 4);
     s.n_stretches = (int)stretches.size() / 2;
+    s.alone = s.n_stretches == n && !keeps;
+    for (int k = 0; k < s.n_stretches; k++) {
+      const int first = stretches[2 * k];
+      ulm_state use = states[seq[first]];
+      int& notes = m->notes[use.state];
+      if (!pos[first] || use.from >= 0) notes = 0;
+      if (use.keep_at) m->notes[use.keep_in] = 0;
+      use.from = notes;  // the kernels have no use for from, but for this
+      ((ulm_state*)s.states.contents)[seq[first]] = use;
+      notes = s.alone && pos[first] && notes < kLate - 1 ? notes + 1 : 0;
+    }
     s.n_out = n_out;
     s.n_hidden = n_hidden;
     // Stretches of consecutive tokens go to the prompt kernel, the rest one by one.
@@ -1701,3 +1732,18 @@ const uint16_t* ulm_logits(ulm_engine* m, int slot) {
 const uint16_t* ulm_hidden(ulm_engine* m, int slot) {
   return (const uint16_t*)m->slots[slot].hidden.contents;
 }
+
+int ulm_set_trace(ulm_engine* m, int on) {
+  @autoreleasepool {
+    for (const Slot& s : m->slots)
+      if (s.commands) return fail("a step is still running");
+    m->trace = nil;
+    if (!on) return 0;
+    if (!m->keep && !(m->keep = m->pipeline("keep"))) return -1;
+    const uint64_t bytes = (uint64_t)(m->c.layers + 1) * m->c.max_tokens * m->c.dim * 2;
+    m->trace = [m->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    return m->trace ? 0 : fail("not enough memory for the hidden states");
+  }
+}
+
+const uint16_t* ulm_trace(ulm_engine* m) { return (const uint16_t*)m->trace.contents; }

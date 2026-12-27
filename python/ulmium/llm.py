@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .engine import Model
+from .engine import BLOCK_TOKENS, Model
 from .scheduler import Request, Scheduler
 from .text import Text
 
@@ -53,6 +53,37 @@ class LLM:
         prompts = [self.text.encode(t) if isinstance(t, str) else t for t in texts]
         requests = self.run([Request(p, embed=size) for p in prompts])
         return np.array([r.vector for r in requests], np.float32).reshape(-1, size)
+
+    def hidden_states(self, text: str | list[int]) -> np.ndarray:
+        """Returns the hidden states of a text between all layers, as float32.
+
+        The shape is [layers + 1][tokens][dim]. The first are the embeddings that go into the
+        first layer, and the last are what the last layer made, before the final norm.
+        Nothing else can run at the same time.
+        """
+        tokens = self.text.encode(text) if isinstance(text, str) else text
+        model, pool, c = self.model, self.scheduler.pool, self.model.config
+        if self.scheduler.busy:
+            raise ValueError("other requests are running")
+        if not 1 <= len(tokens) <= model.max_context:
+            raise ValueError(f"the text must have 1 to {model.max_context} tokens")
+        if c.states:
+            raise ValueError("models with linear attention are not supported here yet")
+        blocks = [pool.allocate() for _ in range(0, len(tokens), BLOCK_TOKENS)]
+        table = blocks + [0] * (c.max_blocks - len(blocks))
+        parts = []
+        try:
+            model.set_trace(True)
+            for start in range(0, len(tokens), c.max_tokens):
+                part = tokens[start : start + c.max_tokens]
+                n = len(part)
+                slot = model.submit(part, range(start, start + n), [0] * n, [table], [], [], [])
+                model.wait(slot, 0)
+                parts.append(model.trace(n))
+        finally:
+            model.set_trace(False)
+            pool.release(blocks)
+        return np.concatenate(parts, axis=1)
 
     def close(self):
         self.model.close()

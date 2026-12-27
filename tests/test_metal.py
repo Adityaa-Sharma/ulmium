@@ -10,11 +10,13 @@ import pytest
 
 from ulmium import engine
 from ulmium.engine import EngineError, Model, _library, inverse_frequencies, scratch_bytes
+from ulmium.llm import LLM
 from ulmium.scheduler import Request, Scheduler
 
 pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="needs Metal")
 
 VOCAB, DIM, HIDDEN, LAYERS, HEAD_DIM = 256, 128, 320, 2, 64
+GEMMA3_SCALAR = 168  # its attention scores are divided by the root of this
 SOFTCAP = 100.0  # of Gemma's logits, which come to 100 without it
 CELL = 128  # elements of a head in linear attention
 
@@ -62,12 +64,13 @@ class Checkpoint:
         experts=0,
         chosen=0,
         attention=None,
-        gemma=False,
+        gemma=0,
     ):
         """attention has KV heads, head size, window and whether the keys are also the values
         for each layer. Layers without a window share all of these, and so do the others.
 
-        With experts, hidden is their size. In Gemma, a plain MLP runs beside them.
+        With experts, hidden is their size. In Gemma, a plain MLP runs beside them. gemma is
+        the generation, 3 or 4, or 0 for other models.
         """
         self.rng = np.random.default_rng(bits)
         self.qk_norm, self.bits, self.group, self.kind = qk_norm, bits, group, kind
@@ -118,7 +121,7 @@ class Checkpoint:
                 self.vector(p + "post_feedforward_layernorm_2", DIM)
                 self.vector(p + "router.scale", DIM, np.sqrt(DIM), "")
                 self.vector(p + "router.per_expert_scale", experts, suffix="")
-            if gemma:  # these two bytes keep what follows from being aligned to four
+            if gemma == 4:  # these two bytes keep what follows from being aligned to four
                 self.vector(p + "layer_scalar", 1, 0.8, "")
         self.cfg = {
             "model_type": "qwen3" if qk_norm else "llama",
@@ -158,10 +161,28 @@ class Checkpoint:
                     self.cfg |= {"num_global_key_value_heads": keys, "global_head_dim": head_dim}
                     if gemma:
                         self.cfg["attention_k_eq_v"] = shared
-        if gemma:
+        if gemma == 3:
+            self.make_gemma3()
+        elif gemma:
             self.make_gemma()
         (path / "config.json").write_text(json.dumps(self.cfg))
         self.save(path / "model.safetensors")
+
+    def make_gemma3(self):
+        """Its config leaves out a lot, as those of the real models do."""
+        text = self.cfg
+        quant = text.pop("quantization")
+        for name in ("head_dim", "rope_theta", "rms_norm_eps", "layer_types"):
+            del text[name]
+        for name in ("num_global_key_value_heads", "global_head_dim", "attention_k_eq_v"):
+            del text[name]
+        text |= {
+            "model_type": "gemma3_text",
+            "sliding_window_pattern": LAYERS,  # so only the last layer sees all tokens
+            "query_pre_attn_scalar": GEMMA3_SCALAR,
+            "rope_scaling": {"rope_type": "linear", "factor": 8.0},
+        }
+        self.nest("gemma3", text, quant)
 
     def make_gemma(self):
         text, quant = self.cfg, self.cfg.pop("quantization")
@@ -205,9 +226,10 @@ class Checkpoint:
 
     def vector(self, name, size, gain=1.0, suffix=".weight"):
         values = gain * self.rng.uniform(0.5, 1.5, size)
-        stored, value = self.small(values.astype(np.float32))
+        start = float(self.gemma == 3)  # what the checkpoint leaves out of every norm
+        stored, value = self.small((values - start).astype(np.float32))
         self.raw[name + suffix] = (self.kind, stored)
-        self.w[name] = value
+        self.w[name] = start + value
 
     def linear(self, name, out, width, gain=None, count=()):
         """count is (experts,) for a stack of matrices, one per expert."""
@@ -240,10 +262,12 @@ class Checkpoint:
         text += b" " * ((offset - 8 - len(text)) % 16)
         path.write_bytes(len(text).to_bytes(8, "little") + text + data)
 
+    tied = np.False_  # tokens of the last call of route that could have got other experts
+
     def forward(self, tokens, rounded=None):
         w = self.w
         out = self.hidden(tokens, rounded) @ w.get("lm_head", w["model.embed_tokens"]).T
-        return SOFTCAP * np.tanh(out / SOFTCAP) if self.gemma else out
+        return SOFTCAP * np.tanh(out / SOFTCAP) if self.gemma == 4 else out
 
     def hidden(self, tokens, rounded=None):
         """rounded marks the tokens whose activations the engine rounds to 8 bits."""
@@ -255,14 +279,20 @@ class Checkpoint:
             return x @ w[name][expert].T
 
         h = w["model.embed_tokens"][tokens] * (np.sqrt(DIM) if self.gemma else 1)
+        self.trace = [h]  # what went into every layer, and what came out of the last
+        self.settled = [np.ones(len(h), bool)]  # tokens whose experts so far were no close call
         for i in range(len(self.attention)):
             p = f"model.layers.{i}."
             a = self.attend(norm(h, w[p + "input_layernorm"]), i, linear)
             if self.gemma:
                 h = self.gemma_mlps(h + norm(a, w[p + "post_attention_layernorm"]), p, linear)
+                self.trace.append(h)
+                self.settled.append(self.settled[-1] & ~self.tied)
                 continue
             h = h + a
             h = h + self.mlps(norm(h, w[p + "post_attention_layernorm"]), p, linear)
+            self.trace.append(h)
+            self.settled.append(self.settled[-1] & ~self.tied)
         return norm(h, w["model.norm"])
 
     def attend(self, x, layer, linear):
@@ -271,7 +301,10 @@ class Checkpoint:
 
         def rope(x):
             half = int(head_dim * self.rotary) // 2
-            if self.gemma:
+            if self.gemma == 3:
+                freq = (1e4 if window else 1e6) ** (-np.arange(half) / half)
+                freq /= 1 if window else 8
+            elif self.gemma:
                 freq = (1e4 if window else 1e6) ** (-np.arange(half) / half)
                 freq[half if window else half // 4 :] = 0
             else:
@@ -286,14 +319,15 @@ class Checkpoint:
         v = k
         if not shared:
             v = linear(x, p + "v_proj").reshape(n, kv_heads, head_dim)
-        if self.gemma:
+        if self.gemma == 4:
             v = norm(v)
         q, gate = q[..., :head_dim], q[..., head_dim:]
         if self.qk_norm:
             q, k = norm(q, w[p + "q_norm"]), norm(k, w[p + "k_norm"])
         q, k = rope(q), rope(k)
         k, v = (np.repeat(a, heads // kv_heads, axis=1) for a in (k, v))
-        score = np.einsum("ihd,jhd->hij", q, k) / (1 if self.gemma else np.sqrt(head_dim))
+        scale = {0: head_dim, 3: GEMMA3_SCALAR, 4: 1}[self.gemma] ** -0.5
+        score = np.einsum("ihd,jhd->hij", q, k) * scale
         behind = np.arange(n)[:, None] - np.arange(n)
         score[:, (behind < 0) | (behind >= (window or n))] = -np.inf
         score = np.exp(score - score.max(-1, keepdims=True))
@@ -313,7 +347,7 @@ class Checkpoint:
             out = norm(out, w[layer + "post_feedforward_layernorm_1"])
             out = out + norm(mixed, w[layer + "post_feedforward_layernorm_2"])
         h = h + norm(out, w[layer + "post_feedforward_layernorm"])
-        return h * w[layer + "layer_scalar"]
+        return h * w[layer + "layer_scalar"] if self.gemma == 4 else h
 
     def mlps(self, x, layer, linear):
         return self.mixture(x, x, layer, linear) if self.experts else self.mlp(x, layer, linear)
@@ -344,7 +378,12 @@ class Checkpoint:
     def route(self, x, layer):
         """The best experts of every token and how much each counts. Never in 8 bits."""
         _, score = self.small(x @ self.w[layer + self.router].T)  # the engine stores 16 bits
-        best = np.argsort(-score, axis=1, kind="stable")[:, : self.chosen]
+        order = np.argsort(-score, axis=1, kind="stable")
+        best = order[:, : self.chosen]
+        # With the last one chosen and the next this close, rounding may swap them.
+        last, following = np.take_along_axis(score, order[:, self.chosen - 1 :][:, :2], 1).T
+        step = 2.0 ** (-7 if self.kind == "BF16" else -10) * np.abs(last)
+        self.tied = last - following < 2 * step
         shares = np.exp(np.take_along_axis(score, best, 1) - score.max(1, keepdims=True))
         shares /= shares.sum(1, keepdims=True)
         if self.gemma:
@@ -361,7 +400,7 @@ class Hybrid(Checkpoint):
         self.rng = np.random.default_rng(0)
         self.qk_norm, self.bits, self.group, self.kind = True, 4, 64, kind
         self.heads, self.values, self.keys, self.rotary = heads, values, keys, 0.25
-        self.experts, self.chosen, self.gemma = experts, 8, False
+        self.experts, self.chosen, self.gemma = experts, 8, 0
         self.plain = "mlp.shared_expert." if experts else "mlp."
         self.router, self.stack = "mlp.gate", "mlp.switch_mlp."
         self.attention = [(1, 256, 0, False) if i == full else None for i in range(LAYERS)]
@@ -508,7 +547,7 @@ CASES = {
 }
 
 
-def two_kinds(attention, gemma=False, heads=4, sharpness=1.0, kind="BF16", mlp=(HIDDEN, 0, 0)):
+def two_kinds(attention, gemma=0, heads=4, sharpness=1.0, kind="BF16", mlp=(HIDDEN, 0, 0)):
     """mlp has its hidden size, the experts and how many of them each token uses."""
     return (4, True, kind, True, 64, heads, 2, sharpness, VOCAB, *mlp, attention, gemma)
 
@@ -516,7 +555,8 @@ def two_kinds(attention, gemma=False, heads=4, sharpness=1.0, kind="BF16", mlp=(
 # Windows shorter than a KV block of 32, of one more, and longer than every prompt, next to
 # layers without one. Then Gemma 4, whose heads of 256 and 512 elements take several
 # simdgroups. Its scores are not scaled down, so its queries are smaller here. Most are in
-# half, as bfloat rounds too coarsely where these random weights nearly cancel out.
+# half, as bfloat rounds too coarsely where these random weights nearly cancel out. In Gemma 3,
+# both kinds of layers have the same heads.
 CASES |= {
     "window-7": two_kinds([(2, 64, 7, False), (2, 64, 0, False)]),
     "window-33": two_kinds([(2, 64, 0, False), (1, 128, 33, False)]),
@@ -525,18 +565,19 @@ CASES |= {
     "window-300": two_kinds([(2, 128, 300, False), (2, 64, 0, False)]),
     "heads-256": two_kinds([(4, 256, 0, False)] * 2),
     "heads-512": two_kinds([(1, 512, 0, False)] * 2),
-    "gemma-window-20": two_kinds([(2, 256, 20, False), (1, 512, 0, True)], True, 4, 0.1, "F16"),
-    "gemma-window-33": two_kinds([(4, 256, 33, False), (2, 512, 0, True)], True, sharpness=0.1),
-    "gemma-window-300": two_kinds([(2, 256, 300, False), (2, 512, 0, True)], True, 4, 0.1, "F16"),
-    "gemma-window-40-sharp": two_kinds(
-        [(2, 256, 40, False), (2, 512, 0, True)], True, 8, 0.5, "F16"
-    ),
+    "gemma-window-20": two_kinds([(2, 256, 20, False), (1, 512, 0, True)], 4, 4, 0.1, "F16"),
+    "gemma-window-33": two_kinds([(4, 256, 33, False), (2, 512, 0, True)], 4, sharpness=0.1),
+    "gemma-window-300": two_kinds([(2, 256, 300, False), (2, 512, 0, True)], 4, 4, 0.1, "F16"),
+    "gemma-window-40-sharp": two_kinds([(2, 256, 40, False), (2, 512, 0, True)], 4, 8, 0.5, "F16"),
     "gemma-mixture": two_kinds(
-        [(2, 256, 20, False), (1, 512, 0, True)], True, 4, 0.1, "BF16", (128, 16, 8)
+        [(2, 256, 20, False), (1, 512, 0, True)], 4, 4, 0.1, "BF16", (128, 16, 8)
     ),
     "gemma-128-experts": two_kinds(
-        [(1, 512, 0, True), (2, 256, 40, False)], True, 4, 0.1, "F16", (64, 128, 8)
+        [(1, 512, 0, True), (2, 256, 40, False)], 4, 4, 0.1, "F16", (64, 128, 8)
     ),
+    "gemma3-window-20": two_kinds([(2, 256, 20, False), (2, 256, 0, False)], 3, kind="F16"),
+    "gemma3-window-33": two_kinds([(4, 256, 33, False), (4, 256, 0, False)], 3),
+    "gemma3-window-300": two_kinds([(1, 256, 300, False), (1, 256, 0, False)], 3, 8, 3.0, "F16"),
 }
 
 
@@ -912,6 +953,33 @@ def record_rounding(model, monkeypatch):
     return seen
 
 
+@pytest.mark.parametrize("n", [1, 9, 128, 200])
+def test_hidden_states(loaded, n):
+    """What comes out of every layer, for texts of one step and of two."""
+    checkpoint, model = loaded
+    llm = LLM.__new__(LLM)  # without a tokenizer
+    llm.model, llm.scheduler = model, Scheduler(model)
+    tokens = np.random.default_rng(n).integers(0, VOCAB, n)
+    if model.config.states:
+        with pytest.raises(ValueError):
+            llm.hidden_states(tokens.tolist())
+        return
+    got, near = llm.hidden_states(tokens.tolist()), [None] * (LAYERS + 1)
+    if model.uses_int8:
+        checkpoint.hidden(tokens, np.arange(n) // 128 * 128 + 32 < n)  # steps of 33 or more
+        near = checkpoint.trace
+    checkpoint.hidden(tokens)
+    assert got.shape == (LAYERS + 1, n, DIM)
+    for i, (want, rows) in enumerate(zip(checkpoint.trace, checkpoint.settled)):
+        if rows.any():
+            close(got[i][rows], want[rows], None if near[i] is None else near[i][rows])
+    # Nothing is left behind for the next request.
+    assert llm.scheduler.pool.free == model.config.blocks
+    request = Request(tokens.tolist(), 1)
+    llm.run([request])
+    assert len(request.output) == 1
+
+
 def test_embeddings(loaded, monkeypatch):
     """Texts that share steps, or need several, and one that also generates."""
     checkpoint, model = loaded
@@ -1097,6 +1165,35 @@ def test_kept_states(tmp_path, path, case, keep_at):
     got = step([(t[1:], start + 1, b) for t, start, b in sequences], [(5, -1, 0, 0), (2, -1, 0, 0)])
     for logits, tokens in zip(got, others):
         check(logits, np.concatenate([first[:keep_at], tokens]), True)
+    model.close()
+
+
+@pytest.mark.parametrize("case", ["hybrid-bfloat", "hybrid-24-heads"])
+def test_states_are_written_late(tmp_path, path, case):
+    """Single tokens only note what they change, and everything after them must see it."""
+    checkpoint = make(tmp_path, case)
+    model = Model(tmp_path, max_context=256, max_seqs=2, max_tokens=128, kv_gb=0.05, **path)
+    tokens = np.random.default_rng(10).integers(0, VOCAB, (2, 64))
+    done = [0, 0]
+    # The second sequence starts later, so the two have different numbers of notes.
+    steps = [(3, 0)] + [(1, 0)] * 3 + [(1, 2)] + [(1, 1)] * 18 + [(1, 4)] + [(1, 1)] * 5 + [(6, 1)]
+    for counts in steps + [(1, 1)] * 9:
+        runs = [np.arange(at, at + count) for at, count in zip(done, counts)]
+        going = [i for i in range(2) if counts[i]]
+        slot = model.submit(
+            np.concatenate([tokens[i, runs[i]] for i in going]),
+            np.concatenate([runs[i] for i in going]),
+            np.repeat(np.arange(len(going)), [counts[i] for i in going]),
+            np.concatenate([table(model, 2 * i, 2 * i + 1) for i in going]),
+            np.cumsum([counts[i] for i in going]) - 1,
+            [0] * len(going),
+            [0] * len(going),
+            states=[(i, -1, 0, 0) for i in going],
+        )
+        model.wait(slot, len(going))
+        done = [at + count for at, count in zip(done, counts)]
+        for row, i in enumerate(going):
+            close(model.logits(slot, row), checkpoint.forward(tokens[i, : done[i]])[-1])
     model.close()
 
 

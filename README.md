@@ -1,6 +1,6 @@
 # Ulmium
 
-**A fast LLM inference engine for Apple silicon, with its own Metal kernels.**
+**A fast inference engine for Apple silicon, with its own Metal kernels.**
 
 Ulmium runs language models on your Mac and serves many requests at once, as vLLM and SGLang
 do on servers. It has an OpenAI-compatible server and a Python API. Everything from the
@@ -41,7 +41,14 @@ matrix kernels to the scheduler is written for Apple GPUs, without MLX, PyTorch 
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/charts/larger-models-dark.svg">
-  <img alt="Seconds to finish 16 requests of 1,024 prompt tokens. Qwen3-30B-A3B: Ulmium 14.0, mlx-lm 19.9, llama.cpp 22.7. Qwen3.6-35B-A3B: 14.4, 17.7, 24.1. Gemma 4 26B-A4B: 15.7, 20.6, 25.4. Qwen3.8-27B: 51.6, 69.2, 99.4." src="docs/charts/larger-models-light.svg">
+  <img alt="Seconds to finish 16 requests of 1,024 prompt tokens. Qwen3-30B-A3B: Ulmium 12.0, mlx-lm 19.9, llama.cpp 22.7. Qwen3.6-35B-A3B: 13.2, 17.7, 24.1. Gemma 4 26B-A4B: 14.0, 20.6, 25.4. Qwen3.8-27B: 47.3, 69.2, 99.4." src="docs/charts/larger-models-light.svg">
+</picture>
+
+### Images and videos
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/images-and-videos-dark.svg">
+  <img alt="Seconds to make an image of 1024 x 1024 or 4 seconds of video with sound. FLUX.2 klein 4B: Ulmium 6.6, MLX 10.7. Z-Image-Turbo: 22.5, 29.4. LTX-2.3: 51.1, 83.4." src="docs/charts/images-and-videos-light.svg">
 </picture>
 
 ### How we measured
@@ -51,20 +58,21 @@ weights. mlx-lm is shown in the faster of its two modes, with or without 8-bit p
 runs were made separately on a warm chip, so don't compare them with the other charts. Other
 Macs can give a different order.
 
-The larger models were timed once per row, so small gaps mean little there. With Qwen3.8-27B in
-this chart, mlx-lm ran out of memory at its default settings and used smaller prompt steps. The
-4-bit formats of llama.cpp differ from the other two engines'.
+For images and videos, MLX means mflux and ltx-2-mlx, with 8-bit weights and in the fastest mode
+we found. That needs a newer MLX than mflux installs.
+
+With the larger models, mlx-lm and llama.cpp ran once per row and Ulmium two or three times, so
+small gaps mean little there. With Qwen3.8-27B in this chart, mlx-lm ran out of memory at its
+default settings and used smaller prompt steps. The 4-bit formats of llama.cpp differ from the
+other two engines'.
 
 Ulmium is not ahead everywhere:
 
-- With a single request to Qwen3-4B, generation is a tie with mlx-lm and vLLM. All three mostly
-  wait for memory.
-- With Qwen3-30B-A3B and 8 short prompts, llama.cpp generates faster (190 against 177 tokens per
-  second) and the total time is a tie.
-- With Qwen3.8-27B, mlx-lm generates slightly faster for one request and for 16 long ones. So it
-  does with Qwen3.6-35B-A3B and 8 short prompts. Two of those totals are within 2 to 4%.
-- Gemma 4 26B, Qwen3.8-27B and Qwen3.6-35B-A3B took 21 to 24 GB of memory in Ulmium, which is
-  close to the limit of a Mac with 32 GB.
+- With images of 512 x 512, Z-Image-Turbo is only 8% faster than with MLX.
+- With a single request to Qwen3-4B, generation is a tie with mlx-lm and vLLM, and with a single
+  request to Qwen3.8-27B it is a tie with mlx-lm. All of them mostly wait for memory.
+- The larger models took 17 to 24 GB of memory in Ulmium. From about 21 GB on, that is close to
+  the limit of a Mac with 32 GB. It reserves memory for many requests even when there is only one.
 
 [docs/benchmarks.md](docs/benchmarks.md) has every table, version, setting and command, and a
 comparison of embedding speed with llama.cpp and text-embeddings-inference.
@@ -82,6 +90,7 @@ pip install git+https://github.com/Ulmium/ulmium
 The fastest kernels use the neural accelerators in the GPU, which came with the M5, and need
 macOS 26.4 or later. Other Macs use a second set of kernels. We have tested those only on an M6
 with the accelerators switched off, so reports from older Macs are welcome.
+Images and videos need the accelerators.
 
 ## Use
 
@@ -123,18 +132,62 @@ models trained for it, as Qwen3-Embedding is. Ulmium adds no instructions to you
 texts. For search, the Qwen3-Embedding authors recommend writing queries as
 `Instruct: <task>\nQuery:<query>` and leaving documents as they are.
 
+### Hidden states
+
+Models such as LTX-2 use a language model to read their prompts, and want what each of its
+layers made of them. `llm.hidden_states(text)` returns that as an array
+`[layers + 1][tokens][dim]`, from the embeddings to the output of the last layer, before the
+final norm.
+
+### Images
+
+```sh
+ulmium image mflux-community/flux2-klein-4b-mflux-q8 "a red fox in fresh snow" -o fox.png
+```
+
+```python
+from ulmium.images import ImageModel, write_png
+
+model = ImageModel("Tongyi-MAI/Z-Image-Turbo")
+write_png("fox.png", model.generate("a red fox in fresh snow", height=1024, width=1024, seed=1))
+```
+
+Z-Image-Turbo is published with 32-bit weights, a download of 33 GB. Ulmium rounds them to 8
+bits while it loads them, so it needs about 13 GB of memory.
+
+### Videos with sound
+
+```sh
+ulmium video dgrauet/ltx-2.3-mlx-q8 "waves break on a beach at sunset" --size 768x512 --frames 97
+```
+
+This writes an MP4 file with the video encoder of macOS. The prompt is read by Gemma 3 12B
+(`mlx-community/gemma-3-12b-it-4bit`), which is downloaded too. The parts of the model take
+turns in memory, as they don't fit in 32 GB together.
+
 ## Models
 
-Ulmium loads 4-bit and 8-bit MLX checkpoints of these families. Text only, for now.
+Ulmium loads 4-bit and 8-bit MLX checkpoints of these families of language models.
 
 | Family | Run on our Mac |
 |---|---|
 | Qwen3 | 0.6B, 4B, 14B, 32B |
 | Qwen3 mixture of experts | 30B-A3B |
 | Qwen3.5, 3.6 and 3.8 | Qwen3.8-27B, Qwen3.6-35B-A3B |
+| Gemma 3 | 12B |
 | Gemma 4 | 26B-A4B |
 | Llama | tested with small random models only |
 | Qwen3-Embedding | 0.6B |
+
+And these models for images and videos:
+
+| Model | Checkpoint | Makes |
+|---|---|---|
+| FLUX.2 klein 4B | `mflux-community/flux2-klein-4b-mflux-q8` | images |
+| Z-Image-Turbo | `Tongyi-MAI/Z-Image-Turbo` | images |
+| LTX-2.3, distilled | `dgrauet/ltx-2.3-mlx-q8` | videos with sound |
+
+Read the licenses of the models before you use them: that of LTX-2.3 has conditions for companies.
 
 ## How it works
 
@@ -160,7 +213,9 @@ Ulmium loads 4-bit and 8-bit MLX checkpoints of these families. Text only, for n
 Ulmium is at version 0.1 and changes quickly. These are missing:
 
 - GGUF files. For those, use llama.cpp.
-- Images and sound
+- Prompts with images or sound
+- Changing images, starting videos from an image, and LoRAs
+- Images and videos through the server
 - Structured output and tool call parsing
 - Reranking models, and embedding models that average their tokens
 - The smallest Gemma 4 models (E2B and E4B)
