@@ -90,6 +90,7 @@ pip install git+https://github.com/Ulmium/ulmium
 The fastest kernels use the neural accelerators in the GPU, which came with the M5, and need
 macOS 26.4 or later. Other Macs use a second set of kernels. We have tested those only on an M6
 with the accelerators switched off, so reports from older Macs are welcome.
+Images and videos need the accelerators.
 
 ## Use
 
