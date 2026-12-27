@@ -160,6 +160,11 @@ def main():
             metavar="MODEL",
             help="a small model with the same tokens, which makes a single request faster",
         )
+        p.add_argument(
+            "--exact",
+            action="store_true",
+            help="with --draft: guess less, for the same rounding as without it",
+        )
         return p
 
     p = command("serve", serve, "start an OpenAI-compatible server")
@@ -225,6 +230,7 @@ def main():
             kv_gb=args.kv_gb,
             int8=args.int8,
             draft=args.draft,
+            exact=args.exact,
         )
     except EngineError as error:
         sys.exit(f"error: {error}")

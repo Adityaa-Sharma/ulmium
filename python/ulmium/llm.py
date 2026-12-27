@@ -27,9 +27,11 @@ class LLM:
     >>> llm.generate(["The capital of France is"], max_tokens=16)
     """
 
-    def __init__(self, model: str, draft: str | None = None, **options):
+    def __init__(self, model: str, draft: str | None = None, exact: bool = False, **options):
         """draft is a small model with the same tokens. While there is only one request, it
-        guesses what the large one will say, which can then check several tokens at a time."""
+        guesses what the large one will say, which can then check several tokens at a time.
+        exact makes fewer guesses at a time, so that the large model rounds as without them.
+        """
         path = resolve(model)
         self.text = Text(path)
         self.draft = self._load_draft(draft, options) if draft else None
@@ -45,7 +47,7 @@ class LLM:
                 self.draft.close()
             raise
         self.scheduler = Scheduler(
-            self.model, guesser=Guesser(Draft(self.draft)) if self.draft else None
+            self.model, guesser=Guesser(Draft(self.draft), exact) if self.draft else None
         )
 
     def _load_draft(self, draft: str, options: dict) -> Model:

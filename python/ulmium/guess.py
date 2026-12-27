@@ -4,16 +4,19 @@ One request alone mostly waits for memory to deliver the weights, and a step rea
 however many tokens it has. So checking a few guesses takes hardly longer than making one token.
 """
 
+import math
 import sys
 
 import numpy as np
 
-from .engine import ULM_SLOTS, EngineError
+from .engine import EngineError
 
 MATCH = 3  # tokens that must have come before in the same order to guess what follows them
 # Steps of up to 4 tokens take the large models hardly longer than those of 1, and they round
-# the same way, so that guesses do not change the answers. Longer steps do neither.
-GUESSES = 3
+# the same way, so that guesses do not change the answers. Those of up to 8 take about 10%
+# longer and round differently, so more guesses must be likely to be right.
+GUESSES, MOST_GUESSES = 3, 7
+SURE = 0.5  # how likely all guesses so far have to be right for another one
 
 
 class Draft:
@@ -38,8 +41,15 @@ class Draft:
         differ = np.not_equal(self.fed[start:end], tokens[start:end])
         return start + int(differ.argmax()) if differ.any() else end
 
+    def _best(self, slot: int) -> float:
+        """How likely the most likely token of a finished step is."""
+        logits = self.model.logits(slot, 0)
+        return 1 / float(np.exp(logits - logits.max()).sum())
+
     def guess(self, request, seeds: list[int], count: int) -> list[int]:
-        """seeds are those of the next tokens. With the same ones, both models make the same
+        """Makes GUESSES guesses, and up to count while they are likely to be right.
+
+        seeds are those of the next tokens. With the same ones, both models make the same
         random choices, so they agree nearly as often as without any."""
         model, c = self.model, self.model.config
         tokens = request.tokens
@@ -75,12 +85,18 @@ class Draft:
             model.wait(submit(tokens[at : at + c.max_tokens], at), 0)
             at += c.max_tokens
         slots, guesses = [submit(tokens[at:], at, seeds[0])], []
-        for i in range(1, count):  # each step takes the token that the last one made
-            if len(slots) == ULM_SLOTS:
-                guesses += model.wait(slots.pop(0), 1)[0]
+        for i in range(1, min(count, GUESSES)):  # each step takes the token of the last one
             slots.append(submit([-1], len(tokens) + i - 1, seeds[i]))
         for slot in slots:
             guesses += model.wait(slot, 1)[0]
+        if count > GUESSES:
+            likely = math.prod(self._best(slot) for slot in slots)
+            while likely > SURE and len(guesses) < count:
+                i = len(guesses)
+                slot = submit([guesses[-1]], len(tokens) + i - 1, seeds[i])
+                guesses += model.wait(slot, 1)[0]
+                if len(guesses) < count:
+                    likely *= self._best(slot)
         self.request, self.known = request, len(tokens)
         self.fed = tokens + guesses[:-1]
         return guesses
@@ -108,15 +124,17 @@ class Repeats:
 
 
 class Guesser:
-    def __init__(self, draft: Draft | None = None):
+    def __init__(self, draft: Draft | None = None, exact: bool = False):
+        """exact keeps to as many guesses as do not change how the large models round."""
         self.draft = draft
+        self.most = GUESSES if exact else MOST_GUESSES
         self.repeats = Repeats()
 
     def guess(self, request, seeds: list[int], most: int) -> list[int]:
         """Up to this many tokens that may come next. seeds has at least as many."""
         if most < 1:
             return []
-        count = min(most, GUESSES)
+        count = min(most, self.most)
         found = self.repeats.guess(request, count)
         if found or not self.draft:
             return found
