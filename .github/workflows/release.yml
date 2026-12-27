@@ -1,0 +1,50 @@
+name: release
+# Pull requests only build the wheel. Publishing a GitHub release also uploads it to PyPI.
+on:
+  pull_request:
+  release:
+    types: [published]
+permissions:
+  contents: read
+jobs:
+  wheel:
+    runs-on: macos-26 # its SDK has the Metal features of macOS 26.4
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+      - run: pip install build twine
+      # No source package: without one, pip refuses other systems with a clear message.
+      - run: python -m build --wheel
+      - run: twine check --strict dist/*
+      - name: Check that the tag is the version
+        if: github.event_name == 'release'
+        run: test -f "dist/ulmium-${GITHUB_REF_NAME#v}-py3-none-macosx_14_0_arm64.whl"
+      - name: Install the wheel and load the engine
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -m venv clean
+          clean/bin/pip install "$GITHUB_WORKSPACE"/dist/*.whl
+          clean/bin/ulmium --help
+          clean/bin/python -c "from ulmium import engine, gpu; engine._library(); gpu._library()"
+          unzip -l "$GITHUB_WORKSPACE"/dist/*.whl
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheel
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'release'
+    needs: wheel
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write # PyPI trusts this workflow, so there is no token to store
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheel
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

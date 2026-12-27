@@ -7,8 +7,8 @@ do on servers. It has an OpenAI-compatible server and a Python API. Everything f
 matrix kernels to the scheduler is written for Apple GPUs, without MLX, PyTorch or llama.cpp.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/total-4b-dark.svg">
-  <img alt="Seconds to finish 1, 8 and 16 requests with Qwen3-4B. Ulmium: 2.39, 5.33, 8.65. mlx-lm: 2.56, 7.13, 12.38. llama.cpp: 3.05, 9.16, 17.69." src="docs/charts/total-4b-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/total-4b-dark.svg">
+  <img alt="Seconds to finish 1, 8 and 16 requests with Qwen3-4B. Ulmium: 2.39, 5.33, 8.65. mlx-lm: 2.56, 7.13, 12.38. llama.cpp: 3.05, 9.16, 17.69." src="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/total-4b-light.svg">
 </picture>
 
 ## Why Ulmium
@@ -26,29 +26,29 @@ matrix kernels to the scheduler is written for Apple GPUs, without MLX, PyTorch 
 ### Against vLLM, as a server
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/first-token-4b-dark.svg">
-  <img alt="Average seconds to the first token with 1, 8 and 16 requests to Qwen3-4B. Ulmium: 0.28, 1.39, 2.61. vLLM: 0.48, 3.20, 6.00." src="docs/charts/first-token-4b-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/first-token-4b-dark.svg">
+  <img alt="Average seconds to the first token with 1, 8 and 16 requests to Qwen3-4B. Ulmium: 0.28, 1.39, 2.61. vLLM: 0.48, 3.20, 6.00." src="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/first-token-4b-light.svg">
 </picture>
 
 ### Generating text
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/generation-4b-dark.svg">
-  <img alt="Tokens per second with 1, 8 and 16 requests to Qwen3-4B. Ulmium: 63.2, 455, 803. mlx-lm: 62.7, 385, 635. llama.cpp: 55.9, 321, 392." src="docs/charts/generation-4b-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/generation-4b-dark.svg">
+  <img alt="Tokens per second with 1, 8 and 16 requests to Qwen3-4B. Ulmium: 63.2, 455, 803. mlx-lm: 62.7, 385, 635. llama.cpp: 55.9, 321, 392." src="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/generation-4b-light.svg">
 </picture>
 
 ### Larger models
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/larger-models-dark.svg">
-  <img alt="Seconds to finish 16 requests of 1,024 prompt tokens. Qwen3-30B-A3B: Ulmium 12.0, mlx-lm 19.9, llama.cpp 22.7. Qwen3.6-35B-A3B: 13.2, 17.7, 24.1. Gemma 4 26B-A4B: 14.0, 20.6, 25.4. Qwen3.8-27B: 47.3, 69.2, 99.4." src="docs/charts/larger-models-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/larger-models-dark.svg">
+  <img alt="Seconds to finish 16 requests of 1,024 prompt tokens. Qwen3-30B-A3B: Ulmium 12.0, mlx-lm 19.9, llama.cpp 22.7. Qwen3.6-35B-A3B: 13.2, 17.7, 24.1. Gemma 4 26B-A4B: 14.0, 20.6, 25.4. Qwen3.8-27B: 47.3, 69.2, 99.4." src="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/larger-models-light.svg">
 </picture>
 
 ### Images and videos
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/charts/images-and-videos-dark.svg">
-  <img alt="Seconds to make an image of 1024 x 1024 or 4 seconds of video with sound. FLUX.2 klein 4B: Ulmium 6.6, MLX 10.7. Z-Image-Turbo: 22.5, 29.4. LTX-2.3: 51.1, 83.4." src="docs/charts/images-and-videos-light.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/images-and-videos-dark.svg">
+  <img alt="Seconds to make an image of 1024 x 1024 or 4 seconds of video with sound. FLUX.2 klein 4B: Ulmium 6.6, MLX 10.7. Z-Image-Turbo: 22.5, 29.4. LTX-2.3: 51.1, 83.4." src="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/images-and-videos-light.svg">
 </picture>
 
 ### How we measured
@@ -75,18 +75,22 @@ Ulmium is not ahead everywhere:
   of a Mac with 32 GB.
 - With a single request to Gemma 3 12B, mlx-lm needs less memory: 8.1 GB against 9.2.
 
-[docs/benchmarks.md](docs/benchmarks.md) has every table, version, setting and command, and a
-comparison of embedding speed with llama.cpp and text-embeddings-inference.
+[docs/benchmarks.md](https://github.com/Ulmium/ulmium/blob/main/docs/benchmarks.md) has every
+table, version, setting and command, and a comparison of embedding speed with llama.cpp and
+text-embeddings-inference.
 
 ## Install
 
-You need a Mac with Apple silicon, Python 3.11 or later, and the Xcode Command Line Tools
-(`xcode-select --install`). Full Xcode is not needed.
+You need a Mac with Apple silicon, macOS 14 or later, and Python 3.11 or later.
 
 ```sh
 python3 -m venv .venv && source .venv/bin/activate
-pip install git+https://github.com/Ulmium/ulmium
+pip install ulmium
 ```
+
+The package has the engine ready to run, so you need no compiler. To install the newest code from
+GitHub instead, get the Xcode Command Line Tools (`xcode-select --install`) and run
+`pip install git+https://github.com/Ulmium/ulmium`.
 
 The fastest kernels use the neural accelerators in the GPU, which came with the M5, and need
 macOS 26.4 or later. Other Macs use a second set of kernels. We have tested those only on an M6
@@ -224,6 +228,8 @@ Ulmium is at version 0.1 and changes quickly. These are missing:
 
 ## Develop
 
+This needs the Xcode Command Line Tools, but not full Xcode.
+
 ```sh
 git clone https://github.com/Ulmium/ulmium && cd ulmium
 python3 -m venv .venv && source .venv/bin/activate
@@ -241,4 +247,4 @@ The name stands for Unified-memory Language Model Inference Using Metal.
 
 ## License
 
-[Apache 2.0](LICENSE)
+[Apache 2.0](https://github.com/Ulmium/ulmium/blob/main/LICENSE)
