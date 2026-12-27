@@ -1,11 +1,11 @@
 # Benchmarks
 
-Measured from 25 to 27 December 2026 on one machine: a Mac with an Apple M6 (12 GPU cores), 32 GB
+Measured from 25 to 28 December 2026 on one machine: a Mac with an Apple M6 (12 GPU cores), 32 GB
 of memory and macOS 27.3. It was on AC power with low power mode off.
 
 | Engine | Version |
 |---|---|
-| Ulmium | commit `e0bce11` for text with Qwen3-0.6B and 4B, `11fa6ff` for Gemma 4, Qwen3-30B-A3B, Qwen3.6 and Qwen3.8, `e724a9e` for Gemma 3, `90d1c22` for a draft model, `5629370` for more guesses |
+| Ulmium | commit `e0bce11` for text with Qwen3-0.6B and 4B, `11fa6ff` for Gemma 4, Qwen3-30B-A3B, Qwen3.6 and Qwen3.8, `e724a9e` for Gemma 3, `30d2015` for a draft model and a trained guesser, `5629370` for more guesses |
 | mlx-lm | 0.32.2, with MLX 0.33.0 |
 | vLLM | 0.35.0, with vllm-metal 0.35.0 and MLX 0.32.5 |
 | llama.cpp | b13712, the official macOS arm64 release |
@@ -191,16 +191,17 @@ runs. In one run each, mlx-lm took 39.2 in its best mode, and llama.cpp 53.0.
 
 ## With a draft model
 
-With `--draft`, a small model guesses the next 3 tokens of a single answer, and the large one
-checks them in one step. Here Qwen3-0.6B guesses for Qwen3-14B and 32B. The numbers are tokens
+With `--draft`, a small model guesses the next tokens of a single answer, up to 4, and the large
+one checks them in one step. Here Qwen3-0.6B guesses for Qwen3-14B and 32B. The numbers are tokens
 per second after the first one, over 13 prompts one after the other, with answers of up to 256
-tokens at temperature 0 and thinking off. Two runs each, on AC power, with 8-bit prompts in both
-engines. The two runs were at most 2% apart.
+tokens at temperature 0 and thinking off. All runs were on AC power, with 8-bit prompts in both
+engines. Ulmium ran at commit `30d2015`, three times with 14B and twice with 32B, once each without
+the draft model. The mlx-lm numbers come from an earlier session, two runs each.
 
 | Engine | 14B | 32B |
 |---|---|---|
-| Ulmium | 18.3 | 8.1 |
-| Ulmium, with the draft model | **38.6** | **17.6** |
+| Ulmium | 18.5 | 8.2 |
+| Ulmium, with the draft model | **40.0** | **18.1** |
 | mlx-lm | 18.1 | 8.0 |
 | mlx-lm, with the draft model, 2 tokens | 32.8 | not run |
 | mlx-lm, with the draft model, 3 tokens | 32.6 | 15.0 |
@@ -213,31 +214,32 @@ best:
 
 | Text | 14B | 32B |
 |---|---|---|
-| Writing code | 18.5 / **42.8** / 38.7 | 8.1 / **19.9** / 19.1 |
-| Explanation | 18.4 / **35.6** / 32.6 | 8.2 / **15.5** / 12.2 |
-| Story | 18.4 / **29.6** / 25.7 | 8.2 / **12.4** / 9.9 |
-| List | 18.3 / **32.4** / 25.6 | 8.1 / **14.1** / 12.2 |
-| Translation | 17.9 / **38.9** / 30.0 | 7.9 / **20.1** / 18.4 |
-| Maths | 18.4 / 44.9 / **57.2** | 8.1 / 23.0 / **31.3** |
-| Changing given code | 18.0 / 54.4 / **63.9** | 8.0 / 24.9 / **33.7** |
-| Summary | 18.0 / 35.5 / **35.9** | 7.9 / **16.9** / 16.7 |
+| Writing code | 18.6 / **43.9** / 38.7 | 8.2 / **19.6** / 19.1 |
+| Explanation | 18.7 / **35.7** / 32.6 | 8.2 / **14.9** / 12.2 |
+| Story | 18.6 / **31.3** / 25.7 | 8.2 / **12.2** / 9.9 |
+| List | 18.5 / **31.6** / 25.6 | 8.2 / **14.3** / 12.2 |
+| Translation | 18.2 / **36.4** / 30.0 | 8.0 / **19.8** / 18.4 |
+| Maths | 18.5 / 48.8 / **57.2** | 8.2 / 25.5 / **31.3** |
+| Changing given code | 18.2 / **66.7** / 63.9 | 8.1 / 29.4 / **33.7** |
+| Summary | 18.1 / 35.8 / **35.9** | 8.0 / **18.3** / 16.7 |
 
 - **Where mlx-lm is faster.** Where nearly all guesses are right, more of them at a time are
-  better. Ulmium stops at 3 by default, because its steps of more than 4 tokens round
-  differently, which can change an answer.
+  better. Ulmium stops at 4 by default, because its steps of more than 6 tokens round
+  differently, which can change an answer, and those of 6 take the large models longer.
 - **Same answers.** All 13 answers of both models were the same with and without the draft model.
   In mlx-lm at its best setting, 5 of 13 were.
 - **Several requests.** Ulmium guesses only while one request runs. Eight requests with 128 + 128
   tokens to Qwen3-14B took as long with the draft model loaded as without.
-- **Memory.** The draft model added about 1 GB with 14B and 0.6 GB with 32B in these runs, which
+- **Memory.** The draft model added about 1 GB with 14B and 0.6 GB with 32B in earlier runs, which
   had room for 2,048 tokens per request. By default there is room for 8,192. With 32B and the
   draft model, a Mac with 32 GB lowers that to 7,680, and Ulmium says so when it starts.
 
 ### More guesses at a time
 
-With `--guesses 7`, the draft model goes on after 3 tokens while it is sure of its guesses, up to
-7, and up to 7 tokens are guessed where the text repeats itself. Two runs each with commit
-`5629370`, in turns with 3 guesses. mlx-lm's numbers are those from above, at its best setting.
+With `--guesses 7`, the draft model goes on while it is sure of its guesses, up to 7, and up to 7
+tokens are guessed where the text repeats itself. Two runs each with commit `5629370`, in turns
+with 3 guesses, which was the default then. With `30d2015`, 7 guesses gave 42.4 and 42.1 over all
+prompts on 14B, against 40.0 with 4. mlx-lm's numbers are those from above, at its best setting.
 
 | Text | 14B: 3 guesses / 7 / mlx-lm | 32B: 3 guesses / 7 / mlx-lm |
 |---|---|---|
@@ -256,6 +258,47 @@ the same as without a draft model. Where they first differed, the two best token
 nearly tied, at most 0.25 apart in the logits. We read all nine changed answers of 14B and found
 no wrong code or maths, but two small slips of fact in the explanations. That is too little text
 to say whether the quality differs.
+
+## With a trained guesser
+
+`--draft` also takes a DFlash 2 guesser, which was trained for one large model and reads what that
+model makes of the text. Here `incoai/Qwen3.8-27B-DFlash2` guesses 4 tokens at a time for
+Qwen3.8-27B, with the same 13 prompts as above, at temperature 0 and on AC power. The other tools
+used the same files. "Same answers" compares each tool with its own answers without guessing.
+
+| Engine | Tokens per second | Same answers |
+|---|---|---|
+| Ulmium | 9.7 | |
+| Ulmium, 4 guesses (default) | 24.6 | **13 of 13** |
+| mlx-lm | 9.8 | |
+| dflash, 3 guesses | 19.4 | 5 of 13 |
+| dflash, 7 guesses (default) | 24.0 | 6 of 13 |
+| mlx-dspark, 3 guesses | 21.5 | 7 of 13 |
+| mlx-dspark, 7 guesses (default) | **27.4** | 8 of 13 |
+
+Two runs each. Ulmium and mlx-dspark's default ran in turns at commit `30d2015`, the other rows
+earlier the same night. Over that night, Ulmium with 4 guesses gave 24.5 to 26.1, and mlx-dspark's
+default 26.5 to 27.8. This is Ulmium without the guesser, with it, and mlx-dspark at its default:
+
+| Text | Tokens per second |
+|---|---|
+| Writing code | 9.7 / 29.7 / **31.7** |
+| Explanation | 9.8 / 24.2 / **25.3** |
+| Story | 9.7 / **18.5** / 16.8 |
+| List | 9.7 / 18.2 / **20.1** |
+| Translation | 9.4 / **19.7** / 19.2 |
+| Maths | 9.7 / 31.2 / **43.0** |
+| Changing given code | 9.6 / 34.0 / **54.1** |
+| Summary | 9.6 / 25.4 / **26.2** |
+
+- **Changed answers.** Where the other tools' answers first differed, the two words were nearly
+  tied, so this is rounding and not a fault. Ulmium's steps of up to 6 tokens round exactly like
+  single ones.
+- **More guesses.** With 5, Ulmium gave 24.5 and 24.6, and 25.7 and 26.1 with 4 in the same
+  session. A step of 6 tokens takes 126 ms on the GPU, one of 5 takes 107, and one of 1 takes 103.
+- **Memory.** At its peak, Ulmium took 21.5 GB with the guesser and 20.9 without, with room for
+  2,048 tokens per request. mlx-dspark took 24.8 GB, and dflash 21.0.
+- **Versions.** mlx-dspark 0.21.4 and dflash 0.1.1, called from Python with MLX 0.32.5.
 
 ## Images and videos
 
