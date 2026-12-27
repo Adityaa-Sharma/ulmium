@@ -202,12 +202,14 @@ engines. The two runs were at most 2% apart.
 | Ulmium | 18.3 | 8.1 |
 | Ulmium, with the draft model | **38.6** | **17.6** |
 | mlx-lm | 18.1 | 8.0 |
-| mlx-lm, with the draft model, 2 tokens (its default) | 32.9 | not run |
-| mlx-lm, with the draft model, 3 tokens | 32.7 | 15.1 |
+| mlx-lm, with the draft model, 2 tokens | 32.8 | not run |
+| mlx-lm, with the draft model, 3 tokens | 32.6 | 15.0 |
 | mlx-lm, with the draft model, at its best | 36.4 (6 tokens) | 16.6 (7 tokens) |
 
-We tried mlx-lm with 2 to 8 tokens on 14B and 3 to 9 on 32B. How much a draft model helps depends
-on the text. This is Ulmium without it, Ulmium with it, and mlx-lm with it at its best:
+We tried mlx-lm with 2 to 8 tokens on 14B and 3 to 9 on 32B, the settings missing here once or
+twice. Its command line uses 3 by default, and its Python function 2. How much a draft model
+helps depends on the text. This is Ulmium without it, Ulmium with it, and mlx-lm with it at its
+best:
 
 | Text | 14B | 32B |
 |---|---|---|
@@ -217,7 +219,7 @@ on the text. This is Ulmium without it, Ulmium with it, and mlx-lm with it at it
 | List | 18.3 / **32.4** / 25.6 | 8.1 / **14.1** / 12.2 |
 | Translation | 17.9 / **38.9** / 30.0 | 7.9 / **20.1** / 18.4 |
 | Maths | 18.4 / 44.9 / **57.2** | 8.1 / 23.0 / **31.3** |
-| Changing given code | 18.0 / 54.3 / **63.9** | 8.0 / 24.9 / **33.7** |
+| Changing given code | 18.0 / 54.4 / **63.9** | 8.0 / 24.9 / **33.7** |
 | Summary | 18.0 / 35.5 / **35.9** | 7.9 / **16.9** / 16.7 |
 
 - **Where mlx-lm is faster.** Where nearly all guesses are right, more of them at a time are
@@ -228,8 +230,8 @@ on the text. This is Ulmium without it, Ulmium with it, and mlx-lm with it at it
 - **Several requests.** Ulmium guesses only while one request runs. Eight requests with 128 + 128
   tokens to Qwen3-14B took as long with the draft model loaded as without.
 - **Memory.** The draft model added about 1 GB with 14B and 0.6 GB with 32B in these runs, which
-  had room for 2,048 tokens per request. With the default of 8,192 tokens, a Mac with 32 GB has to
-  lower that a little for 32B, and Ulmium says so when it starts.
+  had room for 2,048 tokens per request. By default there is room for 8,192. With 32B and the
+  draft model, a Mac with 32 GB lowers that to 7,680, and Ulmium says so when it starts.
 
 ## Images and videos
 
