@@ -221,18 +221,26 @@ def state_bytes(c: Config, layers: int) -> int:
 
 
 def plan_memory(
-    room: int, tables: int, block: int, context: int, seqs: int, kv: int | None, state: int = 0
+    room: int,
+    tables: int,
+    block: int,
+    context: int,
+    seqs: int,
+    kv: int | None,
+    state: int = 0,
+    least: int | None = None,
 ):
     """Splits what the weights leave free between the KV cache, the 8-bit tables and the
     states of linear attention.
 
     room, tables, block (one KV block), kv (the size asked for) and state (of one sequence)
-    are in bytes. Returns the KV blocks, the context they leave, whether the tables fit, and
+    are in bytes. The tables may take context until only least is left, which is normally all
+    of it. Returns the KV blocks, the context they leave, whether the tables fit, and
     the number of states.
     """
     most = math.ceil(context / BLOCK_TOKENS)
     room -= state  # nothing runs without one
-    needed = block * most if kv is None else kv
+    needed = block * math.ceil((least or context) / BLOCK_TOKENS) if kv is None else kv
     # A whole context is worth more than faster prompts.
     int8 = tables <= room - needed
     free = room - tables if int8 else room
@@ -463,8 +471,10 @@ class Model:
         room = budget * 9 // 10 - reserved - weights - scratch_bytes(c)
         kv = None if kv_gb is None else int(kv_gb * GB)
         state = state_bytes(c, linear_layers) if linear_layers else 0
+        # Next to another model, a little less context is better than losing the 8-bit prompts.
+        least = asked * 3 // 4 if reserved else asked
         c.blocks, self.max_context, fits, states = plan_memory(
-            room, tables, block_bytes, asked, max_seqs, kv, state
+            room, tables, block_bytes, asked, max_seqs, kv, state, least
         )
         c.states = states if state else 0
         # The KV cache starts small, and the scheduler lets it grow. It is usually this large

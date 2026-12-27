@@ -570,6 +570,11 @@ def test_memory_plan():
     assert plan(300, 100, 3200, 4, 200) == (200, 3200, True, 1)
     assert plan(250, 100, 3200, 4, 200) == (200, 3200, False, 1)
 
+    # The tables may take a part of the context.
+    assert plan_memory(180 * mb, 100 * mb, mb, 3200, 4, None, least=2400) == (80, 2560, True, 1)
+    assert plan_memory(170 * mb, 100 * mb, mb, 3200, 4, None, least=2400) == (170, 3200, False, 1)
+    assert plan_memory(250 * mb, 100 * mb, mb, 3200, 4, None, least=2400) == (150, 3200, True, 1)
+
     # Every request needs a state, and more of them share what one context leaves.
     assert plan(1000, 100, 3200, 4, state=50) == (400, 3200, True, 8)
     assert plan(3000, 100, 3200, 4, state=50) == (400, 3200, True, 8)
