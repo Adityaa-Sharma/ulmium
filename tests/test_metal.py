@@ -1105,7 +1105,9 @@ def test_guesses_change_nothing(loaded, tmp_path, path, temperature):
 
     try:
         want = run(None)[0]
-        got, scheduler = run(Draft(draft))
+        guesser = Guesser(Draft(draft))
+        guesser.repeats.guess = lambda *_: []
+        got, scheduler = run(guesser)
         assert got == want and scheduler.accepted > 0.8 * scheduler.guessed > 0
         got, scheduler = run(Guesser(Draft(draft), 7))
         assert got == want and scheduler.accepted > 0
