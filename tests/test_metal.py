@@ -1091,6 +1091,8 @@ def test_guesses_change_nothing(loaded, tmp_path, path, temperature):
     """The draft is the same model, so nearly all of its guesses are right. Those from the text
     are mostly wrong here."""
     _, model = loaded
+    if model.config.states:
+        pytest.skip("test_guesses_change_no_state does this without a draft model")
     draft = Model(tmp_path, max_context=256, max_seqs=1, max_tokens=128, **path)
     prompts = [np.random.default_rng(4).integers(0, VOCAB, n).tolist() for n in (5, 100)]
 
@@ -1113,6 +1115,41 @@ def test_guesses_change_nothing(loaded, tmp_path, path, temperature):
         assert got == want and scheduler.accepted > 0
     finally:
         draft.close()
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+@pytest.mark.parametrize("case", HYBRIDS)
+def test_guesses_change_no_state(tmp_path, path, case, temperature):
+    """Every third guess is wrong."""
+    make(tmp_path, case)
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05, **path)
+    prompts = [np.random.default_rng(4).integers(0, VOCAB, n).tolist() for n in (5, 100)]
+
+    class Known:
+        ahead, made = 0, 0
+
+        def guess(self, request, seeds, most):
+            answer = next(w for p, w in zip(prompts, want) if p == request.prompt)
+            at = len(request.output)
+            guesses = answer[at : at + min(most, 3)]
+            for i in range(len(guesses)):
+                self.made += 1
+                guesses[i] = (guesses[i] + (self.made % 3 == 0)) % VOCAB
+            return guesses
+
+    def run(guesser):
+        scheduler = Scheduler(model, guesser=guesser)
+        requests = [Request(p, 60, temperature=temperature, seed=7) for p in prompts]
+        for r in requests:
+            scheduler.add(r)
+            while scheduler.busy:
+                scheduler.step()
+        return [r.output for r in requests], scheduler
+
+    want = run(None)[0]
+    got, scheduler = run(Known())
+    assert got == want and 0.3 * scheduler.guessed < scheduler.accepted < scheduler.guessed
+    model.close()
 
 
 def test_gpu_sampling_follows_the_softmax(loaded):
@@ -1268,7 +1305,7 @@ def test_states_take_back_guesses(tmp_path, path, case, seed):
     With up to 4 tokens in a step, all numbers are the same as with single tokens.
     """
     checkpoint = make(tmp_path, case)
-    model = Model(tmp_path, max_context=256, max_seqs=2, max_tokens=128, kv_gb=0.05, **path)
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05, **path)
     rng = np.random.default_rng(seed)
     tokens = rng.integers(0, VOCAB, 70)
     start, most = int(rng.integers(1, 9)), 4 if seed < 3 else FEW
