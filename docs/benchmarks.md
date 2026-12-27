@@ -1,11 +1,11 @@
 # Benchmarks
 
-Measured on 25 and 26 December 2026 on one machine: a Mac with an Apple M6 (12 GPU cores), 32 GB
+Measured from 25 to 27 December 2026 on one machine: a Mac with an Apple M6 (12 GPU cores), 32 GB
 of memory and macOS 27.3. It was on AC power with low power mode off.
 
 | Engine | Version |
 |---|---|
-| Ulmium | commit `e0bce11` for text with Qwen3-0.6B and 4B, `11fa6ff` for Gemma 4, Qwen3-30B-A3B, Qwen3.6 and Qwen3.8 |
+| Ulmium | commit `e0bce11` for text with Qwen3-0.6B and 4B, `11fa6ff` for Gemma 4, Qwen3-30B-A3B, Qwen3.6 and Qwen3.8, `e724a9e` for Gemma 3 |
 | mlx-lm | 0.32.2, with MLX 0.33.0 |
 | vLLM | 0.35.0, with vllm-metal 0.35.0 and MLX 0.32.5 |
 | llama.cpp | b13712, the official macOS arm64 release |
@@ -148,17 +148,45 @@ The first three models in tokens per second, as prompt reading / generation:
 - **Prompts.** All but Qwen3.8-27B are mixtures of experts. The text of a prompt decides how
   many different experts a step needs, and each engine's own benchmark makes its prompts. That
   makes this comparison less exact than the others.
-- **Memory.** Ulmium reserves its KV cache when it starts, so it takes the same amount for one
-  request as for many: 17.2 GB for Qwen3-30B-A3B, 20.6 for Gemma 4, 22.7 for Qwen3.8-27B and 24.1
-  for Qwen3.6-35B-A3B. For the last three, mlx-lm took 15.4 to 27.1 GB, depending on the row.
-  These three are close to the limit of 32 GB. macOS swapped 0.5 to 1.6 GB in five of Ulmium's 15
-  runs of Qwen3.6-35B-A3B, which slowed one of them by 9%, and up to 1.2 GB in one row of Gemma 4
-  while mlx-lm ran.
+- **Memory.** In these runs, Ulmium still reserved its whole KV cache when it started. Since commit
+  `d9691d0` the cache grows when requests need it. Measured again with `e724a9e`, one request with
+  128 tokens and 16 with 1024 took at most 16.8 and 19.1 GB for Gemma 4 (two runs each), 20.6 and
+  21.7 for Qwen3.8-27B, and 23.4 and 23.5 for Qwen3.6-35B-A3B (one run each). mlx-lm took 15.4 to
+  27.1 GB for these models, depending on the row. They are close to the limit of 32 GB. In the runs
+  of the table, macOS swapped 0.5 to 1.6 GB in five of Ulmium's 15 runs of Qwen3.6-35B-A3B, which
+  slowed one of them by 9%, and up to 1.2 GB in one row of Gemma 4 while mlx-lm ran. In the new
+  runs it swapped 1.8 GB in one of Qwen3.6-35B-A3B.
 - **Quality.** Perplexity on 8,176 tokens of English text, Ulmium against MLX: 4.896 and 4.895
   for Qwen3-30B-A3B, 3.135 and 3.141 for Qwen3.6-35B-A3B, 3.626 and 3.622 for Qwen3.8-27B. For
   Gemma 4 on text in its chat format it was 7.29 and 7.33.
 
-With Qwen3-14B and 16 requests of 1024 prompt tokens, Ulmium took 25.6 and 25.4 seconds in two
+### Gemma 3 12B
+
+Measured on 27 December 2026 with `mlx-community/gemma-3-12b-it-4bit`. Each number is the mean of
+two runs of either engine. mlx-lm is shown with 8-bit prompts, its faster mode in every row. We
+have not run llama.cpp with this model.
+
+| Requests | Prompt | Total, s: Ulmium | mlx-lm | Prompt / generation, tok/s: Ulmium | mlx-lm | Peak memory, GB: Ulmium | mlx-lm |
+|---|---|---|---|---|---|---|---|
+| 1 | 128 | **5.92** | 6.20 | 1180 / 21.9 | 608 / 21.4 | 9.2 | **8.1** |
+| 1 | 1024 | **6.99** | 7.37 | 1217 / 20.7 | 929 / 20.5 | 9.2 | **8.8** |
+| 8 | 128 | **7.49** | 8.66 | 1278 / 152 | 1009 / 134 | 10.0 | 10.0 |
+| 8 | 1024 | **15.71** | 20.21 | 1167 / 110 | 796 / 103 | **12.1** | 16.3 |
+| 16 | 128 | **9.09** | 10.64 | 1189 / 271 | 1001 / 238 | **10.1** | 13.9 |
+| 16 | 1024 | **25.73** | 35.00 | 1125 / 160 | 767 / 150 | **15.7** | 26.2 |
+
+- **Close calls.** With one request, generation is only 1 to 2% faster, which is a tie. The lower
+  totals there come from reading the prompt faster.
+- **Not the same hour.** mlx-lm ran early in the morning, when nobody used the Mac. Ulmium ran
+  around noon, when the Mac was also used for other things, which probably slowed it down a little.
+- **Quality.** On nine texts of 3,072 tokens, perplexity was compared with mlx-lm running the
+  same 4-bit weights in 32-bit floats. Ulmium was off by -0.10% with its 8-bit prompts and by
+  0.00% without them, and mlx-lm by +0.12% without 8-bit prompts. The standard errors are 0.03
+  to 0.08%.
+
+### Qwen3-14B
+
+With 16 requests of 1024 prompt tokens, Ulmium took 25.6 and 25.4 seconds in two
 runs. In one run each, mlx-lm took 39.2 in its best mode, and llama.cpp 53.0.
 
 ## Images and videos
@@ -287,6 +315,8 @@ separate sweep, on texts that were not used for the results.
   `Qwen3.6-35B-A3B-4bit` and `Qwen3.8-27B-4bit`. llama.cpp used Q4_0 files of Gemma 4 and
   Qwen3.8-27B, and `UD-Q4_K_S` for Qwen3.6-35B-A3B, which has no Q4_0. The Qwen files are from
   `unsloth`. The 4-bit formats differ, so llama.cpp doesn't run identical weights.
+  With all of the larger models, Gemma 3 included, Ulmium ran with `--max-seqs 16
+  --max-context 2048`.
 - **vLLM.** `--max-num-batched-tokens 1024` gave the best total time of 1024, 2048 and 4096
   with the 4B model and 8 prompts of 1500 tokens. `VLLM_METAL_COMPILED_MLP=1` made no
   difference, so it stayed off. Each number is the median of four runs with several requests, or six with

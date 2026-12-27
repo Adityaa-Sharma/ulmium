@@ -71,8 +71,9 @@ Ulmium is not ahead everywhere:
 - With images of 512 x 512, Z-Image-Turbo is only 8% faster than with MLX.
 - With a single request to Qwen3-4B, generation is a tie with mlx-lm and vLLM, and with a single
   request to Qwen3.8-27B it is a tie with mlx-lm. All of them mostly wait for memory.
-- The larger models took 17 to 24 GB of memory in Ulmium. From about 21 GB on, that is close to
-  the limit of a Mac with 32 GB. It reserves memory for many requests even when there is only one.
+- Qwen3.6-35B-A3B and Qwen3.8-27B take 21 to 24 GB of memory in Ulmium, which is close to the limit
+  of a Mac with 32 GB.
+- With a single request to Gemma 3 12B, mlx-lm needs less memory: 8.1 GB against 9.2.
 
 [docs/benchmarks.md](docs/benchmarks.md) has every table, version, setting and command, and a
 comparison of embedding speed with llama.cpp and text-embeddings-inference.
