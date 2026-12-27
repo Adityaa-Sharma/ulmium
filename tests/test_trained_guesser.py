@@ -2,12 +2,15 @@
 
 import json
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
 
+import ulmium
 from test_metal import DIM, VOCAB, Checkpoint, Hybrid, bfloat, close, from_bfloat, norm, table
 from ulmium.engine import BEST, EngineError, Model
+from ulmium.gpu import Gpu, Program
 from ulmium.guess import Guesser, Trained, noise
 from ulmium.scheduler import Request, Scheduler
 
@@ -281,3 +284,37 @@ def test_a_guesser_for_another_model_is_refused(tmp_path):
         Small(tmp_path / name, **{name: value})
         with pytest.raises(EngineError, match="guesser"):
             Model(tmp_path, guesser=tmp_path / name, max_context=256, kv_gb=0.05)
+
+
+def test_halves_round_to_even():
+    """Weights exactly between two of the 16 levels must not depend on how a GPU divides."""
+    source = (Path(ulmium.__file__).parent / "kernels.metal").read_text()
+    kernel = source[source.index("kernel void quantize(") :]
+    kernel = kernel[: kernel.index("\n}\n") + 3]
+    start = """
+        using namespace metal;
+        #define T bfloat
+        #define BITS 4
+        #define GROUP 64
+        constant int IN [[function_constant(0)]];
+        constant int OUT [[function_constant(1)]];
+    """
+    gpu = Gpu()
+    if not gpu.has_accelerators:
+        pytest.skip("Gpu.compile needs neural accelerators")
+    pipeline = gpu.pipeline(gpu.compile(start + kernel), "quantize", 64, 128)
+    # Every group has a scale that bfloat holds exactly, and all levels and halves of it.
+    scale = (np.arange(3, 18, 2) * 2.0 ** np.arange(-14, 2)[:, None]).reshape(-1, 1)
+    half_steps = np.resize(np.r_[0:31], 64)
+    raw = bfloat((half_steps / 2 - 8) * scale)
+    assert np.array_equal(from_bfloat(raw), (half_steps / 2 - 8) * scale)
+    rows, sizes = len(raw), (len(raw) * 32, len(raw) * 2, len(raw) * 2)
+    made = [gpu.memory(size) for size in sizes]
+    program = Program()
+    program.add(pipeline, [gpu.put(raw), *made], [], (1, rows), 1)
+    gpu.run(program)
+    assert np.array_equal(from_bfloat(made[1].array(np.uint16)), scale[:, 0])
+    assert np.array_equal(from_bfloat(made[2].array(np.uint16)), -8 * scale[:, 0])
+    packed = made[0].array(np.uint8, rows, 32)
+    levels = np.stack([packed & 15, packed >> 4], -1).reshape(rows, 64)
+    assert np.array_equal(levels, np.tile(np.rint(half_steps / 2), (rows, 1)))
