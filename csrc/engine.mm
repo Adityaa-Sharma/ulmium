@@ -122,7 +122,7 @@ struct Slot {
 
 // From this many tokens, tiles beat matrix-vector products: kTensorThreshold for
 // qmm_tensor, kDirectThreshold for qmm_direct, kMatrixThreshold without accelerators.
-constexpr int kTensorThreshold = 5, kDirectThreshold = 4, kMatrixThreshold = 21;
+constexpr int kTensorThreshold = 5, kDirectThreshold = 5, kMatrixThreshold = 21;
 // Narrower models than this use qmm_direct for steps of up to kDirectTokens tokens. On an
 // M6 it is 3 to 4% faster per step at a width of 1024, but up to 4% slower at 2560.
 constexpr int kDirectWidth = 2048, kDirectTokens = 16;

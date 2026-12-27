@@ -1117,6 +1117,47 @@ def test_guesses_change_nothing(loaded, tmp_path, path, temperature):
         draft.close()
 
 
+@pytest.mark.parametrize(
+    "case",
+    ["qwen3-4bit", "qwen3-8bit", "llama-4bit-f16", "qwen3-wide", "hybrid", "hybrid-24-heads"],
+)
+def test_small_steps_round_the_same(tmp_path, path, case):
+    """Up to 4 tokens in a step give the same numbers as one at a time, be they of one sequence
+    or of several. Else guesses could change an answer."""
+    make(tmp_path, case)
+    model = Model(tmp_path, max_context=128, max_seqs=8, max_tokens=128, kv_gb=0.05, **path)
+    tokens = np.random.default_rng(5).integers(0, VOCAB, (4, 41))
+
+    def step(owns, size, at):
+        """The next tokens of some sequences, each with a state and blocks of its own."""
+        n = len(owns) * size
+        slot = model.submit(
+            np.concatenate([tokens[own % 4, at : at + size] for own in owns]),
+            np.tile(np.arange(at, at + size), len(owns)),
+            np.repeat(np.arange(len(owns)), size),
+            np.concatenate([table(model, 2 * own, 2 * own + 1) for own in owns]),
+            range(max(0, n - 8), n),
+            [0] * min(n, 8),
+            [0] * min(n, 8),
+            states=[(own, -1, 0, 0) for own in owns] if model.config.states else None,
+        )
+        model.wait(slot, min(n, 8))
+        return [model.logits(slot, row).copy() for row in range(min(n, 8))]
+
+    for size in (1, 2, 3, 4):
+        for own in range(8):
+            step([own], 17, 0)
+        want = [[step([own], 1, at)[0] for at in range(17, 41)] for own in range(4)]
+        for at in range(17, 41 - size + 1, size):  # one sequence
+            for i, got in enumerate(step([4], size, at)):
+                assert np.array_equal(got, want[0][at - 17 + i]), f"{size} tokens, at {at + i}"
+        step([4], 17, 0)
+        for at in range(17, 41):  # several
+            for own, got in enumerate(step(range(4, 4 + size), 1, at)):
+                assert np.array_equal(got, want[own][at - 17]), f"{size} sequences, at {at}"
+    model.close()
+
+
 @pytest.mark.parametrize("temperature", [0.0, 1.0])
 @pytest.mark.parametrize("case", HYBRIDS)
 def test_guesses_change_no_state(tmp_path, path, case, temperature):

@@ -118,10 +118,13 @@ struct Separate {  // scales and biases as in the checkpoint
     return float2(scales[o * (IN / GROUP) + g], biases[o * (IN / GROUP) + g]);
   }
 };
-// Adds one lane's share to acc. w starts at the first of the outputs.
+// Adds one lane's share to acc. w starts at the first of the outputs. Without safe math, the
+// compiler would add in another order for other numbers of tokens and outputs, and what a token
+// gives would depend on the size of its step.
 template <int TOKENS, int OUTS, typename Inputs, typename Scales>
 inline void add_products(device const uchar* w, Scales scales, Inputs inputs, uint lane,
                          thread float (&acc)[TOKENS][OUTS]) {
+#pragma METAL fp math_mode(safe)
   constexpr int QUADS = 16 / BITS;  // a lane reads 8 bytes of weights at a time
   constexpr int PER = QUADS * 4;
   const int row_bytes = IN * BITS / 8;
@@ -170,6 +173,7 @@ kernel void qmv(device const uchar* w [[buffer(0)]],
                 uint2 tg [[threadgroup_position_in_grid]],
                 uint sg [[simdgroup_index_in_threadgroup]],
                 uint lane [[thread_index_in_simdgroup]]) {
+#pragma METAL fp math_mode(safe)
   const int out0 = (tg.x * 2 + sg) * OUTS;
   const ulong first = ulong(out0) * (IN / GROUP);
   float acc[TOKENS][OUTS] = {};
