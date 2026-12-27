@@ -12,9 +12,9 @@ import numpy as np
 from .engine import EngineError, from_bfloat
 
 MATCH = 3  # tokens that must have come before in the same order to guess what follows them
-# Steps of up to 4 tokens take the large models hardly longer than those of 1, and they round
-# the same way, so that guesses do not change the answers. Those of up to 8 take about 10%
-# longer and round differently, so more guesses must be likely to be right.
+# Steps of up to 4 tokens take the large models hardly longer than those of 1, 5 tokens about 5%
+# and 6 about 25% longer. All of them round the same way, so that guesses do not change the
+# answers. Steps of 7 and 8 round differently.
 GUESSES, MOST_GUESSES = 3, 7
 SURE = 0.5  # how likely all guesses so far have to be right for another one
 
@@ -27,6 +27,7 @@ class Draft:
     """
 
     ahead = 0  # it needs no room in the KV cache of the larger model
+    usual = GUESSES
 
     def __init__(self, model):
         self.model = model
@@ -126,6 +127,8 @@ class Trained:
     which of them fit to each other.
     """
 
+    usual = 4  # another guess takes it no longer
+
     def __init__(self, model):
         self.model = model
         self.ahead = model.config.guesser.block
@@ -174,10 +177,10 @@ class Repeats:
 
 
 class Guesser:
-    def __init__(self, draft: Draft | Trained | None = None, most: int = GUESSES):
+    def __init__(self, draft: Draft | Trained | None = None, most: int | None = None):
         """most is the number of guesses at a time, up to MOST_GUESSES."""
         self.draft = draft
-        self.most = most
+        self.most = most or (draft.usual if draft else GUESSES)
         self.ahead = draft.ahead if draft else 0  # tokens that need room in the KV cache
         self.repeats = Repeats()
 
