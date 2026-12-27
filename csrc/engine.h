@@ -16,6 +16,22 @@ typedef struct {
   int32_t rotary;         // head elements that are rotated by position, from the first on
 } ulm_attention;
 
+#define ULM_SOURCES 8
+#define ULM_BEST 16
+
+// A small model that was trained to guess the next tokens of this one, from what some of its
+// layers make of the text (DFlash 2). It shares this one's embedding and output matrix.
+typedef struct {
+  int32_t layers;  // 0 without one
+  ulm_attention attention;
+  int32_t heads, hidden;
+  int32_t block;    // tokens that it works on at the same time, the last known one included
+  int32_t mask;     // the token that stands for one to guess
+  int32_t rank;     // size of the vectors that ulm_guess gives
+  int32_t sources;  // the number of layers it reads
+  int32_t source[ULM_SOURCES];  // which ones, in this order
+} ulm_guesser;
+
 typedef struct {
   ulm_attention attention[ULM_KINDS];
   int32_t kinds;  // how many of these the model has
@@ -40,6 +56,7 @@ typedef struct {
   float eps;
   float softcap;         // limit of the logits, or 0
   float score_scale;     // of the attention scores, or 0 for 1 / sqrt(head_dim)
+  ulm_guesser guesser;
 } ulm_config;
 
 typedef struct {
@@ -62,14 +79,16 @@ typedef struct ulm_engine ulm_engine;
 const char* ulm_error(void);
 
 // layer_kinds has the index of each layer's attention, or -1 for linear attention. inv_freq
-// has head_dim / 2 rotary frequencies for every kind, one after the other.
+// has head_dim / 2 rotary frequencies for every kind, one after the other, and then those of
+// the guesser.
 ulm_engine* ulm_create(const ulm_config* config, const char* kernel_source,
                        const int32_t* layer_kinds, const float* inv_freq);
 void ulm_destroy(ulm_engine* e);
 
 // Adds a safetensors file whose tensor data starts at data_start. Returns its index, or -1.
 int ulm_add_file(ulm_engine* e, const char* path, uint64_t data_start);
-// Names a tensor of size bytes at an offset from data_start.
+// Names a tensor of size bytes at an offset from data_start. Those of the guesser start with
+// "guesser.". Its matrices are not quantized yet, but bfloat.
 int ulm_set_tensor(ulm_engine* e, const char* name, int file, uint64_t offset, uint64_t size);
 // Loads the tensors, checks that every weight is present and compiles the pipelines.
 int ulm_finalize(ulm_engine* e);
@@ -98,6 +117,15 @@ int ulm_wait(ulm_engine* e, int slot, int32_t* out, double* gpu_seconds);
 const uint16_t* ulm_logits(ulm_engine* e, int slot);
 // The hidden states a finished step kept, after the final norm: [n_hidden][dim].
 const uint16_t* ulm_hidden(ulm_engine* e, int slot);
+
+// Lets the guesser work on the token at pos, whose steps have not run yet, and the size - 1
+// after it. All tokens before pos must have gone through ulm_submit, and the table must have
+// room for all of these. For each of the first n_out tokens after pos, from the best one on:
+// tokens and scores are [n_out][ULM_BEST], the most likely tokens and their logits. vectors is
+// [n_out][rank] in the model's type and says how they fit to each other. Waits until it is
+// done, so with no step in flight.
+int ulm_guess(ulm_engine* e, int token, int pos, const int32_t* table, int size, int n_out,
+              int32_t* tokens, float* scores, uint16_t* vectors, double* gpu_seconds);
 
 // While on, every step also keeps the hidden states between the layers, in one place for all
 // steps. So wait for a step and read them before submitting the next. Changing it needs no

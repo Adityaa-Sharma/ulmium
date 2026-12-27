@@ -452,6 +452,9 @@ class Scheduler:
         r = self.running[0]
         most = min(r.max_tokens - len(r.output), self.max_outputs, self.max_tokens) - 1
         most = min(most, self.most_guesses)
+        ahead = min(self.guesser.ahead, self.max_blocks * self.block_tokens - r.pos)
+        if ahead and not self._reserve(r, ahead, []):
+            return []
         guesses = self.guesser.guess(r, r.next_seeds(most + 1), most)
         n = len(guesses) + 1
         if not self._reserve(r, n, []):

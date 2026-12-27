@@ -395,7 +395,9 @@ class Checkpoint:
 class Hybrid(Checkpoint):
     """Qwen3.5 and later models: most layers have linear attention, and the others a gate."""
 
-    def __init__(self, path, kind="F16", values=8, keys=4, full=1, heads=2, experts=0):
+    def __init__(
+        self, path, kind="F16", values=8, keys=4, full=1, heads=2, experts=0, layers=LAYERS
+    ):
         """The layer called full has ordinary attention. With experts, every token also goes
         through a shared one."""
         self.rng = np.random.default_rng(0)
@@ -404,12 +406,12 @@ class Hybrid(Checkpoint):
         self.experts, self.chosen, self.gemma = experts, 8, 0
         self.plain = "mlp.shared_expert." if experts else "mlp."
         self.router, self.stack = "mlp.gate", "mlp.switch_mlp."
-        self.attention = [(1, 256, 0, False) if i == full else None for i in range(LAYERS)]
+        self.attention = [(1, 256, 0, False) if i == full else None for i in range(layers)]
         self.w, self.raw, self.middle = {}, {}, {}
         self.linear("model.embed_tokens", VOCAB, DIM, 1.0)
         self.linear("lm_head", VOCAB, DIM, 1.0)
         self.vector("model.norm", DIM)
-        for i in range(LAYERS):
+        for i in range(layers):
             p = f"model.layers.{i}."
             self.vector(p + "input_layernorm", DIM)
             self.vector(p + "post_attention_layernorm", DIM)
@@ -435,7 +437,7 @@ class Hybrid(Checkpoint):
         text = {
             "model_type": "qwen3_5_text",
             "hidden_size": DIM,
-            "num_hidden_layers": LAYERS,
+            "num_hidden_layers": layers,
             "layer_types": ["full_attention" if a else "linear_attention" for a in self.attention],
             "num_attention_heads": heads,
             "num_key_value_heads": 1,
@@ -465,7 +467,7 @@ class Hybrid(Checkpoint):
                 "shared_expert_intermediate_size": 192,
             }
             for name in ("gate", "shared_expert_gate"):
-                for i in range(LAYERS):
+                for i in range(layers):
                     name_in_file = f"language_model.model.layers.{i}.mlp.{name}"
                     quant[name_in_file] = {"bits": 8, "group_size": 64}
         else:

@@ -18,6 +18,7 @@
 //   SHARE    query heads per attention threadgroup, which read one KV head
 //   SPLIT    simdgroups that share the head elements of a query in prompt_attention
 //   ATTENTION_ONLY  for the layers of a model whose attention differs from the others'
+//   SOURCES  layers whose results a trained guesser reads, or 0 without one
 //   BLOCK    tokens per KV block
 //   MAX_BLOCKS  entries per sequence in the block table
 //   TENSOR   whether to build the kernels that use the GPU's neural accelerators
@@ -2141,4 +2142,112 @@ kernel void sample(device const T* logits [[buffer(0)]],
     out[row] = bi[0] < VOCAB ? bi[0] : 0;
   }
 }
+
+// ---------------------------------------------------------------- trained guesser
+
+#if SOURCES
+// Copies h beside what the other layers of the same tokens left. out starts at the first
+// token's place for this layer.
+kernel void keep_beside(device const T* h [[buffer(0)]],
+                        device T* out [[buffer(1)]],
+                        uint2 p [[thread_position_in_grid]]) {
+  out[p.y * SOURCES * DIM + p.x] = h[p.y * DIM + p.x];
+}
+
+// Rounds a matrix to BITS bits, in the same format as the model's. A thread does one group.
+kernel void quantize(device const bfloat* from [[buffer(0)]],
+                     device uchar* w [[buffer(1)]],
+                     device T* scales [[buffer(2)]],
+                     device T* biases [[buffer(3)]],
+                     uint2 p [[thread_position_in_grid]]) {
+  const ulong group = ulong(p.y) * (IN / GROUP) + p.x;
+  from += group * GROUP;
+  w += group * (GROUP * BITS / 8);
+  float least = from[0], most = least;
+  for (int i = 1; i < GROUP; i++) {
+    least = min(least, float(from[i]));
+    most = max(most, float(from[i]));
+  }
+  constexpr int LEVELS = (1 << BITS) - 1;
+  // Rounded first, so that the weights make up for it.
+  const T bias = T(least), scale = T(max((most - least) / LEVELS, 1e-7f));
+  scales[group] = scale;
+  biases[group] = bias;
+  for (int i = 0; i < GROUP; i += 8 / BITS) {
+    uint packed = 0;
+    for (int j = 0; j < 8 / BITS; j++) {
+      const float q = rint((float(from[i + j]) - float(bias)) / float(scale));
+      packed |= uint(clamp(q, 0.0f, float(LEVELS))) << (j * BITS);
+    }
+    w[i * BITS / 8] = uchar(packed);
+  }
+}
+
+// Mixes every token with the one before it, in place. How much of each depends on the
+// element (base) and on the token (factors, one per MIXED elements). Both have a part for
+// what goes into attention or the MLP, and one for what comes out of it.
+constant constexpr int MIXED = 16;
+struct Mixing { int part, tokens; };
+kernel void mix_tokens(device T* x [[buffer(0)]],
+                       device const T* factors [[buffer(1)]],  // [token][part][2][DIM / MIXED]
+                       device const T* base [[buffer(2)]],     // [part][2][DIM]
+                       constant Mixing& use [[buffer(3)]],
+                       uint d [[thread_position_in_grid]]) {
+  constexpr int GROUPS = DIM / MIXED;
+  base += use.part * 2 * DIM + d;
+  factors += use.part * 2 * GROUPS + d / MIXED;
+  for (int t = use.tokens - 1; t >= 0; t--) {  // the last one first, as it reads the others
+    device const T* f = factors + t * 4 * GROUPS;
+    float mixed = (float(base[0]) + float(f[0])) * float(x[t * DIM + d]);
+    if (t) mixed += (float(base[DIM]) + float(f[GROUPS])) * float(x[(t - 1) * DIM + d]);
+    x[t * DIM + d] = T(mixed);
+  }
+}
+
+// The BEST tokens with the largest logits of a row, from the best one on. The largest of what
+// each thread sees has at least BEST others like it, so nothing below the last of those counts.
+constant constexpr int BEST = 16, LISTED = 1024;
+kernel void best_tokens(device const T* logits [[buffer(0)]],
+                        device int* tokens [[buffer(1)]],    // [row][BEST]
+                        device float* scores [[buffer(2)]],  // [row][BEST]
+                        uint row [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]],
+                        uint threads [[threads_per_threadgroup]],
+                        threadgroup float* tops [[threadgroup(0)]],     // [threads]
+                        threadgroup float2* list [[threadgroup(1)]],    // [LISTED]
+                        threadgroup atomic_uint* shared [[threadgroup(2)]]) {
+  logits += ulong(row) * VOCAB;
+  float top = LOWEST;
+  for (int i = tid; i < VOCAB; i += threads) top = max(top, float(logits[i]));
+  tops[tid] = top;
+  if (tid == 0) {
+    atomic_store_explicit(&shared[0], 0, memory_order_relaxed);
+    atomic_store_explicit(&shared[1], as_type<uint>(LOWEST), memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  int before = 0;
+  for (uint i = 0; i < threads; i++) before += tops[i] > top || (tops[i] == top && i < tid);
+  if (before == BEST - 1)
+    atomic_store_explicit(&shared[1], as_type<uint>(top), memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float least = as_type<float>(atomic_load_explicit(&shared[1], memory_order_relaxed));
+  if (top >= least)
+    for (int i = tid; i < VOCAB; i += threads) {
+      if (float(logits[i]) < least) continue;
+      const uint at = atomic_fetch_add_explicit(&shared[0], 1, memory_order_relaxed);
+      if (at < LISTED) list[at] = float2(logits[i], i);  // a token fits into a float
+    }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint count = min(atomic_load_explicit(&shared[0], memory_order_relaxed), uint(LISTED));
+  for (uint i = tid; i < count; i += threads) {
+    const float2 mine = list[i];
+    int rank = 0;
+    for (uint j = 0; j < count && rank < BEST; j++)
+      rank += list[j].x > mine.x || (list[j].x == mine.x && list[j].y < mine.y);
+    if (rank >= BEST) continue;
+    tokens[row * BEST + rank] = int(mine.y);
+    scores[row * BEST + rank] = mine.x;
+  }
+}
+#endif
 #endif

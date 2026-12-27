@@ -1,11 +1,12 @@
 """Offline generation and embeddings."""
 
+import json
 from pathlib import Path
 
 import numpy as np
 
-from .engine import BLOCK_TOKENS, EngineError, Model
-from .guess import GUESSES, MOST_GUESSES, Draft, Guesser
+from .engine import BLOCK_TOKENS, EngineError, Model, is_trained_guesser
+from .guess import GUESSES, MOST_GUESSES, Draft, Guesser, Trained
 from .scheduler import Request, Scheduler
 from .text import Text
 
@@ -37,19 +38,23 @@ class LLM:
             raise EngineError(f"guesses must be from 1 to {MOST_GUESSES}")
         path = resolve(model)
         self.text = Text(path)
-        self.draft = self._load_draft(draft, options) if draft else None
+        guesser = None
+        if draft:
+            guesser = resolve(draft)
+            if not is_trained_guesser(json.loads((guesser / "config.json").read_text())):
+                guesser = None
+        self.draft = self._load_draft(draft, options) if draft and not guesser else None
         try:
             reserved = self.draft.bytes if self.draft else 0
-            self.model = Model(path, reserved=reserved, **options)
+            self.model = Model(path, reserved=reserved, guesser=guesser, **options)
             if self.draft and self.model.config.vocab != self.draft.config.vocab:
                 raise EngineError("the draft model has other tokens than the model")
         except BaseException:
             if self.draft:
                 self.draft.close()
             raise
-        self.scheduler = Scheduler(
-            self.model, guesser=Guesser(Draft(self.draft), guesses) if self.draft else None
-        )
+        helper = Trained(self.model) if guesser else Draft(self.draft) if self.draft else None
+        self.scheduler = Scheduler(self.model, guesser=Guesser(helper, guesses) if helper else None)
 
     def _load_draft(self, draft: str, options: dict) -> Model:
         if options.get("max_seqs", GUESSES + 1) <= GUESSES:

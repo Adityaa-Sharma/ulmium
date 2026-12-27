@@ -738,7 +738,7 @@ def test_wrong_guesses_leave_blocks_behind(size):
     """In a cache that still grows, the next step may need fewer blocks than there are."""
 
     class Bad:
-        count = 1
+        count, ahead = 1, 0
 
         def guess(self, request, seeds, most):
             self.count = 8 - self.count
@@ -748,4 +748,31 @@ def test_wrong_guesses_leave_blocks_behind(size):
     r = Request(list(range(size)), 40)
     run(scheduler, [r])
     assert r.output == expected(r.prompt, 40)
+    assert_no_leak(scheduler)
+
+
+@pytest.mark.parametrize("states", [0, 12])
+def test_a_trained_guesser_gets_room(states):
+    """It writes to the KV cache of the model, behind the text."""
+    model = FakeModel(blocks=16, usual=64, states=states)
+
+    class Trained:
+        ahead = 7
+
+        def guess(self, request, seeds, most):
+            at, limit = len(request.tokens) - 1, 16 * 4
+            assert request.pos == at and len(request.blocks) * 4 >= min(at + 7, limit)
+            for p in range(at, min(at + 7, limit)):  # nobody else may need what was there
+                model.kv[request.blocks[p // 4], p % 4] = -1
+            right = expected(request.tokens, 2)
+            return [*right, VOCAB - 1][:most]
+
+    scheduler = Scheduler(model, guesser=Trained())
+    prompt = list(range(30))
+    requests = [Request(p, 60) for p in (prompt, prompt[:9], prompt + [5], prompt[:25])]
+    for r in requests:
+        run(scheduler, [r])
+        assert r.output == expected(r.prompt, r.max_tokens)
+    assert scheduler.accepted > 60
+    assert requests[2].cached_tokens > 0
     assert_no_leak(scheduler)

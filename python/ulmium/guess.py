@@ -9,7 +9,7 @@ import sys
 
 import numpy as np
 
-from .engine import EngineError
+from .engine import EngineError, from_bfloat
 
 MATCH = 3  # tokens that must have come before in the same order to guess what follows them
 # Steps of up to 4 tokens take the large models hardly longer than those of 1, and they round
@@ -25,6 +25,8 @@ class Draft:
     It keeps the text of one request in its KV cache. When the larger model says something
     else, it goes on from there, and writes over what came after.
     """
+
+    ahead = 0  # it needs no room in the KV cache of the larger model
 
     def __init__(self, model):
         self.model = model
@@ -102,6 +104,54 @@ class Draft:
         return guesses
 
 
+def noise(seed: int, tokens: np.ndarray) -> np.ndarray:
+    """The random numbers that kernels.metal adds to the logits of these tokens, see sample."""
+
+    def mix(x):
+        x = x ^ x >> 16
+        x = x * 0x7FEB352D & 0xFFFFFFFF
+        x = x ^ x >> 15
+        x = x * 0x846CA68B & 0xFFFFFFFF
+        return x ^ x >> 16
+
+    bits = mix(mix(np.uint64(seed)) + tokens.astype(np.uint64) & 0xFFFFFFFF) >> 9
+    return -np.log(-np.log((bits + 0.5) * 2.0**-23))
+
+
+class Trained:
+    """A small model that was trained to guess the next tokens of the large one (DFlash 2).
+
+    It is part of the large model's engine, as it reads what some of its layers make of the
+    text. It guesses all tokens at the same time: the most likely ones for each place, and
+    which of them fit to each other.
+    """
+
+    def __init__(self, model):
+        self.model = model
+        self.ahead = model.config.guesser.block
+        self.limit = model.config.max_blocks * model.config.block_tokens
+
+    def guess(self, request, seeds: list[int], count: int) -> list[int]:
+        """The request must have blocks for as many tokens as ahead, or up to the limit."""
+        model, at = self.model, len(request.tokens) - 1
+        size = min(self.ahead, self.limit - at)
+        count = min(count, size - 1)
+        if count < 1:
+            return []
+        blocks = request.blocks
+        table = blocks + [0] * (model.config.max_blocks - len(blocks))
+        found, scores, vectors, _ = model.guess(request.tokens[-1], at, table, size, count)
+        temperature = 0.0 if request.on_cpu else request.temperature
+        before, after = model.books
+        guesses = [request.tokens[-1]]
+        for tokens, score, vector, seed in zip(found, scores, vectors, seeds):
+            score = score + from_bfloat(after[tokens]) @ (vector * from_bfloat(before[guesses[-1]]))
+            if temperature > 0:  # with the same random choice as the large model
+                score = score / temperature + noise(seed, tokens)
+            guesses.append(int(tokens[score.argmax()]))
+        return guesses[1:]
+
+
 class Repeats:
     """Guesses that a text goes on as it did where its last tokens came before."""
 
@@ -124,10 +174,11 @@ class Repeats:
 
 
 class Guesser:
-    def __init__(self, draft: Draft | None = None, most: int = GUESSES):
+    def __init__(self, draft: Draft | Trained | None = None, most: int = GUESSES):
         """most is the number of guesses at a time, up to MOST_GUESSES."""
         self.draft = draft
         self.most = most
+        self.ahead = draft.ahead if draft else 0  # tokens that need room in the KV cache
         self.repeats = Repeats()
 
     def guess(self, request, seeds: list[int], most: int) -> list[int]:

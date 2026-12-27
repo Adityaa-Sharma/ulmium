@@ -98,6 +98,14 @@ struct Attention {
   int share = 1;  // query heads per threadgroup
   int split = 1;  // simdgroups per query in the prompt kernel
   int sgs = 16;   // simdgroups per threadgroup of the single-token kernel
+  int heads = 0;
+  bool gated = false;
+};
+
+// What a layer of the guesser has besides attention and an MLP, see mix_tokens.
+struct Mixer {
+  Linear factors;
+  Span base;
 };
 
 // Everything the CPU writes for a step or reads back from it.
@@ -120,6 +128,8 @@ constexpr int kTensorThreshold = 5, kDirectThreshold = 4, kMatrixThreshold = 21;
 constexpr int kDirectWidth = 2048, kDirectTokens = 16;
 // Attention takes this many consecutive tokens of a sequence as one tile.
 constexpr int kRun = 32, kMinRun = 8;
+// Elements that share a factor in mix_tokens.
+constexpr int kMixed = 16;
 
 // Single tokens that attend at the same time, if they have this many before them on average.
 // With more, the GPU's caches probably lose keys and values before every head has read them.
@@ -168,6 +178,20 @@ bool report_threads(bool enough, const char* what, const char* instead) {
 
 }  // namespace
 
+// The trained guesser. The keys and values that it makes of the text are in the model's KV
+// blocks, as if these were more of its layers. So it knows as much as the model does.
+struct Guesser {
+  std::vector<Layer> layers;
+  std::vector<Mixer> attention, mlp;
+  Linear fuse, choose;  // makes one vector of what the sources left, and for its tokens
+  Span fused_norm, final_norm;
+  id<MTLComputePipelineState> keep, mix, best;
+  id<MTLBuffer> seen, fused, context;  // of the step's tokens
+  id<MTLBuffer> factors, last, logits, tokens, scores, vectors, rows;
+  id<MTLBuffer> ends;  // up to where its tokens see: all of them see each other
+  Slot slot;
+};
+
 struct ulm_engine {
   ulm_config c;
   id<MTLDevice> device;
@@ -181,6 +205,7 @@ struct ulm_engine {
   std::atomic<bool> resting{false};  // the refresh timer has stopped
   std::vector<id<MTLBuffer>> resident;
   std::vector<id<MTLBuffer>> loading;  // only needed until the 8-bit tables exist
+  std::vector<id<MTLBuffer>> unrounded;  // the guesser's matrices, until they are quantized
   std::vector<File> files;
   std::map<std::string, Tensor> tensors;
   std::map<std::string, id<MTLComputePipelineState>> pipelines;
@@ -191,7 +216,8 @@ struct ulm_engine {
   id<MTLComputePipelineState> delta_few = nil, delta_inputs = nil, delta_run = nil,
                               delta_gate = nil;
   int delta_sgs = 16;  // simdgroups per threadgroup of delta_few
-  Attention attention[ULM_KINDS];
+  Attention attention[ULM_KINDS + 1];  // the last one is the guesser's
+  Guesser guesser;
   bool prompt_attention = false;  // every kind has its prompt kernel
   std::vector<Layer> layers;
   // Tokens that each state of linear attention holds without notes, and with them.
@@ -223,6 +249,14 @@ struct ulm_engine {
   int next_slot = 0;
   int previous_slot = 0;
   std::string device_name;
+
+  // Those of the model and then those of its guesser.
+  std::vector<Layer*> all_layers() {
+    std::vector<Layer*> all;
+    for (Layer& l : layers) all.push_back(&l);
+    for (Layer& l : guesser.layers) all.push_back(&l);
+    return all;
+  }
 
   id<MTLBuffer> allocate(uint64_t bytes) {
     id<MTLBuffer> b = [device newBufferWithLength:MAX(bytes, 16ull)
@@ -538,12 +572,13 @@ void encode_linear(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, 
   }
 }
 
-void encode_norm(ulm_engine* m, Encoder e, const Span& weight, bool add, int n) {
+void encode_norm(ulm_engine* m, Encoder e, const Span& weight, bool add, int n,
+                 id<MTLBuffer> from = nil, id<MTLBuffer> to = nil) {
   [e setComputePipelineState:add ? m->add_norm : m->norm];
-  bind(e, 0, m->h);
+  bind(e, 0, from ? from : m->h);
   bind(e, 1, m->d);
   bind(e, 2, weight);
-  bind(e, 3, m->x);
+  bind(e, 3, to ? to : m->x);
   [e setThreadgroupMemoryLength:8 * 4 atIndex:0];
   [e dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(8 * 32, 1, 1)];
 }
@@ -608,17 +643,17 @@ void encode_gather(ulm_engine* m, Encoder e, id<MTLBuffer> rows, id<MTLBuffer> o
 }
 
 // The queries' part of attention: all tokens before them, from rotated to a.
-void encode_queries(ulm_engine* m, Encoder e, const Layer& l, const Slot& s) {
-  const int heads = m->c.heads;
+void encode_queries(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, id<MTLBuffer> ends) {
   const Attention& a = m->attention[l.kind];
+  const int heads = a.heads;
   bind(e, 0, m->rotated);
-  bind(e, 2, s.pos);
+  bind(e, 2, ends);
   bind(e, 3, s.seq);
   bind(e, 4, s.tables);
   bind(e, 5, l.keys);
   bind(e, 6, l.values);
   bind(e, 7, m->a);
-  if (m->c.gated) bind(e, 8, m->q);
+  if (a.gated) bind(e, 8, m->q);
   if (s.n_runs) {
     [e setComputePipelineState:a.prompt];
     bind(e, 1, s.runs);
@@ -648,20 +683,13 @@ void encode_queries(ulm_engine* m, Encoder e, const Layer& l, const Slot& s) {
   }
 }
 
-// Attention, from x to a.
-void encode_attention(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, int n) {
-  const ulm_config& c = m->c;
+// Writes keys and values, from k and v to the KV cache.
+void encode_kv(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, int n) {
   const Attention& a = m->attention[l.kind];
-  if (encode_sums(m, e, l.q, m->x, n)) barrier(e);
-  encode_linear(m, e, l.q, m->x, m->q, n);
-  encode_linear(m, e, l.k, m->x, m->k, n);
-  if (!a.c.shared_values) encode_linear(m, e, l.v, m->x, m->v, n);
-  barrier(e);
-
   [e setComputePipelineState:a.kv_write];
   bind(e, 0, m->k);
   bind(e, 1, a.c.shared_values ? m->k : m->v);
-  bind(e, 2, c.qk_norm ? l.k_norm : l.attention_norm);
+  bind(e, 2, l.k_norm.buffer ? l.k_norm : l.attention_norm);
   bind(e, 3, a.inv_freq);
   bind(e, 4, s.pos);
   bind(e, 5, s.seq);
@@ -670,16 +698,29 @@ void encode_attention(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, i
   bind(e, 8, l.values);
   [e dispatchThreadgroups:MTLSizeMake(a.c.kv_heads, n, 1)
       threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+}
+
+// Attention, from x to a. Tokens see the text up to ends, or up to themselves.
+void encode_attention(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, int n,
+                      id<MTLBuffer> ends = nil) {
+  const Attention& a = m->attention[l.kind];
+  if (encode_sums(m, e, l.q, m->x, n)) barrier(e);
+  encode_linear(m, e, l.q, m->x, m->q, n);
+  encode_linear(m, e, l.k, m->x, m->k, n);
+  if (!a.c.shared_values) encode_linear(m, e, l.v, m->x, m->v, n);
+  barrier(e);
+
+  encode_kv(m, e, l, s, n);
   [e setComputePipelineState:a.rotate];
   bind(e, 0, m->q);
-  bind(e, 1, c.qk_norm ? l.q_norm : l.attention_norm);
+  bind(e, 1, l.q_norm.buffer ? l.q_norm : l.attention_norm);
   bind(e, 2, a.inv_freq);
   bind(e, 3, s.pos);
   bind(e, 4, m->rotated);
-  [e dispatchThreadgroups:MTLSizeMake(c.heads, n, 1)
+  [e dispatchThreadgroups:MTLSizeMake(a.heads, n, 1)
       threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
   barrier(e);
-  encode_queries(m, e, l, s);
+  encode_queries(m, e, l, s, ends ? ends : s.pos);
 }
 
 // Copies states of linear attention to where sequences go on from them.
@@ -843,7 +884,7 @@ Stages expert_stages(ulm_engine* m, Encoder e, const Layer* l, int n) {
 
 // The plain MLP of a layer, from x to d.
 Stages plain_stages(ulm_engine* m, Encoder e, const Layer* l, int n) {
-  if (uses_int8(m, n))
+  if (l->gate.int8_table && uses_int8(m, n))
     return {
         [=] { encode_round(m, e, l->gate, m->x, m->rounded, m->steps, n); },
         [=] {
@@ -870,7 +911,7 @@ Stages plain_stages(ulm_engine* m, Encoder e, const Layer* l, int n) {
     [e setComputePipelineState:m->swiglu];
     bind(e, 0, m->gate);
     bind(e, 1, m->up);
-    [e dispatchThreads:MTLSizeMake((NSUInteger)m->c.hidden * n, 1, 1)
+    [e dispatchThreads:MTLSizeMake((NSUInteger)l->gate.out * n, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   });
   if (needs_sums(l->down, n)) stages.push_back([=] { encode_sums(m, e, l->down, m->up, n); });
@@ -899,18 +940,117 @@ void encode_trace(ulm_engine* m, Encoder e, int layer, int n) {
   [e dispatchThreads:MTLSizeMake(m->c.dim, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
-void encode_step(ulm_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int n) {
-  const ulm_config& c = m->c;
+// Copies h for the guesser if it reads what the layer before this one left.
+void encode_seen(ulm_engine* m, Encoder e, int layer, int n) {
+  const ulm_guesser& g = m->c.guesser;
+  if (!g.layers) return;
+  for (int i = 0; i < g.sources; i++) {
+    if (g.source[i] != layer - 1) continue;
+    [e setComputePipelineState:m->guesser.keep];
+    bind(e, 0, m->h);
+    [e setBuffer:m->guesser.seen offset:(uint64_t)i * m->c.dim * 2 atIndex:1];
+    [e dispatchThreads:MTLSizeMake(m->c.dim, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  }
+}
+
+// Writes the guesser's keys and values for the tokens of a step. All its layers make them of
+// the same vectors.
+void encode_context(ulm_engine* m, Encoder e, const Slot& s, int n) {
+  const Guesser& g = m->guesser;
+  barrier(e);
+  if (encode_sums(m, e, g.fuse, g.seen, n)) barrier(e);
+  encode_linear(m, e, g.fuse, g.seen, g.fused, n);
+  barrier(e);
+  encode_norm(m, e, g.fused_norm, false, n, g.fused, g.context);
+  barrier(e);
+  if (encode_sums(m, e, g.layers[0].k, g.context, n)) barrier(e);
+  for (const Layer& l : g.layers) {
+    encode_linear(m, e, l.k, g.context, m->k, n);
+    encode_linear(m, e, l.v, g.context, m->v, n);
+    barrier(e);
+    encode_kv(m, e, l, s, n);
+    barrier(e);
+  }
+}
+
+// Mixes every token of x with the one before, on the way into or out of a part of a layer.
+void encode_mix(ulm_engine* m, Encoder e, const Mixer& mixer, bool after, id<MTLBuffer> x, int n) {
+  const Guesser& g = m->guesser;
+  if (!after) {
+    if (encode_sums(m, e, mixer.factors, x, n)) barrier(e);
+    encode_linear(m, e, mixer.factors, x, g.factors, n);
+    barrier(e);
+  }
+  [e setComputePipelineState:g.mix];
+  bind(e, 0, x);
+  bind(e, 1, g.factors);
+  bind(e, 2, mixer.base);
+  const int use[2] = {after, n};
+  [e setBytes:use length:sizeof use atIndex:3];
+  [e dispatchThreads:MTLSizeMake(m->c.dim, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  barrier(e);
+}
+
+void encode_embed(ulm_engine* m, Encoder e, id<MTLBuffer> tokens, id<MTLBuffer> previous, int n) {
   [e setComputePipelineState:m->embed];
   bind(e, 0, m->embedding.weight);
   bind(e, 1, m->embedding.scales);
   bind(e, 2, m->embedding.biases);
-  bind(e, 3, s.tokens);
+  bind(e, 3, tokens);
   bind(e, 4, previous);
   bind(e, 5, m->h);
-  [e dispatchThreads:MTLSizeMake(c.dim, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  [e dispatchThreads:MTLSizeMake(m->c.dim, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   barrier(e);
+}
 
+// The guesser on n tokens, for n_out of them.
+void encode_guess(ulm_engine* m, Encoder e, int n, int n_out) {
+  const Guesser& g = m->guesser;
+  encode_embed(m, e, g.slot.tokens, g.slot.tokens, n);
+  encode_norm(m, e, g.layers[0].attention_norm, false, n);
+  barrier(e);
+  for (size_t i = 0; i < g.layers.size(); i++) {
+    const Layer& l = g.layers[i];
+    encode_mix(m, e, g.attention[i], false, m->x, n);
+    encode_attention(m, e, l, g.slot, n, g.ends);
+    barrier(e);
+    if (encode_sums(m, e, l.o, m->a, n)) barrier(e);
+    encode_linear(m, e, l.o, m->a, m->d, n);
+    barrier(e);
+    encode_mix(m, e, g.attention[i], true, m->d, n);
+    encode_norm(m, e, l.mlp_norm, true, n);
+    barrier(e);
+    encode_mix(m, e, g.mlp[i], false, m->x, n);
+    for (const auto& stage : plain_stages(m, e, &l, n)) {
+      stage();
+      barrier(e);
+    }
+    encode_mix(m, e, g.mlp[i], true, m->d, n);
+    encode_norm(m, e, i + 1 < g.layers.size() ? g.layers[i + 1].attention_norm : g.final_norm,
+                true, n);
+    barrier(e);
+  }
+  encode_gather(m, e, g.rows, g.last, n_out);
+  barrier(e);
+  if (encode_sums(m, e, m->head, g.last, n_out)) barrier(e);
+  encode_linear(m, e, m->head, g.last, g.logits, n_out);
+  encode_linear(m, e, g.choose, g.last, g.vectors, n_out);
+  barrier(e);
+  [e setComputePipelineState:g.best];
+  bind(e, 0, g.logits);
+  bind(e, 1, g.tokens);
+  bind(e, 2, g.scores);
+  const int threads = MIN(max_threads(g.best), 1024) / 32 * 32;
+  [e setThreadgroupMemoryLength:threads * 4 atIndex:0];
+  [e setThreadgroupMemoryLength:1024 * 8 atIndex:1];  // LISTED
+  [e setThreadgroupMemoryLength:16 atIndex:2];
+  [e dispatchThreadgroups:MTLSizeMake(n_out, 1, 1)
+      threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+}
+
+void encode_step(ulm_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int n) {
+  const ulm_config& c = m->c;
+  encode_embed(m, e, s.tokens, previous, n);
   const Layer* before = nullptr;
   for (Layer& l : m->layers) {
     if (before) encode_after_mlps(m, e, *before, l.attention_norm, n);
@@ -918,6 +1058,7 @@ void encode_step(ulm_engine* m, Encoder e, Slot& s, id<MTLBuffer> previous, int 
     before = &l;
     barrier(e);
     encode_trace(m, e, (int)(&l - m->layers.data()), n);  // while attention reads x
+    encode_seen(m, e, (int)(&l - m->layers.data()), n);
     if (l.kind < 0) encode_delta(m, e, l, s, n);
     else encode_attention(m, e, l, s, n);
     barrier(e);
@@ -984,6 +1125,12 @@ bool only_for_tables(ulm_engine* m, const std::string& name) {
   return m->rounded && name.find(".switch_") != std::string::npos && !name.ends_with(".weight");
 }
 
+// A matrix of the guesser, as its checkpoint has it.
+bool is_unrounded(const std::string& name) {
+  return name.starts_with("guesser.") && name.ends_with(".weight") &&
+         name.find("norm") == std::string::npos;
+}
+
 void map_file(File& f) {
   const int fd = open(f.path.c_str(), O_RDONLY);
   if (fd < 0) return;
@@ -1032,22 +1179,25 @@ id<MTLBuffer> load(ulm_engine* m, const File& f, const std::vector<Tensor*>& run
 // Neighbours in a file share a buffer if they are needed equally long. Tensors stay in the
 // file if they can, as macOS may then take the memory back while the model rests.
 bool load_tensors(ulm_engine* m) {
-  std::vector<std::pair<Tensor*, bool>> all;  // and whether it is only for the tables
-  for (auto& [name, t] : m->tensors) all.push_back({&t, only_for_tables(m, name)});
+  std::vector<std::pair<Tensor*, std::vector<id<MTLBuffer>>*>> all;  // and who keeps its buffer
+  for (auto& [name, t] : m->tensors)
+    all.push_back({&t, is_unrounded(name)         ? &m->unrounded
+                       : only_for_tables(m, name) ? &m->loading
+                                                  : &m->resident});
   std::sort(all.begin(), all.end(), [](const auto& a, const auto& b) {
     return std::tie(a.first->file, a.first->offset) < std::tie(b.first->file, b.first->offset);
   });
   // The GPU can only read from multiples of 4 bytes.
   std::vector<bool> in_place(m->files.size(), true);
-  for (const auto& [t, brief] : all)
+  for (const auto& [t, keeper] : all)
     if (t->offset % 4) in_place[t->file] = false;
   for (size_t i = 0; i < m->files.size(); i++)
     if (in_place[i]) map_file(m->files[i]);
   for (size_t i = 0, end; i < all.size(); i = end) {
-    const auto [first, brief] = all[i];
+    const auto [first, keeper] = all[i];
     std::vector<Tensor*> run = {first};
     for (end = i + 1; end < all.size() && all[end].first->file == first->file &&
-                      all[end].second == brief &&
+                      all[end].second == keeper &&
                       all[end].first->offset == run.back()->offset + run.back()->size;
          end++)
       run.push_back(all[end].first);
@@ -1056,7 +1206,7 @@ bool load_tensors(ulm_engine* m) {
       fail("cannot load " + m->files[first->file].path);
       return false;
     }
-    (brief ? m->loading : m->resident).push_back(b);
+    keeper->push_back(b);
   }
   return true;
 }
@@ -1083,6 +1233,100 @@ bool make_int8_tables(ulm_engine* m) {
   [commands waitUntilCompleted];
   if (commands.error) fail("cannot prepare the 8-bit tables: " + describe(commands.error));
   return !commands.error;
+}
+
+// The matrices of the guesser by name, with their inputs and outputs.
+std::vector<std::tuple<std::string, int, int>> guesser_matrices(const ulm_config& c) {
+  const ulm_guesser& g = c.guesser;
+  const int q_out = g.heads * g.attention.head_dim, factors = 4 * (c.dim / kMixed);
+  const int kv_out = g.attention.kv_heads * g.attention.head_dim;
+  std::vector<std::tuple<std::string, int, int>> all = {
+      {"fc", g.sources * c.dim, c.dim}, {"candidate_selector.hidden_projection", c.dim, g.rank}};
+  for (int i = 0; i < g.layers; i++) {
+    const std::string p = "layers." + std::to_string(i) + ".";
+    all.insert(all.end(), {{p + "self_attn.q_proj", c.dim, q_out},
+                           {p + "self_attn.k_proj", c.dim, kv_out},
+                           {p + "self_attn.v_proj", c.dim, kv_out},
+                           {p + "self_attn.o_proj", q_out, c.dim},
+                           {p + "mlp.gate_proj", c.dim, g.hidden},
+                           {p + "mlp.up_proj", c.dim, g.hidden},
+                           {p + "mlp.down_proj", g.hidden, c.dim},
+                           {p + "attention_conv.kernel_projection", c.dim, factors},
+                           {p + "mlp_conv.kernel_projection", c.dim, factors}});
+  }
+  return all;
+}
+
+// Quantizes the guesser's matrices, which then look as if the checkpoint had them like that.
+bool round_guesser(ulm_engine* m) {
+  const ulm_config& c = m->c;
+  id<MTLCommandBuffer> commands = [m->queue commandBuffer];
+  Encoder e = [commands computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+  bool ok = true;
+  for (const auto& [name, in, out] : guesser_matrices(c)) {
+    const std::string p = "guesser." + name;
+    const uint64_t weights = (uint64_t)in * out;
+    Span from;
+    id<MTLComputePipelineState> quantize = m->pipeline("quantize", in, out);
+    ok = quantize && m->find(p + ".weight", weights * 2, from);
+    if (!ok) break;
+    [e setComputePipelineState:quantize];
+    bind(e, 0, from);
+    const std::pair<const char*, uint64_t> made[] = {{".weight", weights * c.bits / 8},
+                                                     {".scales", weights / c.group * 2},
+                                                     {".biases", weights / c.group * 2}};
+    for (int i = 0; i < 3 && ok; i++) {
+      id<MTLBuffer> b = m->allocate(made[i].second);
+      if (!(ok = b != nil)) fail("not enough memory for the guesser");
+      bind(e, i + 1, b);
+      m->tensors[p + made[i].first] = Tensor{0, 0, made[i].second, {b, 0}};
+    }
+    if (!ok) break;
+    [e dispatchThreads:MTLSizeMake(in / c.group, out, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+  }
+  [e endEncoding];
+  if (!ok) return false;
+  [commands commit];
+  [commands waitUntilCompleted];
+  m->unrounded.clear();
+  if (commands.error) fail("cannot quantize the guesser: " + describe(commands.error));
+  return !commands.error;
+}
+
+bool find_guesser(ulm_engine* m) {
+  if (!round_guesser(m)) return false;
+  const ulm_config& c = m->c;
+  Guesser& g = m->guesser;
+  std::map<std::string, Linear*> places = {{"fc", &g.fuse},
+                                           {"candidate_selector.hidden_projection", &g.choose}};
+  const std::string all = "guesser.";
+  bool ok = m->find(all + "hidden_norm.weight", c.dim * 2, g.fused_norm) &&
+            m->find(all + "norm.weight", c.dim * 2, g.final_norm);
+  for (int i = 0; ok && i < c.guesser.layers; i++) {
+    const std::string p = "layers." + std::to_string(i) + ".";
+    Layer& l = g.layers[i];
+    places.insert({{p + "self_attn.q_proj", &l.q},
+                   {p + "self_attn.k_proj", &l.k},
+                   {p + "self_attn.v_proj", &l.v},
+                   {p + "self_attn.o_proj", &l.o},
+                   {p + "mlp.gate_proj", &l.gate},
+                   {p + "mlp.up_proj", &l.up},
+                   {p + "mlp.down_proj", &l.down},
+                   {p + "attention_conv.kernel_projection", &g.attention[i].factors},
+                   {p + "mlp_conv.kernel_projection", &g.mlp[i].factors}});
+    const uint64_t head = c.guesser.attention.head_dim * 2, base = 2 * 2 * c.dim * 2;
+    ok = m->find(all + p + "input_layernorm.weight", c.dim * 2, l.attention_norm) &&
+         m->find(all + p + "post_attention_layernorm.weight", c.dim * 2, l.mlp_norm) &&
+         m->find(all + p + "self_attn.q_norm.weight", head, l.q_norm) &&
+         m->find(all + p + "self_attn.k_norm.weight", head, l.k_norm) &&
+         m->find(all + p + "attention_conv.base_kernel", base, g.attention[i].base) &&
+         m->find(all + p + "mlp_conv.base_kernel", base, g.mlp[i].base);
+  }
+  for (const auto& [name, in, out] : guesser_matrices(c))
+    ok = ok && m->find(all + name, in, out, *places[name], kNever);
+  return ok && (g.keep = m->pipeline("keep_beside")) && (g.mix = m->pipeline("mix_tokens")) &&
+         (g.best = m->pipeline("best_tokens"));
 }
 
 bool find_attention(ulm_engine* m, const std::string& layer, Layer& l) {
@@ -1131,12 +1375,12 @@ NSString* macros(const ulm_config& c, const Attention& a, int bits, bool attenti
                         "#define CHOSEN %d\n#define GEMMA %d\n#define SOFTCAP %.9ef\n"
                         "#define ROTARY %d\n#define GATED %d\n#define DELTA_KEYS %d\n"
                         "#define DELTA_VALUES %d\n#define ATTENTION_ONLY %d\n"
-                        "#define SCORE_SCALE %.9ef\n",
-                       c.bfloat ? "bfloat" : "half", bits, c.group, c.dim, c.heads, a.c.kv_heads,
+                        "#define SCORE_SCALE %.9ef\n#define SOURCES %d\n",
+                       c.bfloat ? "bfloat" : "half", bits, c.group, c.dim, a.heads, a.c.kv_heads,
                        a.c.head_dim, a.c.window, c.vocab, c.qk_norm, c.eps, a.share, a.split,
                        c.block_tokens, c.max_blocks, c.experts, c.chosen, c.gemma, c.softcap,
-                       a.c.rotary, c.gated, c.delta_keys, c.delta_values, attention_only,
-                       c.score_scale ? c.score_scale : 1 / sqrtf(a.c.head_dim)];
+                       a.c.rotary, a.gated, c.delta_keys, c.delta_values, attention_only,
+                       c.score_scale ? c.score_scale : 1 / sqrtf(a.c.head_dim), c.guesser.sources];
 }
 
 }  // namespace
@@ -1217,13 +1461,19 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
       fail("steps of " + std::to_string(c.max_tokens) + " tokens are too long for this model");
       return nullptr;
     }
-    Attention kinds[ULM_KINDS];
-    for (int i = 0; i < c.kinds; i++) {
+    Attention kinds[ULM_KINDS + 1];
+    std::vector<int> used;  // of these
+    for (int i = 0; i < c.kinds; i++) used.push_back(i);
+    if (c.guesser.layers) used.push_back(ULM_KINDS);
+    for (int i : used) {
       Attention& a = kinds[i];
-      a.c = c.attention[i];
+      const bool guesser = i == ULM_KINDS;
+      a.c = guesser ? c.guesser.attention : c.attention[i];
+      a.heads = guesser ? c.guesser.heads : c.heads;
+      a.gated = !guesser && c.gated;
       // Heads that share a threadgroup read the keys and values once. More than 5, or 5 of
       // 128, would cost too many registers and too much threadgroup memory.
-      const int per_kv = c.heads / a.c.kv_heads;
+      const int per_kv = a.heads / a.c.kv_heads;
       a.share = MAX(1, MIN(MIN(5, per_kv), 640 / a.c.head_dim));
       while (per_kv % a.share) a.share--;
       if (a.c.head_dim > 128 && a.c.head_dim % 128 == 0) a.split = a.c.head_dim / 128;
@@ -1252,7 +1502,7 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
                                                     macros(c, a, bits, attention_only), source];
         return [device newLibraryWithSource:text options:options error:&error];
       };
-      for (int i = 0; i < c.kinds; i++)
+      for (int i : used)
         if (!(kinds[i].library = library(kinds[i], c.bits, i > 0))) return false;
       if (c.experts && c.router_bits != c.bits)
         if (!(router_library = library(kinds[0], c.router_bits, false))) return false;
@@ -1284,13 +1534,13 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
     const uint64_t outputs = (c.max_outputs + 31) / 32 * 32;
     uint64_t q_out = 0, kv_out = 0;  // of the widest kind
     bool whole_tiles = true;
-    for (int i = 0; i < c.kinds; i++) {
+    for (int i : used) {
       Attention& a = m->attention[i] = kinds[i];
       const uint64_t bytes = a.c.head_dim / 2 * sizeof(float);
       a.inv_freq = m->allocate(bytes);
       memcpy(a.inv_freq.contents, inv_freq, bytes);
       inv_freq += a.c.head_dim / 2;
-      q_out = MAX(q_out, (uint64_t)c.heads * a.c.head_dim);
+      q_out = MAX(q_out, (uint64_t)a.heads * a.c.head_dim);
       kv_out = MAX(kv_out, (uint64_t)a.c.kv_heads * a.c.head_dim);
       whole_tiles = whole_tiles && a.c.kv_heads * a.c.head_dim % 64 == 0;
     }
@@ -1313,11 +1563,14 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
       m->gates = m->allocate(n * c.delta_values * 3 * sizeof(float));
     }
     m->last = m->allocate(outputs * c.dim * two);
-    const uint64_t widest = MAX((uint64_t)MAX(c.dim, c.hidden), MAX(q_out, cells));
+    const ulm_guesser& gc = c.guesser;
+    const uint64_t hidden = MAX(c.hidden, gc.hidden);
+    const uint64_t widest = MAX(MAX((uint64_t)MAX(c.dim, gc.sources * c.dim), hidden),
+                                MAX(q_out, cells));
     m->sums = m->allocate(MAX(n, outputs) * (widest / c.group) * sizeof(float));
-    if (c.hidden) {
-      m->gate = m->allocate(n * c.hidden * two);
-      m->up = m->allocate(n * c.hidden * two);
+    if (hidden) {
+      m->gate = m->allocate(n * hidden * two);
+      m->up = m->allocate(n * hidden * two);
     }
     // Rows of the experts' down products. The last tile of every expert may not be full.
     const uint64_t inner = n * c.chosen + c.experts * kPairs[2];
@@ -1368,11 +1621,38 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
       s.out = m->allocate(c.max_outputs * 4);
       s.logits = m->allocate(c.vocab % 8 ? 0 : outputs * c.vocab * two);
     }
+    if (gc.layers) {
+      Guesser& g = m->guesser;
+      const uint64_t rows = padded(gc.block);
+      g.seen = m->allocate(n * gc.sources * c.dim * two);
+      g.fused = m->allocate(n * c.dim * two);
+      g.context = m->allocate(n * c.dim * two);
+      g.factors = m->allocate(rows * 4 * (c.dim / kMixed) * two);
+      g.last = m->allocate(rows * c.dim * two);
+      g.logits = m->allocate((uint64_t)(gc.block + 31) / 32 * 32 * c.vocab * two);
+      g.vectors = m->allocate(rows * gc.rank * two);
+      g.tokens = m->allocate(rows * ULM_BEST * 4);
+      g.scores = m->allocate(rows * ULM_BEST * 4);
+      for (id<MTLBuffer> __strong* b :
+           {&g.rows, &g.ends, &g.slot.tokens, &g.slot.pos, &g.slot.seq, &g.slot.singles})
+        *b = m->allocate(rows * 4);
+      g.slot.tables = m->allocate(c.max_blocks * 4);
+      for (int i = 0; i < gc.block; i++) {
+        ((int*)g.rows.contents)[i] = i + 1;
+        ((int*)g.slot.singles.contents)[i] = i;
+        ((int*)g.slot.seq.contents)[i] = 0;
+      }
+      g.layers.resize(gc.layers);
+      g.attention.resize(gc.layers);
+      g.mlp.resize(gc.layers);
+      for (Layer& l : g.layers) l.kind = ULM_KINDS;
+    }
     m->layers.resize(c.layers);
     m->whole.resize(c.states);
     m->ends.resize(c.states);
-    for (Layer& l : m->layers) {
-      l.kind = *layer_kinds++;
+    for (Layer& l : m->layers) l.kind = *layer_kinds++;
+    for (Layer* i : m->all_layers()) {
+      Layer& l = *i;
       bool enough;
       if (l.kind < 0) {
         l.states = m->allocate(c.states * cells * kCell * sizeof(float));
@@ -1382,7 +1662,7 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
         l.notes = m->allocate(c.states * kNotes * noted * sizeof(float));
         enough = l.states && l.ring && l.decay && l.notes;
       } else {
-        const ulm_attention& a = c.attention[l.kind];
+        const ulm_attention& a = m->attention[l.kind].c;
         const uint64_t kv_bytes =
             (uint64_t)c.blocks * a.kv_heads * c.block_tokens * a.head_dim * two;
         l.keys = m->allocate(kv_bytes);
@@ -1509,6 +1789,7 @@ int ulm_finalize(ulm_engine* m) {
       if (!report_threads(enough, "8-bit prompt", "16-bit ones")) m->rounded = nil;
     }
     if (!make_int8_tables(m)) return -1;
+    if (c.guesser.layers && !find_guesser(m)) return -1;
     if (m->rounded)
       for (Layer& l : m->layers)
         for (Linear* i : {&l.expert_gate, &l.expert_up, &l.expert_down})
@@ -1560,8 +1841,8 @@ int ulm_finalize(ulm_engine* m) {
         m->tensor && slots_match(m, "attention_check", "prompt attention", "single-token ones");
     const int memory = m->device.maxThreadgroupMemoryLength - 16;
     bool enough = true;
-    for (int i = 0; i < c.kinds; i++) {
-      Attention& a = m->attention[i];
+    for (Attention& a : m->attention) {
+      if (!a.library) continue;
       const auto build = [&](const char* name) {
         return m->build(a.library, name, [MTLFunctionConstantValues new]);
       };
@@ -1572,7 +1853,8 @@ int ulm_finalize(ulm_engine* m) {
       // As many simdgroups as the threadgroup memory and the kernel's registers allow.
       a.sgs = MIN(MIN(16, memory / (a.share * (a.c.head_dim * 4 + 8))), max_threads(a.single) / 32);
       if (a.sgs < 1) return fail("the attention heads are too large for this GPU");
-      if (!m->prompt_attention) continue;
+      const bool guesser = &a == &m->attention[ULM_KINDS];  // its steps are too short
+      if (!m->prompt_attention || guesser) continue;
       if (!(a.prompt = build("prompt_attention"))) return -1;
       const int threads = a.split > 1 ? 32 * a.split : kRun * 2 * a.share;
       enough = enough && max_threads(a.prompt) >= threads;
@@ -1612,9 +1894,10 @@ int ulm_grow(ulm_engine* m, int blocks) {
     if (blocks <= c.blocks) return fail("the KV cache can only grow");
     for (const Slot& s : m->slots) [s.commands waitUntilCompleted];
     // One layer at a time, so that few of them are in memory twice.
-    for (Layer& l : m->layers) @autoreleasepool {
+    for (Layer* i : m->all_layers()) @autoreleasepool {
+      Layer& l = *i;
       if (l.kind < 0) continue;
-      const ulm_attention& a = c.attention[l.kind];
+      const ulm_attention& a = m->attention[l.kind].c;
       const uint64_t block = (uint64_t)a.kv_heads * c.block_tokens * a.head_dim * 2;
       id<MTLCommandBuffer> commands = [m->queue commandBuffer];
       id<MTLBlitCommandEncoder> e = [commands blitCommandEncoder];
@@ -1766,12 +2049,51 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
     if (!copies.empty()) encode_copies(m, [commands blitCommandEncoder], copies);
     Encoder e = [commands computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
     encode_step(m, e, s, m->slots[m->previous_slot].out, n);
+    if (c.guesser.layers) encode_context(m, e, s, n);
     [e endEncoding];
     [commands commit];
     s.commands = commands;
     m->previous_slot = index;
     m->next_slot = (index + 1) % ULM_SLOTS;
     return index;
+  }
+}
+
+int ulm_guess(ulm_engine* m, int token, int pos, const int32_t* table, int size, int n_out,
+              int32_t* tokens, float* scores, uint16_t* vectors, double* gpu_seconds) {
+  @autoreleasepool {
+    const ulm_config& c = m->c;
+    Guesser& g = m->guesser;
+    if (!c.guesser.layers) return fail("this model has no guesser");
+    if (size < 2 || size > c.guesser.block || n_out < 1 || n_out >= size)
+      return fail("bad number of guesses");
+    if (token < 0 || token >= c.vocab) return fail("token id out of range");
+    if (pos < 0 || pos + size > c.max_blocks * c.block_tokens) return fail("position out of range");
+    for (int i = 0; i < c.max_blocks; i++)
+      if (table[i] < 0 || table[i] >= c.blocks) return fail("block index out of range");
+    for (const Slot& s : m->slots)
+      if (s.commands) return fail("a step is still running");
+    m->last_step = now();
+    if (m->resting.exchange(false)) set_refresh(m);
+    memcpy(g.slot.tables.contents, table, c.max_blocks * 4);
+    for (int i = 0; i < size; i++) {
+      ((int*)g.slot.tokens.contents)[i] = i ? c.guesser.mask : token;
+      ((int*)g.slot.pos.contents)[i] = pos + i;
+      ((int*)g.ends.contents)[i] = pos + size - 1;
+    }
+    g.slot.n_singles = size;
+    id<MTLCommandBuffer> commands = [m->queue commandBufferWithUnretainedReferences];
+    Encoder e = [commands computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    encode_guess(m, e, size, n_out);
+    [e endEncoding];
+    [commands commit];
+    [commands waitUntilCompleted];
+    if (commands.error) return fail("the GPU failed to guess: " + describe(commands.error));
+    if (gpu_seconds) *gpu_seconds = commands.GPUEndTime - commands.GPUStartTime;
+    memcpy(tokens, g.tokens.contents, n_out * ULM_BEST * 4);
+    memcpy(scores, g.scores.contents, n_out * ULM_BEST * 4);
+    memcpy(vectors, g.vectors.contents, (size_t)n_out * c.guesser.rank * 2);
+    return 0;
   }
 }
 

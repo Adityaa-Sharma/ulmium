@@ -18,12 +18,22 @@ CELL, TAPS = 128, 4  # the size of a head in linear attention, and of its convol
 NOTES, RING = 19, 9
 FEW = 6  # tokens of a sequence in a step that the next one can take back, but for the first
 KEPT_STATES = 4  # for the starts of later requests, if there is room
+BEST, SOURCES = 16, 8  # tokens that a trained guesser suggests, and layers it may read, at most
 GB = 2**30
 
 
 class Attention(C.Structure):
     _fields_ = [
         (name, C.c_int32) for name in "kv_heads head_dim window shared_values rotary".split()
+    ]
+
+
+class GuesserConfig(C.Structure):
+    _fields_ = [
+        ("layers", C.c_int32),
+        ("attention", Attention),
+        *((name, C.c_int32) for name in "heads hidden block mask rank sources".split()),
+        ("source", C.c_int32 * SOURCES),
     ]
 
 
@@ -39,6 +49,7 @@ class Config(C.Structure):
             ).split()
         ]
         + [(name, C.c_float) for name in ("eps", "softcap", "score_scale")]
+        + [("guesser", GuesserConfig)]
     )
 
 
@@ -62,6 +73,7 @@ def _library():
         ("ulm_grow", i, [p, i]),
         ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p, i, p, p]),
         ("ulm_wait", i, [p, i, p, C.POINTER(C.c_double)]),
+        ("ulm_guess", i, [p, i, i, p, i, i, p, p, p, C.POINTER(C.c_double)]),
         ("ulm_logits", p, [p, i]),
         ("ulm_hidden", p, [p, i]),
         ("ulm_set_trace", i, [p, i]),
@@ -192,19 +204,82 @@ def inverse_frequencies(cfg: dict, head_dim: int, layer_type: str = "") -> np.nd
     return freq.astype(np.float32)
 
 
+def guesser_config(path: Path, model: Config) -> tuple[GuesserConfig, dict]:
+    """Reads the config of a trained guesser (DFlash 2), and checks that it is for a model."""
+    cfg = json.loads((path / "config.json").read_text())
+    if not is_trained_guesser(cfg):
+        raise EngineError(f"{path} is not a trained guesser that this version can run")
+    own = cfg["dflash_config"]
+    names, kinds, _ = attention_kinds(cfg)
+    layers, sources = cfg["num_hidden_layers"], own["target_layer_ids"]
+    same = [
+        ("num_target_layers", cfg.get("num_target_layers", model.layers), model.layers),
+        ("hidden_size", cfg["hidden_size"], model.dim),
+        ("vocab_size", cfg["vocab_size"], model.vocab),
+    ]
+    for name, its, ours in same:
+        if its != ours:
+            raise EngineError(f"the guesser is for another model: {name} is {its}, not {ours}")
+    # What the kernels take for granted.
+    known = [
+        ("rms_norm_eps", math.isclose(cfg["rms_norm_eps"], model.eps, rel_tol=1e-5)),
+        ("dtype", model.bfloat and cfg.get("dtype") == "bfloat16"),
+        ("layer_types", len(kinds) == 1),
+        ("is_causal", cfg.get("is_causal") is False),
+        ("hidden_act", cfg.get("hidden_act", "silu") == "silu"),
+        ("attention_bias", not cfg.get("attention_bias")),
+        ("conv_kernel_size", own.get("conv_kernel_size") == 2),
+        ("conv_group_size", own.get("conv_group_size") == 16),
+        ("selector_top_k", own.get("selector_top_k") == BEST),
+        ("target_layer_ids", 0 < len(sources) <= SOURCES and max(sources) < model.layers - 1),
+        ("block_size", 2 <= own["block_size"] <= 32),
+        ("final_logit_softcapping", not own.get("final_logit_softcapping")),
+        ("input_embedding_scale", own.get("input_embedding_scale", 1) == 1),
+        ("output_multiplier", own.get("output_multiplier", 1) == 1),
+        ("quantization group", model.group == 64 and not model.gemma),
+        ("sizes", cfg["intermediate_size"] % 64 == 0 and own["selector_rank"] % 64 == 0),
+    ]
+    for name, fits in known:
+        if not fits:
+            raise EngineError(f"a guesser with this {name} is not supported yet")
+    config = GuesserConfig(
+        layers=layers,
+        attention=kinds[0],
+        heads=cfg["num_attention_heads"],
+        hidden=cfg["intermediate_size"],
+        block=own["block_size"],
+        mask=own["mask_token_id"],
+        rank=own["selector_rank"],
+        sources=len(sources),
+        source=(C.c_int32 * SOURCES)(*sources),
+    )
+    return config, inverse_frequencies(cfg, kinds[0].head_dim, names[0])
+
+
+def is_trained_guesser(cfg: dict) -> bool:
+    return "DFlash2DraftModel" in (cfg.get("architectures") or [])
+
+
 def scratch_bytes(c: Config) -> int:
     """How much the engine allocates besides the weights, their tables and the KV cache."""
     rows, outputs = c.max_tokens + 64, c.max_outputs + 32  # both are rounded up
-    kinds = c.attention[: c.kinds]
+    kinds, g = c.attention[: c.kinds], c.guesser
     q = c.heads * max(a.head_dim for a in kinds)
     kv = max(a.kv_heads * a.head_dim for a in kinds)
+    if g.layers:
+        q = max(q, g.heads * g.attention.head_dim)
+        kv = max(kv, g.attention.kv_heads * g.attention.head_dim)
     cells, keys = c.delta_values * CELL, 2 * c.delta_keys * CELL  # of linear attention
-    widest = max(c.dim, c.hidden, q, cells)
+    hidden = max(c.hidden, g.hidden)
+    widest = max(c.dim, g.sources * c.dim, hidden, q, cells)
     half = 3 * c.dim + max(q * (1 + c.gated), keys + cells) + max(q, keys) + max(q, cells)
     half += 2 * max(kv, cells) + cells + 8 * c.delta_values + ULM_SLOTS * c.dim
     rounding = widest + 12 * widest // c.group
     step = rows * (40 + 4 * c.max_blocks) + 2 * outputs * c.vocab
-    mlp = rows * (4 * c.hidden + 8 * c.hidden // c.group)
+    mlp = rows * (4 * hidden + 8 * c.hidden // c.group)
+    if g.layers:
+        mlp += rows * 2 * (g.sources + 2) * c.dim  # for the text, and for its own tokens:
+        mlp += 64 * (4 * c.dim + 2 * g.rank + 16 * BEST) + 2 * (g.block + 31) * c.vocab
     if c.experts:
         pairs = rows * c.chosen  # of a token and an expert
         inner = pairs + 64 * c.experts
@@ -270,6 +345,10 @@ def router_bits(quant: dict) -> int:
     return kinds.pop()[0]
 
 
+def from_bfloat(raw: np.ndarray) -> np.ndarray:
+    return (np.asarray(raw).astype(np.uint32) << 16).view(np.float32)
+
+
 def read_header(path: Path) -> tuple[dict, int]:
     """Returns a safetensors header and the offset of its tensor data."""
     with open(path, "rb") as f:
@@ -292,12 +371,14 @@ class Model:
         tensor: bool = True,
         int8: bool = True,
         reserved: int = 0,
+        guesser: str | Path | None = None,
     ):
         """tensor=False keeps to the kernels for GPUs without neural accelerators.
 
         int8 rounds activations to 8 bits in steps of more than 32 tokens, which only the
         accelerators can do. Prompts are read faster, with slightly different results.
-        reserved is memory in bytes that another model takes.
+        reserved is memory in bytes that another model takes. guesser is a small model that was
+        trained to guess what this one says, see guess.py.
         """
         self._handle = None
         path = Path(path)
@@ -429,6 +510,33 @@ class Model:
             score_scale=cfg["query_pre_attn_scalar"] ** -0.5 if gemma == 3 else gemma == 4,
         )
         weights = sum(v["data_offsets"][1] - v["data_offsets"][0] for v in tensors.values())
+        extra, frequencies, self.books = [], [], None
+        if guesser:
+            guesser = Path(guesser)
+            self.config.guesser, frequency = guesser_config(guesser, self.config)
+            frequencies.append(frequency)
+            for file in sorted(guesser.glob("model*.safetensors")):
+                header, start = read_header(file)
+                # These are only read on the CPU, a few rows at a time.
+                found = {k: header.pop(k) for k in list(header) if k.endswith("_codebook")}
+                if found:
+                    self.books = [
+                        np.memmap(
+                            file,
+                            np.uint16,
+                            "r",
+                            start + found[f"candidate_selector.{name}_codebook"]["data_offsets"][0],
+                            (vocab, self.config.guesser.rank),
+                        )
+                        for name in ("predecessor", "successor")
+                    ]
+                extra.append((file, {f"guesser.{k}": v for k, v in header.items()}, start))
+                sizes = [math.prod(v["shape"]) for v in header.values()]
+                weights += sum(sizes) * bits // 8 + sum(sizes) * 4 // group
+            if not self.books:
+                raise EngineError(f"no guesser in {guesser}")
+            a = self.config.guesser.attention
+            block_bytes += 4 * BLOCK_TOKENS * self.config.guesser.layers * a.kv_heads * a.head_dim
         tables = 0
         if tensor and int8 and bits == 4 and group == 64:
             # Those of the experts take the place of their scales and biases.
@@ -443,6 +551,7 @@ class Model:
         source = (HERE / "kernels.metal").read_bytes()
         freq = np.concatenate(
             [inverse_frequencies(cfg, a.head_dim, name) for name, a in zip(names, kinds)]
+            + frequencies
         )
         self._handle = lib.ulm_create(
             C.byref(self.config),
@@ -452,7 +561,7 @@ class Model:
         )
         if not self._handle:
             raise EngineError(lib.ulm_error().decode())
-        for file, (header, start) in zip(files, headers):
+        for file, header, start in [(f, *h) for f, h in zip(files, headers)] + extra:
             index = self._check(lib.ulm_add_file(self._handle, str(file).encode(), start))
             for name, info in header.items():
                 first, last = info["data_offsets"]
@@ -570,6 +679,36 @@ class Model:
             )
         )
 
+    def guess(self, token: int, pos: int, table, size: int, count: int):
+        """Lets the guesser work on the token at pos and the size - 1 after it, see ulm_guess.
+
+        For each of the first count of these, returns the tokens that are most likely, their
+        logits, and a vector that says how they fit to each other. Then the seconds it took.
+        """
+        c = self.config
+        table = np.ascontiguousarray(table, dtype=np.int32)
+        if table.shape != (c.max_blocks,):
+            raise ValueError("the block table does not match")
+        tokens = np.empty((count, BEST), np.int32)
+        scores = np.empty((count, BEST), np.float32)
+        vectors = np.empty((count, c.guesser.rank), np.uint16)
+        seconds = C.c_double()
+        self._check(
+            self._lib.ulm_guess(
+                self._handle,
+                token,
+                pos,
+                table.ctypes.data,
+                size,
+                count,
+                tokens.ctypes.data,
+                scores.ctypes.data,
+                vectors.ctypes.data,
+                C.byref(seconds),
+            )
+        )
+        return tokens, scores, from_bfloat(vectors), seconds.value
+
     def wait(self, slot: int, n_out: int) -> tuple[list[int], float]:
         """Returns a step's sampled tokens and its GPU time in seconds."""
         out = np.empty(max(n_out, 1), dtype=np.int32)
@@ -605,7 +744,7 @@ class Model:
         raw = (C.c_uint16 * (rows * width)).from_address(address + first * width * 2)
         raw = np.ctypeslib.as_array(raw).reshape(rows, width)
         if self.bfloat:
-            return (raw.astype(np.uint32) << 16).view(np.float32)
+            return from_bfloat(raw)
         return raw.view(np.float16).astype(np.float32)
 
     def close(self):
