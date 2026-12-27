@@ -108,7 +108,7 @@ struct Slot {
   id<MTLBuffer> singles, runs;  // how attention splits the step
   id<MTLBuffer> states, stretches;  // of each sequence, for linear attention
   int n_out = 0, n_hidden = 0, n_singles = 0, n_runs = 0, n_stretches = 0;
-  bool alone = false;  // one token per sequence, and no state to keep
+  int few = 0;  // the most tokens of a sequence, if that is few and no state has to be kept
   bool long_singles = false;  // whether they have many tokens before them
 };
 
@@ -127,8 +127,10 @@ constexpr int kOpen = 4, kOpenLong = 512;
 
 // The size of a head in linear attention, and the tokens its convolution covers.
 constexpr int kCell = 128, kTaps = 4;
-// Steps with one token per sequence write a state only every so many tokens, see kernels.metal.
-constexpr int kLate = 8;
+// Steps with at most kFew tokens per sequence write a state only every kLate tokens, see
+// kernels.metal. Until then they need the notes of so many tokens.
+constexpr int kLate = 8, kFew = 6, kNotes = kLate - 1 + 2 * kFew, kRing = kTaps - 1 + kFew;
+constexpr int kFewBytes = 4 * kCell * 4 + 16 + kLate * 16;  // struct Few
 
 // Steps with at least this many tokens round their activations to 8 bits. With fewer, the
 // 16-bit kernels are as fast.
@@ -186,13 +188,14 @@ struct ulm_engine {
   id<MTLComputePipelineState> add_attention = nil, add_mlps = nil;  // Gemma's norms
   id<MTLComputePipelineState> add_shared = nil;  // the norm after experts and a plain MLP
   // Linear attention for steps with one token per sequence, and its three parts for others.
-  id<MTLComputePipelineState> delta_one = nil, delta_inputs = nil, delta_run = nil,
+  id<MTLComputePipelineState> delta_few = nil, delta_inputs = nil, delta_run = nil,
                               delta_gate = nil;
-  int delta_sgs = 16;  // simdgroups per threadgroup of delta_one
+  int delta_sgs = 16;  // simdgroups per threadgroup of delta_few
   Attention attention[ULM_KINDS];
   bool prompt_attention = false;  // every kind has its prompt kernel
   std::vector<Layer> layers;
-  std::vector<int> notes;  // that each state of linear attention has after the last step
+  // Tokens that each state of linear attention holds without notes, and with them.
+  std::vector<int> whole, ends;
   id<MTLComputePipelineState> mlp_int8 = nil;
   // For models with experts, with kernels for each tile size in kPairs.
   id<MTLComputePipelineState> route = nil, expert_sum = nil, expert_in[3] = {}, expert_out[3] = {};
@@ -683,7 +686,7 @@ void encode_attention(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, i
 void encode_copies(ulm_engine* m, id<MTLBlitCommandEncoder> e,
                    const std::vector<ulm_state>& copies) {
   const uint64_t cells = m->c.delta_values * kCell, keys = 2 * m->c.delta_keys * kCell;
-  const uint64_t state = cells * kCell * sizeof(float), ring = kTaps * (keys + cells) * 2;
+  const uint64_t state = cells * kCell * sizeof(float), ring = kRing * (keys + cells) * 2;
   for (const Layer& l : m->layers) {
     if (l.kind >= 0) continue;
     for (const ulm_state& s : copies) {
@@ -709,7 +712,7 @@ void encode_delta(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, int n
   encode_linear(m, e, l.rate, m->x, m->rates, n);
   barrier(e);
 
-  [e setComputePipelineState:s.alone ? m->delta_one : m->delta_inputs];
+  [e setComputePipelineState:s.few ? m->delta_few : m->delta_inputs];
   bind(e, 0, inputs);
   bind(e, 1, l.ring);
   bind(e, 2, l.conv);
@@ -720,13 +723,14 @@ void encode_delta(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, int n
   bind(e, 7, s.seq);
   bind(e, 8, s.states);
   bind(e, 13, l.notes);
-  if (s.alone) {
+  if (s.few) {
     bind(e, 9, l.states);
     bind(e, 10, l.head_norm);
     bind(e, 11, gate);
     bind(e, 12, m->a);
-    [e setThreadgroupMemoryLength:(4 * kCell / 4 + 1 + kLate) * 16 atIndex:0];
-    [e dispatchThreadgroups:MTLSizeMake(heads, n, 1)
+    bind(e, 14, s.stretches);
+    [e setThreadgroupMemoryLength:kFewBytes * s.few atIndex:0];
+    [e dispatchThreadgroups:MTLSizeMake(heads, s.n_stretches, 1)
         threadsPerThreadgroup:MTLSizeMake(32 * m->delta_sgs, 1, 1)];
     return;
   }
@@ -1365,16 +1369,17 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
       s.logits = m->allocate(c.vocab % 8 ? 0 : outputs * c.vocab * two);
     }
     m->layers.resize(c.layers);
-    m->notes.resize(c.states);
+    m->whole.resize(c.states);
+    m->ends.resize(c.states);
     for (Layer& l : m->layers) {
       l.kind = *layer_kinds++;
       bool enough;
       if (l.kind < 0) {
         l.states = m->allocate(c.states * cells * kCell * sizeof(float));
-        l.ring = m->allocate(c.states * kTaps * (keys + cells) * two);
+        l.ring = m->allocate(c.states * kRing * (keys + cells) * two);
         l.decay = m->allocate(c.delta_values * 2 * sizeof(float));
         const uint64_t noted = c.delta_keys * kCell + cells + c.delta_values;
-        l.notes = m->allocate(c.states * kLate * noted * sizeof(float));
+        l.notes = m->allocate(c.states * kNotes * noted * sizeof(float));
         enough = l.states && l.ring && l.decay && l.notes;
       } else {
         const ulm_attention& a = c.attention[l.kind];
@@ -1544,12 +1549,12 @@ int ulm_finalize(ulm_engine* m) {
         return fail("this GPU runs too few threads per threadgroup");
     }
     if (c.delta_values) {
-      m->delta_one = m->pipeline("delta_one");
+      m->delta_few = m->pipeline("delta_few");
       m->delta_inputs = m->pipeline("delta_inputs");
       m->delta_run = m->pipeline("delta_run");
       m->delta_gate = m->pipeline("delta_gate");
-      if (!m->delta_one || !m->delta_inputs || !m->delta_run || !m->delta_gate) return -1;
-      while (m->delta_sgs * 32 > max_threads(m->delta_one)) m->delta_sgs /= 2;
+      if (!m->delta_few || !m->delta_inputs || !m->delta_run || !m->delta_gate) return -1;
+      while (m->delta_sgs * 32 > max_threads(m->delta_few)) m->delta_sgs /= 2;
     }
     m->prompt_attention =
         m->tensor && slots_match(m, "attention_check", "prompt attention", "single-token ones");
@@ -1698,6 +1703,11 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
           if (pos[end] != pos[end - 1] + 1) return fail("a sequence skips a position");
         if (seen[seq[i]]) return fail("the tokens of a sequence do not follow each other");
         seen[seq[i]] = true;
+        // The last tokens of a sequence can be replaced, but only if there are notes of them.
+        const ulm_state& use = states[seq[i]];
+        const bool again = pos[i] && use.from < 0;
+        if (again && (pos[i] < m->whole[use.state] || pos[i] > m->ends[use.state]))
+          return fail("the state is not at that position");
         stretches.insert(stretches.end(), {i, end - i});
       }
     }
@@ -1714,16 +1724,23 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
     memcpy(s.hidden_rows.contents, hidden_rows, n_hidden * 4);
     memcpy(s.stretches.contents, stretches.data(), stretches.size() * 4);
     s.n_stretches = (int)stretches.size() / 2;
-    s.alone = s.n_stretches == n && !keeps;
+    s.few = 0;
     for (int k = 0; k < s.n_stretches; k++) {
-      const int first = stretches[2 * k];
+      const int first = stretches[2 * k], count = stretches[2 * k + 1];
       ulm_state use = states[seq[first]];
-      int& notes = m->notes[use.state];
-      if (!pos[first] || use.from >= 0) notes = 0;
-      if (use.keep_at) m->notes[use.keep_in] = 0;
-      use.from = notes;  // the kernels have no use for from, but for this
+      if (!pos[first] || use.from >= 0) m->whole[use.state] = pos[first];
+      use.from = pos[first] - m->whole[use.state];  // from now on, the number of notes
       ((ulm_state*)s.states.contents)[seq[first]] = use;
-      notes = s.alone && pos[first] && notes < kLate - 1 ? notes + 1 : 0;
+      s.few = MAX(s.few, !pos[first] || use.from + count > kNotes ? kFew + 1 : count);
+    }
+    if (keeps || s.few > kFew) s.few = 0;
+    for (int k = 0; k < s.n_stretches; k++) {
+      const int first = stretches[2 * k], end = pos[first] + stretches[2 * k + 1];
+      const ulm_state& use = ((const ulm_state*)s.states.contents)[seq[first]];
+      m->ends[use.state] = end;
+      if (!s.few) m->whole[use.state] = end;
+      else if (use.from >= kLate) m->whole[use.state] += kLate;
+      if (use.keep_at) m->whole[use.keep_in] = m->ends[use.keep_in] = use.keep_at;
     }
     s.n_out = n_out;
     s.n_hidden = n_hidden;

@@ -14,7 +14,9 @@ ULM_SLOTS = 3  # steps that can be in flight
 FIRST_BLOCKS = 64  # of the KV cache when a model loads
 MIN_CONTEXT = 256  # with less than this, a model does not load on its own
 CELL, TAPS = 128, 4  # the size of a head in linear attention, and of its convolution
-LATE = 8  # generated tokens after which a state is written
+# Tokens with notes that wait to go into a state, and inputs that it keeps. See kernels.metal.
+NOTES, RING = 19, 9
+FEW = 6  # tokens of a sequence in a step that the next one can take back, but for the first
 KEPT_STATES = 4  # for the starts of later requests, if there is room
 GB = 2**30
 
@@ -216,8 +218,8 @@ def scratch_bytes(c: Config) -> int:
 def state_bytes(c: Config, layers: int) -> int:
     """What a sequence keeps for this many layers with linear attention."""
     channels = (2 * c.delta_keys + c.delta_values) * CELL
-    notes = LATE * ((c.delta_keys + c.delta_values) * CELL + c.delta_values)
-    return layers * (4 * (c.delta_values * CELL * CELL + notes) + 2 * TAPS * channels)
+    notes = NOTES * ((c.delta_keys + c.delta_values) * CELL + c.delta_values)
+    return layers * (4 * (c.delta_values * CELL * CELL + notes) + 2 * RING * channels)
 
 
 def plan_memory(

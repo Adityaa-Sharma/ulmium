@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from ulmium import engine
-from ulmium.engine import EngineError, Model, _library, inverse_frequencies, scratch_bytes
+from ulmium.engine import FEW, EngineError, Model, _library, inverse_frequencies, scratch_bytes
 from ulmium.guess import Draft, Guesser
 from ulmium.llm import LLM
 from ulmium.scheduler import Request, Scheduler
@@ -1089,8 +1089,6 @@ def test_guesses_change_nothing(loaded, tmp_path, path, temperature):
     """The draft is the same model, so nearly all of its guesses are right. Those from the text
     are mostly wrong here."""
     _, model = loaded
-    if model.config.states:
-        pytest.skip("linear attention cannot take back tokens")
     draft = Model(tmp_path, max_context=256, max_seqs=1, max_tokens=128, **path)
     prompts = [np.random.default_rng(4).integers(0, VOCAB, n).tolist() for n in (5, 100)]
 
@@ -1257,6 +1255,52 @@ def test_states_are_written_late(tmp_path, path, case):
         done = [at + count for at, count in zip(done, counts)]
         for row, i in enumerate(going):
             close(model.logits(slot, row), checkpoint.forward(tokens[i, : done[i]])[-1])
+    model.close()
+
+
+@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("case", ["hybrid", "hybrid-bfloat", "hybrid-24-heads"])
+def test_states_take_back_guesses(tmp_path, path, case, seed):
+    """Steps with wrong guesses at their end must leave nothing behind.
+
+    With up to 4 tokens in a step, all numbers are the same as with single tokens.
+    """
+    checkpoint = make(tmp_path, case)
+    model = Model(tmp_path, max_context=256, max_seqs=2, max_tokens=128, kv_gb=0.05, **path)
+    rng = np.random.default_rng(seed)
+    tokens = rng.integers(0, VOCAB, 70)
+    start, most = int(rng.integers(1, 9)), 4 if seed < 3 else FEW
+
+    def step(own, tokens, at):
+        n = len(tokens)
+        slot = model.submit(
+            tokens,
+            np.arange(at, at + n),
+            [0] * n,
+            table(model, 3 * own, 3 * own + 1, 3 * own + 2),
+            range(n),
+            [0] * n,
+            [0] * n,
+            states=[(own, -1, 0, 0)],
+        )
+        model.wait(slot, n)
+        return [model.logits(slot, row).copy() for row in range(n)]
+
+    for own in range(2):
+        step(own, tokens[:start], 0)
+    want = [step(0, tokens[at : at + 1], at)[0] for at in range(start, len(tokens))]
+    at = start
+    while at < len(tokens):
+        n = min(int(rng.integers(1, most + 1)), len(tokens) - at)
+        right = int(rng.integers(1, n + 1))
+        guessed = tokens[at : at + n].copy()
+        guessed[right:] = rng.integers(0, VOCAB, n - right)
+        for got in step(1, guessed, at)[:right]:
+            if most == 4:
+                assert np.array_equal(got, want[at - start])
+            else:
+                close(got, checkpoint.forward(tokens[: at + 1])[-1])
+            at += 1
     model.close()
 
 

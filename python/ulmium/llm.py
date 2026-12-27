@@ -43,8 +43,6 @@ class LLM:
             self.model = Model(path, reserved=reserved, **options)
             if self.draft and self.model.config.vocab != self.draft.config.vocab:
                 raise EngineError("the draft model has other tokens than the model")
-            if self.draft and self.model.config.states:
-                raise EngineError("models with linear attention cannot use a draft model yet")
         except BaseException:
             if self.draft:
                 self.draft.close()

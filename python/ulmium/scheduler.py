@@ -19,7 +19,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .blocks import BlockPool
-from .engine import EngineError
+from .engine import FEW, EngineError
 
 STATE_GAP = 4  # keep a state if that can save a later request this many blocks of tokens
 
@@ -115,8 +115,9 @@ class Scheduler:
         self.steps: deque[Step] = deque()
         self.step_id = 0
         self.gpu_seconds = 0.0
-        # Linear attention cannot take back tokens that were guessed wrong.
-        self.guesser = None if self.has_states else guesser
+        self.guesser = guesser
+        # Linear attention cannot take back more than this.
+        self.most_guesses = FEW - 1 if self.has_states else self.max_outputs - 1
         self.guessed = self.accepted = 0  # tokens
 
     def add(self, request: Request):
@@ -450,6 +451,7 @@ class Scheduler:
         """
         r = self.running[0]
         most = min(r.max_tokens - len(r.output), self.max_outputs, self.max_tokens) - 1
+        most = min(most, self.most_guesses)
         guesses = self.guesser.guess(r, r.next_seeds(most + 1), most)
         n = len(guesses) + 1
         if not self._reserve(r, n, []):
@@ -462,6 +464,7 @@ class Scheduler:
             range(n),
             [0.0 if r.on_cpu else r.temperature] * n,
             r.next_seeds(n),
+            states=[(r.state, -1, 0, 0)],
         )
         self.step_id += 1
         sampled, seconds = self.model.wait(slot, n)
