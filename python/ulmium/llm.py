@@ -28,15 +28,14 @@ class LLM:
     >>> llm.generate(["The capital of France is"], max_tokens=16)
     """
 
-    def __init__(self, model: str, draft: str | None = None, guesses: int | None = None, **options):
+    def __init__(self, model: str, draft: str | None = None, guesses: int = GUESSES, **options):
         """draft is a small model with the same tokens, or a guesser trained for this model. While
         there is only one request, it guesses what the large one will say, which can then check
         several tokens at a time.
-        guesses is how many, from 1 to 7. Without it, a small model makes 3 and a trained guesser
-        4. More are faster for texts that are easy to guess, but with 6 or 7 the large model
-        rounds differently, which can change an answer.
+        guesses is how many, from 1 to 7. More than 4 are faster for texts that are easy to
+        guess, but with 6 or 7 the large model rounds differently, which can change an answer.
         """
-        if guesses is not None and not 1 <= guesses <= MOST_GUESSES:
+        if not 1 <= guesses <= MOST_GUESSES:
             raise EngineError(f"guesses must be from 1 to {MOST_GUESSES}")
         path = resolve(model)
         self.text = Text(path)
