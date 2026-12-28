@@ -5,13 +5,23 @@ from datetime import datetime
 from pathlib import Path
 
 import jinja2
-from jinja2.ext import loopcontrols
+from jinja2.ext import Extension, loopcontrols
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
 
 def _raise(message):
     raise ValueError(message)
+
+
+class Generation(Extension):
+    """Templates may mark what the model said, for training. Here it is text like any other."""
+
+    tags = frozenset({"generation"})
+
+    def parse(self, parser):
+        next(parser.stream)
+        return parser.parse_statements(["name:endgeneration"], drop_needle=True)
 
 
 class Text:
@@ -38,7 +48,7 @@ class Text:
         self.template = None
         if template:
             env = ImmutableSandboxedEnvironment(
-                trim_blocks=True, lstrip_blocks=True, extensions=[loopcontrols]
+                trim_blocks=True, lstrip_blocks=True, extensions=[loopcontrols, Generation]
             )
             env.filters["tojson"] = lambda v, indent=None: json.dumps(
                 v, ensure_ascii=False, indent=indent

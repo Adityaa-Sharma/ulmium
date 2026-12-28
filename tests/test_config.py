@@ -1,5 +1,6 @@
 """What the engine makes of a model's config.json. Runs without a GPU."""
 
+import jinja2
 import numpy as np
 import pytest
 
@@ -7,11 +8,13 @@ from ulmium.engine import (
     Config,
     EngineError,
     attention_kinds,
+    delta_gate,
     gemma3_config,
     inverse_frequencies,
     router_bits,
     state_bytes,
 )
+from ulmium.text import Generation
 
 GEMMA = {  # the attention of Gemma 4 26B-A4B, with fewer layers
     "num_attention_heads": 16,
@@ -46,6 +49,18 @@ HYBRID = {  # Qwen3.6-35B-A3B, also with fewer layers
         "partial_rotary_factor": 0.25,
     },
 }
+
+
+def test_gate_of_linear_attention():
+    assert not delta_gate({}) and not delta_gate({"output_gate_type": "swish"})
+    assert delta_gate({"output_gate_type": "sigmoid"})
+    with pytest.raises(EngineError, match="output_gate_type=tanh"):
+        delta_gate({"output_gate_type": "tanh"})
+
+
+def test_templates_that_mark_answers():
+    template = "a{% if x %}{%- generation -%} {{ x }} {%- endgeneration -%}{% endif %}c"
+    assert jinja2.Environment(extensions=[Generation]).from_string(template).render(x="b") == "abc"
 
 
 def sizes(kinds):

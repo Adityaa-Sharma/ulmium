@@ -19,6 +19,12 @@
 //   SPLIT    simdgroups that share the head elements of a query in prompt_attention
 //   ATTENTION_ONLY  for the layers of a model whose attention differs from the others'
 //   SOURCES  layers whose results a trained guesser reads, or 0 without one
+//   STREAMS  vectors of DIM that a token has between the layers, 1 in most models
+//   LOW, DOWN  what a mixer of streams squeezes them to, and that with its shares and padding
+//   LOOK_TABLES, LOOK_WIDTH, LOOK_STEP  tables that a layer looks the last tokens up in, or 0,
+//            the size of their rows, and how far apart the tokens of its convolution are
+//   INDEX_HEADS, INDEX_MOST  query heads that choose what attention reads, or 0, and how many
+//            groups of tokens they choose
 //   BLOCK    tokens per KV block
 //   MAX_BLOCKS  entries per sequence in the block table
 //   TENSOR   whether to build the kernels that use the GPU's neural accelerators
@@ -89,7 +95,8 @@ kernel void embed(device const uchar* w [[buffer(0)]],
 #if GEMMA
   v *= float(T(sqrt(float(DIM))));  // rounded like this in training too
 #endif
-  h[p.y * DIM + p.x] = T(v);
+#pragma clang loop unroll(full)
+  for (int s = 0; s < STREAMS; s++) h[(p.y * STREAMS + s) * DIM + p.x] = T(v);
 }
 
 // The activation function of the MLPs' gates.
@@ -1163,6 +1170,210 @@ kernel void add_mlps(device T* h [[buffer(0)]],
 }
 #endif
 
+#if STREAMS > 1
+// ---------------------------------------------------------------- streams
+
+// In models with hyper-connections, h has STREAMS vectors for every token. Attention and the
+// MLPs read a mixture of them. How much of each element comes from which stream depends on the
+// token, and so does how much of the result goes back into each of them:
+//   wide = norm(h) * weight, with a norm per stream
+//   x = mean over streams of sigmoid(up silu(down wide / STREAMS)) * wide
+//   h += 2 sigmoid(shares wide / STREAMS) * d
+// The matrix `down` has the rows of `shares` below its own LOW.
+constant constexpr int WIDE = DIM * STREAMS;
+using PerStream = vec<float, STREAMS>;
+
+// First adds what a part of a layer made to h: nothing (MADE = 0), what attention made (1), or
+// what the MLPs made (2), which is mixed + sigmoid(x . gate) * d. Then makes wide.
+template <int MADE>
+kernel void add_streams(device T* h [[buffer(0)]],
+                        device const T* d [[buffer(1)]],
+                        device const T* weight [[buffer(2)]],
+                        device T* wide [[buffer(3)]],
+                        device const float* shares [[buffer(4)]],
+                        device const T* mixed [[buffer(5)]],
+                        device const T* x [[buffer(6)]],
+                        device const float* gate [[buffer(7)]],
+                        uint tok [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]],
+                        threadgroup PerStream* sums [[threadgroup(0)]]) {
+  const int at = tok * DIM;
+  h += tok * WIDE;
+  wide += tok * WIDE;
+  float share = 1;
+  if (MADE == 2) {
+    float part = 0;
+    for (int i = tid; i < DIM; i += NORM_SGS * 32) part += float(x[at + i]) * gate[i];
+    share = sigmoid(add_threads(part, sg, (threadgroup float*)(sums + NORM_SGS)));
+  }
+  PerStream ss = 0;
+  for (int i = tid; i < DIM; i += NORM_SGS * 32) {
+    float made = 0;
+    if (MADE) made = share * float(d[at + i]);
+    if (MADE == 2) made += float(mixed[at + i]);
+#pragma clang loop unroll(full)
+    for (int s = 0; s < STREAMS; s++) {
+      float v = h[s * DIM + i];
+      if (MADE) {
+        const T sum = T(v + made * shares[tok * STREAMS + s]);
+        h[s * DIM + i] = sum;
+        v = sum;
+      }
+      ss[s] += v * v;
+    }
+  }
+  const PerStream inv = inverse_rms(ss, sg, sums);
+  for (int i = tid; i < DIM; i += NORM_SGS * 32)
+#pragma clang loop unroll(full)
+    for (int s = 0; s < STREAMS; s++)
+      wide[s * DIM + i] = T(float(h[s * DIM + i]) * inv[s] * float(weight[s * DIM + i]));
+}
+template [[host_name("norm_streams")]] kernel decltype(add_streams<0>) add_streams<0>;
+template [[host_name("add_attention_streams")]] kernel decltype(add_streams<1>) add_streams<1>;
+template [[host_name("add_mlp_streams")]] kernel decltype(add_streams<2>) add_streams<2>;
+
+// Takes apart what `down` made.
+kernel void squeeze(device const T* down [[buffer(0)]],
+                    device T* low [[buffer(1)]],
+                    device float* shares [[buffer(2)]],
+                    uint2 p [[thread_position_in_grid]]) {
+  const float v = float(down[p.y * DOWN + p.x]) / STREAMS;
+  if (p.x < LOW) low[p.y * LOW + p.x] = T(activate(v));
+  else shares[p.y * STREAMS + p.x - LOW] = 2 * sigmoid(v);
+}
+
+kernel void mix_streams(device const T* wide [[buffer(0)]],
+                        device const T* up [[buffer(1)]],
+                        device T* x [[buffer(2)]],
+                        uint2 p [[thread_position_in_grid]]) {
+  float sum = 0;
+#pragma clang loop unroll(full)
+  for (int s = 0; s < STREAMS; s++) {
+    const int at = (p.y * STREAMS + s) * DIM + p.x;
+    sum += sigmoid(up[at]) * float(wide[at]);
+  }
+  x[p.y * DIM + p.x] = T(sum / STREAMS);
+}
+#endif
+
+#if LOOK_TABLES
+// ---------------------------------------------------------------- lookups
+
+// Before one of its layers, Qwen4 adds what large tables say about the last tokens. The CPU
+// picks the rows and copies them here, still quantized, so the tables stay on the disk:
+//   value, key = matrices of the rows
+//   gate = root(norm(key) . norm(h) / sqrt(DIM)) per stream, where root keeps the sign
+//   made = sigmoid(gate) * value,  h += made + silu(convolution of norm(made))
+// The convolution covers LOOK_TAPS tokens that are LOOK_STEP apart. A ring per sequence has
+// what it needs of the tokens before a step, in the same way as for linear attention.
+constant constexpr int LOOK_TAPS = 4, LOOK_BACK = (LOOK_TAPS - 1) * LOOK_STEP;
+constant constexpr int LOOK_RING = LOOK_BACK + 8;  // FEW
+struct LookUse { int state, notes, keep_at, keep_in; };
+
+// A row has its weights, then its scales, then its biases.
+kernel void look_up(device const uchar* rows [[buffer(0)]],  // [token][LOOK_TABLES]
+                    device T* out [[buffer(1)]],
+                    uint2 p [[thread_position_in_grid]]) {
+  constexpr int WEIGHTS = LOOK_WIDTH * BITS / 8, GROUPS = LOOK_WIDTH / GROUP;
+  const int table = p.x / LOOK_WIDTH, i = p.x % LOOK_WIDTH;
+  rows += (ulong(p.y) * LOOK_TABLES + table) * (WEIGHTS + GROUPS * 4);
+  device const T* scales = (device const T*)(rows + WEIGHTS);
+  const float v = float(scales[i / GROUP]) * float(unpack(rows, i)) +
+                  float(scales[GROUPS + i / GROUP]);
+  out[p.y * (LOOK_TABLES * LOOK_WIDTH) + p.x] = T(v);
+}
+
+// Adds made to h, and leaves its norm in wide, which had the norm of h.
+kernel void gate_lookups(device T* h [[buffer(0)]],
+                         device const T* key [[buffer(1)]],
+                         device const T* value [[buffer(2)]],
+                         device T* wide [[buffer(3)]],
+                         device const T* key_norm [[buffer(4)]],
+                         device const T* made_norm [[buffer(5)]],
+                         uint tok [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]],
+                         uint sg [[simdgroup_index_in_threadgroup]],
+                         threadgroup PerStream* sums [[threadgroup(0)]]) {
+  h += tok * WIDE;
+  key += tok * WIDE;
+  wide += tok * WIDE;
+  value += tok * DIM;
+  PerStream squares = 0, dots = 0;
+  float ss = 0;
+  for (int i = tid; i < DIM; i += NORM_SGS * 32) {
+    ss += float(value[i]) * float(value[i]);
+#pragma clang loop unroll(full)
+    for (int s = 0; s < STREAMS; s++) {
+      const int at = s * DIM + i;
+      const float k = key[at];
+      squares[s] += k * k;
+      dots[s] += k * float(key_norm[at]) * float(wide[at]);
+    }
+  }
+  const PerStream inv = inverse_rms(squares, sg, sums);
+  dots = add_threads(dots, sg, sums + NORM_SGS) * inv * rsqrt(float(DIM));
+  ss = add_threads(ss, sg, (threadgroup float*)(sums + 2 * NORM_SGS)) / DIM;
+  const PerStream gate = sign(dots) * sqrt(max(abs(dots), 1e-6f));
+  const PerStream share = 1 / (1 + exp(-gate));
+  const PerStream inv_made = rsqrt(share * share * ss + EPS);
+  for (int i = tid; i < DIM; i += NORM_SGS * 32)
+#pragma clang loop unroll(full)
+    for (int s = 0; s < STREAMS; s++) {
+      const int at = s * DIM + i;
+      const float made = share[s] * float(value[i]);
+      h[at] = T(float(h[at]) + made);
+      wide[at] = T(made * inv_made[s] * float(made_norm[at]));
+    }
+}
+
+kernel void convolve_lookups(device const T* made [[buffer(0)]],
+                             device T* ring [[buffer(1)]],  // [state][LOOK_RING][WIDE]
+                             device const T* conv [[buffer(2)]],
+                             device T* h [[buffer(3)]],
+                             device const int* pos [[buffer(4)]],
+                             device const int* seq [[buffer(5)]],
+                             device const LookUse* uses [[buffer(6)]],
+                             uint2 p [[thread_position_in_grid]]) {
+  const int tok = p.y, at = pos[tok];
+  const LookUse use = uses[seq[tok]];
+  float sum = 0;
+#pragma clang loop unroll(full)
+  for (int i = 0; i < LOOK_TAPS; i++) {
+    const int back = (LOOK_TAPS - 1 - i) * LOOK_STEP;
+    if (back > at) continue;  // before the start of the text
+    // The tokens of a sequence follow each other in a step.
+    const bool here = back <= tok && seq[tok - back] == seq[tok];
+    const float v = here ? made[(tok - back) * WIDE + p.x]
+                         : ring[(ulong(use.state) * LOOK_RING + (at - back) % LOOK_RING) * WIDE + p.x];
+    sum += v * float(conv[p.x * LOOK_TAPS + i]);
+  }
+  h[tok * WIDE + p.x] = T(float(h[tok * WIDE + p.x]) + activate(sum));
+  // Whoever goes on from a state that is kept needs what comes before this step too.
+  if (!use.keep_at || (tok && seq[tok - 1] == seq[tok])) return;
+  for (int q = max(0, use.keep_at - LOOK_BACK); q < at; q++)
+    ring[(ulong(use.keep_in) * LOOK_RING + q % LOOK_RING) * WIDE + p.x] =
+        ring[(ulong(use.state) * LOOK_RING + q % LOOK_RING) * WIDE + p.x];
+}
+
+// Then nobody reads the ring any more, so it can take the last tokens of every sequence.
+kernel void keep_lookups(device const T* made [[buffer(0)]],
+                         device T* ring [[buffer(1)]],
+                         device const int* pos [[buffer(4)]],
+                         device const int* seq [[buffer(5)]],
+                         device const LookUse* uses [[buffer(6)]],
+                         constant int& tokens [[buffer(7)]],
+                         uint2 p [[thread_position_in_grid]]) {
+  const int tok = p.y, at = pos[tok], later = tok + LOOK_RING;
+  const LookUse use = uses[seq[tok]];
+  const T v = made[tok * WIDE + p.x];
+  if (later >= tokens || seq[later] != seq[tok])
+    ring[(ulong(use.state) * LOOK_RING + at % LOOK_RING) * WIDE + p.x] = v;
+  if (at < use.keep_at && at >= use.keep_at - LOOK_BACK)
+    ring[(ulong(use.keep_in) * LOOK_RING + at % LOOK_RING) * WIDE + p.x] = v;
+}
+#endif
+
 #if EXPERTS && !GEMMA
 // For layers where every token also goes through one more expert, which made d. A gate vector
 // decides from the MLPs' input x how much that counts:
@@ -1210,6 +1421,39 @@ kernel void swiglu(device const T* gate [[buffer(0)]],
 // pairs by expert into tiles of up to ROWS pairs. A tile has one expert, and an expert with
 // more pairs has several tiles, one after the other.
 struct Tile { uint expert, count; };
+
+// The router's scores if its matrix is not quantized. Four experts for up to TOKENS tokens.
+template <int TOKENS>
+kernel void dense_router(device const vec<T, 4>* w [[buffer(0)]],
+                         device const vec<T, 4>* x [[buffer(1)]],
+                         device T* scores [[buffer(2)]],
+                         uint2 tg [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+#pragma METAL fp math_mode(safe)
+  float acc[TOKENS][4] = {};
+  w += tg.x * DIM;  // 4 rows of DIM / 4
+  x += tg.y * TOKENS * (DIM / 4);
+  for (int j = lane; j < DIM / 4; j += 32) {
+    float4 row[4];
+#pragma clang loop unroll(full)
+    for (int o = 0; o < 4; o++) row[o] = float4(w[o * (DIM / 4) + j]);
+#pragma clang loop unroll(full)
+    for (int t = 0; t < TOKENS; t++) {
+      const float4 v = float4(x[t * (DIM / 4) + j]);
+#pragma clang loop unroll(full)
+      for (int o = 0; o < 4; o++) acc[t][o] += dot(row[o], v);
+    }
+  }
+#pragma clang loop unroll(full)
+  for (int t = 0; t < TOKENS; t++)
+#pragma clang loop unroll(full)
+    for (int o = 0; o < 4; o++) {
+      const float sum = simd_sum(acc[t][o]);
+      if (lane == 0) scores[(tg.y * TOKENS + t) * EXPERTS + tg.x * 4 + o] = T(sum);
+    }
+}
+template [[host_name("dense_router1")]] kernel decltype(dense_router<1>) dense_router<1>;
+template [[host_name("dense_router4")]] kernel decltype(dense_router<4>) dense_router<4>;
 
 // Picks the experts, and fills pairs [tile][ROWS] and tiles. One threadgroup does the whole
 // step, because the rest of the GPU has nothing to do until it is done.
@@ -1616,7 +1860,12 @@ inline void remember(device const T* inputs, device T* ring, int head, uint lane
 inline Four finish_head(float4 y, device const T* norm, device const T* gate, uint lane) {
   const float inv = rsqrt(simd_sum(dot(y, y)) / CELL + EPS);
   const float4 weight = float4(*(device const packed_vec<T, 4>*)(norm + lane * 4));
-  return Four(y * inv * weight * activate(float4(((device const Four*)gate)[lane])));
+  const float4 x = float4(((device const Four*)gate)[lane]);
+#if DELTA_SIGMOID
+  return Four(y * inv * weight / (1 + exp(-x)));
+#else
+  return Four(y * inv * weight * activate(x));
+#endif
 }
 
 // What a threadgroup of delta_few has of one token.
@@ -1945,7 +2194,8 @@ kernel void delta_gate(device const Four* y [[buffer(0)]],
 
 constant constexpr int PER = HEAD_DIM / 32;  // head elements per simd lane
 
-// One lane's share of a head vector after optional RMS norm and rotary embedding.
+// One lane's share of a head vector after optional RMS norm and rotary embedding. Models with
+// BIAS have a number to add to every element instead of a norm.
 inline void head_vector(device const T* v, device const T* norm, device const float* inv_freq,
                         float pos, uint lane, thread float* out) {
   float inv = 1.0f;
@@ -1962,6 +2212,9 @@ inline void head_vector(device const T* v, device const T* norm, device const fl
 #if QK_NORM
     a *= gain(norm[e]);
     b *= gain(norm[o]);
+#elif BIAS
+    a += float(norm[e]);
+    b += float(norm[o]);
 #endif
     if (e >= ROTARY) {
       out[i] = a;
@@ -1986,19 +2239,25 @@ kernel void kv_write(device const T* k [[buffer(0)]],
                      device const int* tables [[buffer(6)]],
                      device T* kc [[buffer(7)]],
                      device T* vc [[buffer(8)]],
+#if BIAS
+                     device const T* v_bias [[buffer(9)]],
+#endif
                      uint2 tg [[threadgroup_position_in_grid]],
                      uint lane [[thread_index_in_simdgroup]]) {
   const int src = (tg.y * KV_HEADS + tg.x) * HEAD_DIM;
   const int p = pos[tg.y];
   const ulong dst = kv_offset(tables + seq[tg.y] * MAX_BLOCKS, p, tg.x) + lane * PER;
   float r[PER];
-  head_vector(k + src, norm, inv_freq, float(p), lane, r);
+  head_vector(k + src, norm + (BIAS ? tg.x * HEAD_DIM : 0), inv_freq, float(p), lane, r);
   v += src + lane * PER;
 #if GEMMA == 4  // values have a norm without weights
   float ss = 0;
   for (int i = 0; i < PER; i++) ss += float(v[i]) * float(v[i]);
   const float inv = rsqrt(simd_sum(ss) / HEAD_DIM + EPS);
   for (int i = 0; i < PER; i++) vc[dst + i] = T(float(v[i]) * inv);
+#elif BIAS
+  v_bias += tg.x * HEAD_DIM + lane * PER;
+  for (int i = 0; i < PER; i++) vc[dst + i] = T(float(v[i]) + float(v_bias[i]));
 #else
   for (int i = 0; i < PER; i++) vc[dst + i] = v[i];
 #endif
@@ -2020,9 +2279,179 @@ kernel void rotate(device const T* q [[buffer(0)]],
                    uint lane [[thread_index_in_simdgroup]]) {
   const int src = (tg.y * HEADS + tg.x) * HEAD_DIM;
   float r[PER];
+  norm += BIAS ? tg.x * HEAD_DIM : 0;
   head_vector(q + src * (GATED ? 2 : 1), norm, inv_freq, float(pos[tg.y]), lane, r);
   for (int i = 0; i < PER; i++) out[src + lane * PER + i] = T(r[i] * SCORE_SCALE);
 }
+
+// Whether these kernels only read the tokens that choose_groups chose.
+constant bool CHOOSE [[function_constant(7)]];
+
+#if INDEX_HEADS
+// In long texts, the full attention of Qwen4 only reads the groups of POOL tokens that matter
+// most to a token. A smaller attention decides that: each group has the mean of its tokens'
+// keys, and its score is the sum over INDEX_HEADS queries of what is positive of query . key.
+// A token reads the INDEX_MOST best of the groups that are complete, and the one that is not.
+constant constexpr int INDEX_DIM = 128, POOL = 4;
+
+// A lane's part of a vector after norm and rotation, like head_vector. Metal has no lambda
+// expressions, so v(e) gives its elements.
+template <typename Values>
+inline float4 index_vector(Values v, device const T* norm, device const float* inv_freq,
+                           float pos, uint lane) {
+  constexpr int HALF = ROTARY / 2;
+  float4 a, b;
+  int other[4];
+#pragma clang loop unroll(full)
+  for (int i = 0; i < 4; i++) {
+    const int e = lane * 4 + i;
+    other[i] = e >= ROTARY ? e : e < HALF ? e + HALF : e - HALF;
+    a[i] = v(e);
+    b[i] = v(other[i]);
+  }
+  const float inv = rsqrt(simd_sum(dot(a, a)) / INDEX_DIM + EPS);
+#pragma clang loop unroll(full)
+  for (int i = 0; i < 4; i++) {
+    const int e = lane * 4 + i;
+    a[i] *= inv * float(norm[e]);
+    if (e >= ROTARY) continue;
+    float cs, sn = sincos(pos * inv_freq[e % HALF], cs);
+    const float turned = b[i] * inv * float(norm[other[i]]);
+    a[i] = e < HALF ? a[i] * cs - turned * sn : a[i] * cs + turned * sn;
+  }
+  return a;
+}
+
+struct One {
+  device const T* v;
+  float operator()(int e) const { return v[e]; }
+};
+struct Pooled {
+  device const T* v[POOL];
+  float operator()(int e) const {
+    float sum = 0;
+#pragma clang loop unroll(full)
+    for (int i = 0; i < POOL; i++) sum += float(v[i][e]);
+    return T(sum / POOL);
+  }
+};
+
+// Makes the queries, keeps the keys, and pools those of a group with its last token.
+kernel void index_tokens(device const T* made [[buffer(0)]],  // [token][queries, then key]
+                         device const T* q_norm [[buffer(1)]],
+                         device const T* k_norm [[buffer(2)]],
+                         device const float* inv_freq [[buffer(3)]],
+                         device const int* pos [[buffer(4)]],
+                         device const int* seq [[buffer(5)]],
+                         device const int* tables [[buffer(6)]],
+                         device T* keys [[buffer(7)]],     // [block][BLOCK][INDEX_DIM]
+                         device T* pools [[buffer(8)]],    // [block][BLOCK / POOL][INDEX_DIM]
+                         device T* queries [[buffer(9)]],  // [token][INDEX_HEADS][INDEX_DIM]
+                         uint2 tg [[threadgroup_position_in_grid]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int WIDTH = (INDEX_HEADS + 1) * INDEX_DIM;
+  const int tok = tg.y, head = tg.x, p = pos[tok];
+  using Part = vec<T, 4>;
+  if (head < INDEX_HEADS) {
+    const float4 q = index_vector(One{made + tok * WIDTH + head * INDEX_DIM}, q_norm, inv_freq,
+                                  float(p), lane);
+    ((device Part*)(queries + (tok * INDEX_HEADS + head) * INDEX_DIM))[lane] = Part(q);
+    return;
+  }
+  const ulong block = tables[seq[tok] * MAX_BLOCKS + p / BLOCK];
+  made += tok * WIDTH + INDEX_HEADS * INDEX_DIM;
+  keys += block * BLOCK * INDEX_DIM;
+  ((device Part*)(keys + p % BLOCK * INDEX_DIM))[lane] = ((device const Part*)made)[lane];
+  if (p % POOL < POOL - 1) return;
+  Pooled group;
+#pragma clang loop unroll(full)
+  for (int i = 0; i < POOL; i++) {
+    const int back = POOL - 1 - i;  // earlier tokens may be from earlier steps
+    const bool here = back <= tok && seq[tok - min(back, tok)] == seq[tok];
+    group.v[i] = here ? made - back * WIDTH : keys + (p - back) % BLOCK * INDEX_DIM;
+  }
+  const float4 k = index_vector(group, k_norm, inv_freq, float(p - POOL + 1), lane);
+  pools += (block * (BLOCK / POOL) + p % BLOCK / POOL) * INDEX_DIM;
+  ((device Part*)pools)[lane] = Part(k);
+}
+
+// Fills chosen, which has a byte per block of a token's sequence and in it a bit per group. A
+// threadgroup does one token.
+kernel void choose_groups(device const T* queries [[buffer(0)]],
+                          device const T* pools [[buffer(1)]],
+                          device const int* pos [[buffer(2)]],
+                          device const int* seq [[buffer(3)]],
+                          device const int* tables [[buffer(4)]],
+                          device uchar* chosen [[buffer(5)]],  // [token][MAX_BLOCKS]
+                          device uint* scores [[buffer(6)]],   // [threadgroup][groups]
+                          constant int& first [[buffer(7)]],
+                          uint tg [[threadgroup_position_in_grid]],
+                          uint tid [[thread_index_in_threadgroup]],
+                          uint threads [[threads_per_threadgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]],
+                          uint sgs [[simdgroups_per_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]],
+                          threadgroup uint4* counts [[threadgroup(0)]]) {
+  constexpr int PER_BLOCK = BLOCK / POOL;
+  const int tok = first + tg, p = pos[tok], groups = (p + 1) / POOL, blocks = p / BLOCK + 1;
+  chosen += ulong(tok) * MAX_BLOCKS;
+  if (groups <= INDEX_MOST) {
+    for (int b = tid; b < blocks; b += threads) chosen[b] = 0xff;
+    return;
+  }
+  device const int* table = tables + seq[tok] * MAX_BLOCKS;
+  scores += ulong(tg) * MAX_BLOCKS * PER_BLOCK;
+  float4 q[INDEX_HEADS];
+#pragma clang loop unroll(full)
+  for (int h = 0; h < INDEX_HEADS; h++)
+    q[h] = float4(((device const vec<T, 4>*)(queries + (tok * INDEX_HEADS + h) * INDEX_DIM))[lane]);
+  for (int g = sg; g < groups; g += sgs) {
+    const ulong at = ulong(table[g / PER_BLOCK]) * PER_BLOCK + g % PER_BLOCK;
+    const float4 k = float4(((device const vec<T, 4>*)(pools + at * INDEX_DIM))[lane]);
+    float sum = 0;
+#pragma clang loop unroll(full)
+    for (int h = 0; h < INDEX_HEADS; h++) sum += max(0.0f, simd_sum(dot(q[h], k)));
+    if (lane == 0) scores[g] = as_type<uint>(sum);  // which has the same order
+  }
+  threadgroup_barrier(mem_flags::mem_device);
+
+  // The largest number that INDEX_MOST scores reach, found two bits at a time.
+  uint least = 0, above = 0;  // above is how many scores pass it
+  for (int shift = 30; shift >= 0; shift -= 2) {
+    const uint3 tries = least + (uint3(1, 2, 3) << shift);
+    uint3 count = 0;
+    for (int g = tid; g < groups; g += threads) count += uint3(scores[g] >= tries);
+    counts[sg] = uint4(simd_sum(count), 0);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint3 all = 0;
+    for (uint i = 0; i < sgs; i++) all += counts[i].xyz;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int step = all.z >= INDEX_MOST ? 3 : all.y >= INDEX_MOST ? 2 : all.x >= INDEX_MOST;
+    if (step < 3) above = all[step];
+    least += uint(step) << shift;
+  }
+  // Of the scores that equal it, the first ones come in.
+  const int part = (blocks + 4 * int(sgs) - 1) / (4 * int(sgs)) * 32;  // groups per simdgroup
+  const int start = sg * part, stop = min(start + part, groups);
+  uint same = 0;
+  for (int g = start + lane; g < stop; g += 32) same += scores[g] == least;
+  counts[sg].x = simd_sum(same);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint before = above;
+  for (uint i = 0; i < sg; i++) before += counts[i].x;
+  for (int from = start; from < min(start + part, blocks * PER_BLOCK); from += 32) {
+    const int g = from + lane;
+    const uint score = g < groups ? scores[g] : 0;
+    const uint equal = g < groups && score == least;
+    const uint rank = before + simd_prefix_exclusive_sum(equal);
+    const bool in = g >= groups || score > least || (equal && rank < INDEX_MOST);
+    before += simd_sum(equal);
+    const uint bits = simd_or(uint(in) << lane);
+    const int b = from / PER_BLOCK + lane;
+    if (lane < 32 / PER_BLOCK && b < blocks) chosen[b] = bits >> (lane * PER_BLOCK);
+  }
+}
+#endif
 
 // The first position that a token attends to.
 inline int first_seen(int pos) { return WINDOW ? max(0, pos - WINDOW + 1) : 0; }
@@ -2088,6 +2517,7 @@ kernel void attention(device const T* q [[buffer(0)]],
 #if GATED
                       device const T* gated [[buffer(8)]],
 #endif
+                      device const uchar* chosen [[buffer(9), function_constant(CHOOSE)]],
                       uint2 tg [[threadgroup_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]],
                       uint sg [[simdgroup_index_in_threadgroup]],
@@ -2116,6 +2546,9 @@ kernel void attention(device const T* q [[buffer(0)]],
   const int first = first_seen(p);
   // Two keys must be in the same KV block, so they start at an even one.
   for (int j = first / TURN * TURN + sg * TURN; j <= p; j += sgs * TURN) {
+#if INDEX_HEADS
+    if (CHOOSE && !(chosen[tok * MAX_BLOCKS + j / BLOCK] >> (j % BLOCK / POOL) & 1)) continue;
+#endif
     const ulong at = kv_offset(table, j, kv_head) + lane * PER;
     if (j >= first && j + TURN - 1 <= p) attend<TURN>(kc, vc, at, qv, run);
     else attend<1>(kc, vc, at + (j < first ? HEAD_DIM : 0), qv, run);
@@ -2207,6 +2640,7 @@ kernel void prompt_attention(device const T* q [[buffer(0)]],
 #if GATED
                              device const T* gated [[buffer(8)]],
 #endif
+                             device const uchar* chosen [[buffer(9), function_constant(CHOOSE)]],
 #if SPLIT > 1
                              threadgroup float* sums [[threadgroup(0)]],
 #endif
@@ -2263,7 +2697,16 @@ kernel void prompt_attention(device const T* q [[buffer(0)]],
   out += (tok + row) * STRIDE + head * HEAD_DIM + part_at + col;
   kc += part_at + col;
   vc += part_at + col;
+  int turns = 0;
   for (int b = first; b < blocks; b++) {
+#if INDEX_HEADS
+    uint2 seen = 0;  // the groups that each row reads
+    if (CHOOSE) {
+      seen.x = chosen[(tok + row) * MAX_BLOCKS + b];
+      seen.y = chosen[(tok + row + 8) * MAX_BLOCKS + b];
+      if (!simd_any(any(used && seen != 0))) continue;
+    }
+#endif
     const ulong at = ((ulong(table[b]) * KV_HEADS + kv_head) * BLOCK + row) * HEAD_DIM;
 #pragma clang loop unroll(full)
     for (int i = 0; i < BLOCK / 2; i++) s[i] = 0;
@@ -2275,7 +2718,7 @@ kernel void prompt_attention(device const T* q [[buffer(0)]],
     }
 #if SPLIT > 1
     // Two buffers in turns, so that nobody waits for the others to finish reading.
-    threadgroup float* turn = sums + b % 2 * SPLIT * 32 * (BLOCK / 2);
+    threadgroup float* turn = sums + turns++ % 2 * SPLIT * 32 * (BLOCK / 2);
 #pragma clang loop unroll(full)
     for (int i = 0; i < BLOCK / 2; i++) turn[(sg * 32 + lane) * (BLOCK / 2) + i] = s[i];
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2295,6 +2738,15 @@ kernel void prompt_attention(device const T* q [[buffer(0)]],
         if (key > p || (WINDOW && key < first_seen(p))) s[i] = LOWEST;
       }
     }
+#if INDEX_HEADS
+    if (CHOOSE) {
+#pragma clang loop unroll(full)
+      for (int i = 0; i < BLOCK / 2; i++) {
+        const int key = i / 8 * 16 + col + i % 4;
+        if (!(seen[i / 4 % 2] >> (key / POOL) & 1)) s[i] = LOWEST;
+      }
+    }
+#endif
     float2 top = LOWEST;
 #pragma clang loop unroll(full)
     for (int i = 0; i < BLOCK / 2; i++) top[i / 4 % 2] = max(top[i / 4 % 2], float(s[i]));
@@ -2360,7 +2812,7 @@ kernel void gather(device const T* x [[buffer(0)]],
 kernel void keep(device const T* h [[buffer(0)]],
                  device T* out [[buffer(1)]],
                  uint2 p [[thread_position_in_grid]]) {
-  out[p.y * DIM + p.x] = h[p.y * DIM + p.x];
+  out[p.y * DIM * STREAMS + p.x] = h[p.y * DIM * STREAMS + p.x];
 }
 
 inline uint hash(uint x) {

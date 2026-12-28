@@ -32,11 +32,29 @@ typedef struct {
   int32_t source[ULM_SOURCES];  // which ones, in this order
 } ulm_guesser;
 
+#define ULM_TABLES 32
+#define ULM_NGRAM 4
+
+// Tables that one layer looks the last tokens of a text up in, as Qwen4 does. They stay in the
+// file, and the CPU reads the rows that a step needs. Every token gets one row of each table:
+// with t[0] as the token and t[i] as the i-th before it, the first `each` tables use t[0] and
+// t[1], the next ones also t[2], and so on. The row is the xor of all t[i] * factor[i] modulo
+// the table's rows. From before the start of the text or an `end` token, only `end` is seen.
+typedef struct {
+  int32_t layer;  // which adds what it finds before its attention
+  int32_t size;   // tokens that make a row, or 0 for models without tables
+  int32_t each, width;  // width is the numbers in a row
+  int32_t end;
+  uint64_t factor[ULM_NGRAM];
+  int64_t rows[ULM_TABLES];  // of (size - 1) * each tables
+} ulm_lookup;
+
 typedef struct {
   ulm_attention attention[ULM_KINDS];
   int32_t kinds;  // how many of these the model has
   int32_t vocab, dim, hidden, layers, heads;
   int32_t bits, group, qk_norm, bfloat;
+  int32_t bias;          // queries, keys and values have one, and then no norm
   int32_t block_tokens;  // tokens per KV block
   int32_t blocks;        // KV blocks in the pool, until ulm_grow
   int32_t max_blocks;    // block table entries per sequence
@@ -52,11 +70,18 @@ typedef struct {
   int32_t gated;         // queries come with a gate for what attention makes of them
   int32_t delta_keys;    // query and key heads of linear attention, or 0
   int32_t delta_values;  // its value heads
+  int32_t delta_sigmoid; // the gate of its answers is a sigmoid, not a SiLU
   int32_t states;        // sequences that can have a state for it at the same time
+  int32_t dense_router;  // the matrix that picks the experts is not quantized
+  int32_t streams;       // vectors that a token has between the layers (hyper-connections), or 1
+  int32_t squeezed;      // size of what their mixtures are made from
+  int32_t index_heads;   // of the small attention that picks what the full one reads, or 0
+  int32_t index_most;    // groups of 4 tokens that it picks
   float eps;
   float softcap;         // limit of the logits, or 0
   float score_scale;     // of the attention scores, or 0 for 1 / sqrt(head_dim)
   ulm_guesser guesser;
+  ulm_lookup lookup;
 } ulm_config;
 
 typedef struct {
@@ -88,7 +113,7 @@ void ulm_destroy(ulm_engine* e);
 // Adds a safetensors file whose tensor data starts at data_start. Returns its index, or -1.
 int ulm_add_file(ulm_engine* e, const char* path, uint64_t data_start);
 // Names a tensor of size bytes at an offset from data_start. Those of the guesser start with
-// "guesser.". Its matrices are not quantized yet, but bfloat.
+// "guesser.". Its matrices are not quantized yet, but bfloat. Tables for lookups stay in the file.
 int ulm_set_tensor(ulm_engine* e, const char* name, int file, uint64_t offset, uint64_t size);
 // Loads the tensors, checks that every weight is present and compiles the pipelines.
 int ulm_finalize(ulm_engine* e);
@@ -131,7 +156,7 @@ int ulm_guess(ulm_engine* e, int token, int pos, const int32_t* table, int size,
 // steps. So wait for a step and read them before submitting the next. Changing it needs no
 // step in flight.
 int ulm_set_trace(ulm_engine* e, int on);
-// What the last step with n tokens kept: [layers + 1][n][dim], from the first layer's input
+// What the last step with n tokens kept: [layers + 1][n][streams][dim], from the first layer's input
 // to the last one's output, before the final norm. Null unless ulm_set_trace is on.
 const uint16_t* ulm_trace(ulm_engine* e);
 
