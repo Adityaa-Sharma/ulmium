@@ -5,7 +5,7 @@ of memory and macOS 27.3. It was on AC power with low power mode off.
 
 | Engine | Version |
 |---|---|
-| Ulmium | commit `e0bce11` for text with Qwen3-0.6B and 4B, `11fa6ff` for Gemma 4, Qwen3-30B-A3B, Qwen3.6 and Qwen3.8, `e724a9e` for Gemma 3, `30d2015` for a draft model and a trained guesser, `5629370` for more guesses |
+| Ulmium | commit `e0bce11` for text with Qwen3-0.6B and 4B, `11fa6ff` for Gemma 4, Qwen3-30B-A3B, Qwen3.6 and Qwen3.8, `e724a9e` for Gemma 3, `30d2015` for a draft model, `2858cb1` for a trained guesser, `5629370` for more guesses |
 | mlx-lm | 0.32.2, with MLX 0.33.0 |
 | vLLM | 0.35.0, with vllm-metal 0.35.0 and MLX 0.32.5 |
 | llama.cpp | b13712, the official macOS arm64 release |
@@ -264,43 +264,53 @@ to say whether the quality differs.
 ## With a trained guesser
 
 `--draft` also takes a DFlash 2 guesser, which was trained for one large model and reads what that
-model makes of the text. Here `incoai/Qwen3.8-27B-DFlash2` guesses 4 tokens at a time for
+model makes of the text. Here `incoai/Qwen3.8-27B-DFlash2` guesses 7 tokens at a time for
 Qwen3.8-27B, with the same 13 prompts as above, at temperature 0 and on AC power. The other tools
 used the same files. "Same answers" compares each tool with its own answers without guessing.
 
 | Engine | Tokens per second | Same answers |
 |---|---|---|
 | Ulmium | 9.7 | |
-| Ulmium, 4 guesses (default) | 24.6 | **13 of 13** |
+| Ulmium, 7 guesses (default) | **28.5** | **13 of 13** |
 | mlx-lm | 9.8 | |
-| dflash, 3 guesses | 19.4 | 5 of 13 |
+| mlx-dspark, 7 guesses (default) | 27.6 | 8 of 13 |
 | dflash, 7 guesses (default) | 24.0 | 6 of 13 |
-| mlx-dspark, 3 guesses | 21.5 | 7 of 13 |
-| mlx-dspark, 7 guesses (default) | **27.4** | 8 of 13 |
 
-Two runs each. Ulmium and mlx-dspark's default ran in turns at commit `30d2015`, the other rows
-earlier the same night. Over that night, Ulmium with 4 guesses gave 24.5 to 26.1, and mlx-dspark's
-default 26.5 to 27.8. This is Ulmium without the guesser, with it, and mlx-dspark at its default:
+Ulmium and mlx-dspark ran three times each with guesses, in turns, on 28 December 2026: 28.6, 28.5
+and 28.4 against 27.6 every time. The rows without guesses are one run each. dflash ran twice the
+night before. A later single run of Ulmium gave 28.1. These are the averages of Ulmium and
+mlx-dspark, both with the guesser. Without it, all texts run at about the same speed:
 
 | Text | Tokens per second |
 |---|---|
-| Writing code | 9.7 / 29.7 / **31.7** |
-| Explanation | 9.8 / 24.2 / **25.3** |
-| Story | 9.7 / **18.5** / 16.8 |
-| List | 9.7 / 18.2 / **20.1** |
-| Translation | 9.4 / **19.7** / 19.2 |
-| Maths | 9.7 / 31.2 / **43.0** |
-| Changing given code | 9.6 / 34.0 / **54.1** |
-| Summary | 9.6 / 25.4 / **26.2** |
+| Writing code | **32.4** / 31.6 |
+| Explanation | **26.8** / 25.2 |
+| Story | **19.4** / 16.9 |
+| List | 19.7 / **20.3** |
+| Translation | **20.0** / 19.4 |
+| Maths | **44.3** / 43.7 |
+| Changing given code | **55.4** / 54.8 |
+| Summary | 26.1 / **26.5** |
 
+- **Close to even.** Overall the lead is about 3%. It comes from stories, explanations,
+  translations and code. Maths and changing given code are about 1% ahead, and lists and summaries
+  1 to 3% behind. The two tools' answers differ in about half of the prompts, so a part of each
+  difference is a different text. That matters most for the story, which is a single prompt.
 - **Changed answers.** Where the other tools' answers first differed, the two words were nearly
-  tied, so this is rounding and not a fault. Ulmium's steps of up to 6 tokens round exactly like
-  single ones.
-- **More guesses.** With 5, Ulmium gave 24.5 and 24.6, and 25.7 and 26.1 with 4 in the same
-  session. A step of 6 tokens takes 126 ms on the GPU, one of 5 takes 107, and one of 1 takes 102.
-- **Memory.** At its peak, Ulmium took 21.5 GB with the guesser and 20.9 without, with room for
-  2,048 tokens per request. mlx-dspark took about 25 GB, and dflash 21.0.
-- **Versions.** mlx-dspark 0.21.4 and dflash 0.1.1, called from Python with MLX 0.32.5.
+  tied, so this is rounding and not a fault. Ulmium's steps of up to 8 tokens of this model add up
+  integers, so they round exactly like single ones.
+- **Accuracy.** That is as good as the rounding before it. Over nine texts of 3,072 tokens, the
+  perplexity is 0.06% above that of a run in 32 bits with the same weights, and was 0.05% above it
+  before, with a standard error of 0.03%.
+- **Fewer guesses.** In an earlier session, 4, 5 and 6 guesses gave 23.5, 25.1 and 26.5 tokens per
+  second and 7 gave 27.4, two runs each. They still included guesses from repeated text, which
+  Ulmium now leaves to the trained guesser, because it is right more often.
+- **Time per step.** On the GPU, a step of 1 token takes 101 ms, one of 4 takes 115 and one of 8
+  takes 117. The guesser takes another 13.
+- **Memory.** At its peak, Ulmium took 21.7 GB with the guesser and 21.0 without, with room for
+  2,048 tokens per request. mlx-dspark took 23.7 GB, mlx-lm 16.4 and dflash 21.0.
+- **Versions.** mlx-dspark 0.21.4 and dflash 0.1.1, called from Python with MLX 0.32.5, and
+  mlx-lm 0.32.2.
 
 ## Images and videos
 
