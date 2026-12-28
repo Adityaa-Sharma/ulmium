@@ -71,6 +71,7 @@ struct Layer {
   Linear gate, up, down;                               // the plain MLP, if there is one
   Linear router, expert_gate, expert_up, expert_down;  // the experts, if there are any
   Span attention_norm, mlp_norm, q_norm, k_norm;
+  Span q_bias, k_bias, v_bias;  // instead of the norms of queries and keys, in some models
   // Only in Gemma: norms for what each part of the layer made and for what the router and
   // the experts read, and scales for the experts' shares and for the layer.
   Span after_attention, after_plain, after_experts, after_mlps, router_norm, expert_norm;
@@ -738,13 +739,14 @@ void encode_kv(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, int n) {
   [e setComputePipelineState:a.kv_write];
   bind(e, 0, m->k);
   bind(e, 1, a.c.shared_values ? m->k : m->v);
-  bind(e, 2, l.k_norm.buffer ? l.k_norm : l.attention_norm);
+  bind(e, 2, l.k_norm.buffer ? l.k_norm : l.k_bias.buffer ? l.k_bias : l.attention_norm);
   bind(e, 3, a.inv_freq);
   bind(e, 4, s.pos);
   bind(e, 5, s.seq);
   bind(e, 6, s.tables);
   bind(e, 7, l.keys);
   bind(e, 8, l.values);
+  if (l.v_bias.buffer) bind(e, 9, l.v_bias);
   [e dispatchThreadgroups:MTLSizeMake(a.c.kv_heads, n, 1)
       threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
 }
@@ -762,7 +764,7 @@ void encode_attention(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, i
   encode_kv(m, e, l, s, n);
   [e setComputePipelineState:a.rotate];
   bind(e, 0, m->q);
-  bind(e, 1, l.q_norm.buffer ? l.q_norm : l.attention_norm);
+  bind(e, 1, l.q_norm.buffer ? l.q_norm : l.q_bias.buffer ? l.q_bias : l.attention_norm);
   bind(e, 2, a.inv_freq);
   bind(e, 3, s.pos);
   bind(e, 4, m->rotated);
@@ -1387,6 +1389,9 @@ bool find_attention(ulm_engine* m, const std::string& layer, Layer& l) {
          m->find(p + "k_proj", c.dim, kv_out, l.k, kAlone) &&
          (a.shared_values || m->find(p + "v_proj", c.dim, kv_out, l.v, kAlone)) &&
          m->find(p + "o_proj", q_out, c.dim, l.o, kAlone) &&
+         (!c.bias || (m->find(p + "q_proj.bias", q_out * 2, l.q_bias) &&
+                      m->find(p + "k_proj.bias", kv_out * 2, l.k_bias) &&
+                      m->find(p + "v_proj.bias", kv_out * 2, l.v_bias))) &&
          (!c.qk_norm || (m->find(p + "q_norm.weight", a.head_dim * 2, l.q_norm) &&
                          m->find(p + "k_norm.weight", a.head_dim * 2, l.k_norm)));
 }
@@ -1424,12 +1429,13 @@ NSString* macros(const ulm_config& c, const Attention& a, int bits, bool attenti
                         "#define CHOSEN %d\n#define GEMMA %d\n#define SOFTCAP %.9ef\n"
                         "#define ROTARY %d\n#define GATED %d\n#define DELTA_KEYS %d\n"
                         "#define DELTA_VALUES %d\n#define ATTENTION_ONLY %d\n"
-                        "#define SCORE_SCALE %.9ef\n#define SOURCES %d\n",
+                        "#define SCORE_SCALE %.9ef\n#define SOURCES %d\n#define BIAS %d\n",
                        c.bfloat ? "bfloat" : "half", bits, c.group, c.dim, a.heads, a.c.kv_heads,
                        a.c.head_dim, a.c.window, c.vocab, c.qk_norm, c.eps, a.share, a.split,
                        c.block_tokens, c.max_blocks, c.experts, c.chosen, c.gemma, c.softcap,
                        a.c.rotary, a.gated, c.delta_keys, c.delta_values, attention_only,
-                       c.score_scale ? c.score_scale : 1 / sqrtf(a.c.head_dim), c.guesser.sources];
+                       c.score_scale ? c.score_scale : 1 / sqrtf(a.c.head_dim), c.guesser.sources,
+                       c.bias];
 }
 
 }  // namespace

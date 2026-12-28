@@ -217,6 +217,8 @@ Ulmium loads 4-bit and 8-bit MLX checkpoints of these families of language model
 | Qwen3.5, 3.6 and 3.8 | Qwen3.8-27B, Qwen3.6-35B-A3B |
 | Gemma 3 | 12B |
 | Gemma 4 | 26B-A4B |
+| Qwen2 and 2.5 | tested with small random models only |
+| Mistral, with Mistral Small 3 | tested with small random models only |
 | Llama | tested with small random models only |
 | Qwen3-Embedding | 0.6B |
 

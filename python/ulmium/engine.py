@@ -43,7 +43,7 @@ class Config(C.Structure):
         + [
             (name, C.c_int32)
             for name in (
-                "kinds vocab dim hidden layers heads bits group qk_norm bfloat block_tokens "
+                "kinds vocab dim hidden layers heads bits group qk_norm bfloat bias block_tokens "
                 "blocks max_blocks max_tokens max_outputs tensor int8 experts chosen "
                 "expert_hidden router_bits gemma gated delta_keys delta_values states"
             ).split()
@@ -242,6 +242,7 @@ def guesser_config(path: Path, model: Config) -> tuple[GuesserConfig, dict]:
         ("input_embedding_scale", own.get("input_embedding_scale", 1) == 1),
         ("output_multiplier", own.get("output_multiplier", 1) == 1),
         ("quantization group", model.group == 64 and not model.gemma),
+        ("kind of model", model.qk_norm),
         ("sizes", cfg["intermediate_size"] % 64 == 0 and own["selector_rank"] % 64 == 0),
     ]
     for name, fits in known:
@@ -365,7 +366,7 @@ def read_header(path: Path) -> tuple[dict, int]:
 
 
 class Model:
-    """A quantized Llama, Qwen or Gemma checkpoint in the MLX safetensors format."""
+    """A quantized Llama, Mistral, Qwen or Gemma checkpoint in the MLX safetensors format."""
 
     def __init__(
         self,
@@ -396,11 +397,14 @@ class Model:
         kind = cfg.get("model_type")
         hybrid = kind in ("qwen3_5_text", "qwen3_5_moe_text")  # linear attention in most layers
         gemma = {"gemma3_text": 3, "gemma4_text": 4}.get(kind, 0)
-        if not hybrid and not gemma and kind not in ("llama", "qwen3", "qwen3_moe"):
+        plain = kind in ("llama", "mistral", "qwen2")  # no norms for queries and keys
+        if not hybrid and not gemma and not plain and kind not in ("qwen3", "qwen3_moe"):
             raise EngineError(
-                f"unsupported model type {kind!r}: this version runs llama, qwen3, qwen3_moe, "
-                "qwen3_5, qwen3_5_moe, gemma3 and gemma4"
+                f"unsupported model type {kind!r}: this version runs llama, mistral, qwen2, "
+                "qwen3, qwen3_moe, qwen3_5, qwen3_5_moe, gemma3 and gemma4"
             )
+        if kind == "mistral" and cfg.get("sliding_window"):  # in every layer
+            cfg.setdefault("layer_types", ["sliding_attention"] * cfg["num_hidden_layers"])
         if gemma == 3:
             cfg = gemma3_config(cfg)
         if cfg.get("attention_bias") or cfg.get("mlp_bias"):
@@ -476,7 +480,11 @@ class Model:
             for h, start in headers
         ]
         tensors = {k: v for h, _ in headers for k, v in h.items()}
-        types = {v["dtype"] for k, v in tensors.items() if "scal" in k or "norm" in k}
+        types = {
+            v["dtype"]
+            for k, v in tensors.items()
+            if "scal" in k or "norm" in k or k.endswith("_proj.bias")
+        }
         if types not in ({"BF16"}, {"F16"}):
             raise EngineError(f"unsupported scale types {sorted(types)}")
         attention = [kinds[i] for i in layer_kinds if i >= 0]
@@ -495,8 +503,9 @@ class Model:
             heads=heads,
             bits=bits,
             group=group,
-            qk_norm=kind != "llama",
+            qk_norm=not plain,
             bfloat=self.bfloat,
+            bias=kind == "qwen2",  # its config does not say so
             block_tokens=BLOCK_TOKENS,
             max_blocks=math.ceil(self.max_context / BLOCK_TOKENS),
             max_tokens=max_tokens,

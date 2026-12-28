@@ -1945,7 +1945,8 @@ kernel void delta_gate(device const Four* y [[buffer(0)]],
 
 constant constexpr int PER = HEAD_DIM / 32;  // head elements per simd lane
 
-// One lane's share of a head vector after optional RMS norm and rotary embedding.
+// One lane's share of a head vector after optional RMS norm and rotary embedding. Models with
+// BIAS have a number to add to every element instead of a norm.
 inline void head_vector(device const T* v, device const T* norm, device const float* inv_freq,
                         float pos, uint lane, thread float* out) {
   float inv = 1.0f;
@@ -1962,6 +1963,9 @@ inline void head_vector(device const T* v, device const T* norm, device const fl
 #if QK_NORM
     a *= gain(norm[e]);
     b *= gain(norm[o]);
+#elif BIAS
+    a += float(norm[e]);
+    b += float(norm[o]);
 #endif
     if (e >= ROTARY) {
       out[i] = a;
@@ -1986,19 +1990,25 @@ kernel void kv_write(device const T* k [[buffer(0)]],
                      device const int* tables [[buffer(6)]],
                      device T* kc [[buffer(7)]],
                      device T* vc [[buffer(8)]],
+#if BIAS
+                     device const T* v_bias [[buffer(9)]],
+#endif
                      uint2 tg [[threadgroup_position_in_grid]],
                      uint lane [[thread_index_in_simdgroup]]) {
   const int src = (tg.y * KV_HEADS + tg.x) * HEAD_DIM;
   const int p = pos[tg.y];
   const ulong dst = kv_offset(tables + seq[tg.y] * MAX_BLOCKS, p, tg.x) + lane * PER;
   float r[PER];
-  head_vector(k + src, norm, inv_freq, float(p), lane, r);
+  head_vector(k + src, norm + (BIAS ? tg.x * HEAD_DIM : 0), inv_freq, float(p), lane, r);
   v += src + lane * PER;
 #if GEMMA == 4  // values have a norm without weights
   float ss = 0;
   for (int i = 0; i < PER; i++) ss += float(v[i]) * float(v[i]);
   const float inv = rsqrt(simd_sum(ss) / HEAD_DIM + EPS);
   for (int i = 0; i < PER; i++) vc[dst + i] = T(float(v[i]) * inv);
+#elif BIAS
+  v_bias += tg.x * HEAD_DIM + lane * PER;
+  for (int i = 0; i < PER; i++) vc[dst + i] = T(float(v[i]) + float(v_bias[i]));
 #else
   for (int i = 0; i < PER; i++) vc[dst + i] = v[i];
 #endif
@@ -2020,6 +2030,7 @@ kernel void rotate(device const T* q [[buffer(0)]],
                    uint lane [[thread_index_in_simdgroup]]) {
   const int src = (tg.y * HEADS + tg.x) * HEAD_DIM;
   float r[PER];
+  norm += BIAS ? tg.x * HEAD_DIM : 0;
   head_vector(q + src * (GATED ? 2 : 1), norm, inv_freq, float(pos[tg.y]), lane, r);
   for (int i = 0; i < PER; i++) out[src + lane * PER + i] = T(r[i] * SCORE_SCALE);
 }

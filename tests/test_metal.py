@@ -66,12 +66,14 @@ class Checkpoint:
         chosen=0,
         attention=None,
         gemma=0,
+        bias=False,
     ):
         """attention has KV heads, head size, window and whether the keys are also the values
         for each layer. Layers without a window share all of these, and so do the others.
 
         With experts, hidden is their size. In Gemma, a plain MLP runs beside them. gemma is
-        the generation, 3 or 4, or 0 for other models.
+        the generation, 3 or 4, or 0 for other models. bias is what Qwen2 adds to queries, keys
+        and values.
         """
         self.rng = np.random.default_rng(bits)
         self.qk_norm, self.bits, self.group, self.kind = qk_norm, bits, group, kind
@@ -96,6 +98,8 @@ class Checkpoint:
             if not shared:
                 self.linear(p + "self_attn.v_proj", keys * head_dim, DIM)
             self.linear(p + "self_attn.o_proj", DIM, heads * head_dim)
+            for name, size in zip("qkv" if bias else "", (heads, keys, keys)):
+                self.vector(p + f"self_attn.{name}_proj.bias", size * head_dim, suffix="")
             mlps = []
             if experts:
                 # With scores this far apart, a token's last experts get almost no weight.
@@ -125,7 +129,7 @@ class Checkpoint:
             if gemma == 4:  # these two bytes keep what follows from being aligned to four
                 self.vector(p + "layer_scalar", 1, 0.8, "")
         self.cfg = {
-            "model_type": "qwen3" if qk_norm else "llama",
+            "model_type": "qwen3" if qk_norm else "qwen2" if bias else "llama",
             "hidden_size": DIM,
             "intermediate_size": hidden,
             "num_hidden_layers": LAYERS,
@@ -315,11 +319,14 @@ class Checkpoint:
             a, b, rest = np.split(x, [half, 2 * half], axis=-1)
             return np.concatenate([a * cos - b * sin, a * sin + b * cos, rest], -1)
 
-        q = linear(x, p + "q_proj").reshape(n, heads, -1)
-        k = linear(x, p + "k_proj").reshape(n, kv_heads, head_dim)
+        def project(name):
+            return linear(x, p + name) + w.get(p + name + ".bias", 0)
+
+        q = project("q_proj").reshape(n, heads, -1)
+        k = project("k_proj").reshape(n, kv_heads, head_dim)
         v = k
         if not shared:
-            v = linear(x, p + "v_proj").reshape(n, kv_heads, head_dim)
+            v = project("v_proj").reshape(n, kv_heads, head_dim)
         if self.gemma == 4:
             v = norm(v)
         q, gate = q[..., :head_dim], q[..., head_dim:]
@@ -527,11 +534,14 @@ class Hybrid(Checkpoint):
         return out
 
 
+QWEN2 = (6, 2, 1.0, VOCAB, HIDDEN, 0, 0, None, 0, True)
 CASES = {
     "qwen3-4bit": (4, True, "BF16", True, 64),
     "qwen3-8bit": (8, True, "BF16", True, 64),
     "llama-4bit-f16": (4, False, "F16", False, 64),
     "llama-4bit-group32": (4, False, "BF16", False, 32),
+    "qwen2-4bit": (4, False, "F16", True, 64, *QWEN2),
+    "qwen2-8bit": (8, False, "BF16", False, 64, *QWEN2),
     # Query heads per KV head: 1, 3, 5 and 6. The last take two threadgroups per KV head.
     "qwen3-4-4-heads": (4, True, "BF16", True, 64, 4, 4),
     "qwen3-6-2-heads": (4, True, "BF16", True, 64, 6, 2),
@@ -830,6 +840,29 @@ def test_long_sequences_take_turns(tmp_path, count):
     model.wait(slot, count)
     for i, text in enumerate(texts):
         close(model.logits(slot, i), checkpoint.forward(text)[-1])
+    model.close()
+
+
+@pytest.mark.parametrize("window", [None, 20])
+@pytest.mark.parametrize("nested", [False, True], ids=["mistral", "mistral3"])
+def test_mistral(tmp_path, nested, window):
+    """The first ones have a window in every layer, and later ones a part for images."""
+    attention = [(2, HEAD_DIM, window or 0, False)] * LAYERS
+    checkpoint = Checkpoint(tmp_path, 4, False, "BF16", False, attention=attention)
+    text = checkpoint.cfg
+    for name in ("layer_types", "sliding_window", "num_global_key_value_heads", "global_head_dim"):
+        text.pop(name, None)
+    text |= {"model_type": "mistral", "num_key_value_heads": 2, "sliding_window": window}
+    if nested:
+        checkpoint.nest("mistral3", text, text.pop("quantization"))
+        checkpoint.save(tmp_path / "model.safetensors")
+    (tmp_path / "config.json").write_text(json.dumps(checkpoint.cfg))
+    model = Model(tmp_path, max_context=128, max_seqs=1, kv_gb=0.01, int8=False)
+    tokens = np.random.default_rng(1).integers(0, VOCAB, 100)
+    rows = np.arange(100)
+    slot = model.submit(tokens, rows, 0 * rows, table(model, 2, 0, 3, 1), [99], [0], [0])
+    model.wait(slot, 1)
+    close(model.logits(slot, 0), checkpoint.forward(tokens)[-1])
     model.close()
 
 

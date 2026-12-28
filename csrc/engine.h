@@ -37,6 +37,7 @@ typedef struct {
   int32_t kinds;  // how many of these the model has
   int32_t vocab, dim, hidden, layers, heads;
   int32_t bits, group, qk_norm, bfloat;
+  int32_t bias;          // queries, keys and values have one, and then no norm
   int32_t block_tokens;  // tokens per KV block
   int32_t blocks;        // KV blocks in the pool, until ulm_grow
   int32_t max_blocks;    // block table entries per sequence
