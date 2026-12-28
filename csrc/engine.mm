@@ -86,6 +86,7 @@ struct Layer {
   Linear gate, up, down;                               // the plain MLP, if there is one
   Linear router, expert_gate, expert_up, expert_down;  // the experts, if there are any
   Span attention_norm, mlp_norm, q_norm, k_norm;
+  Span o_bias, sinks, router_bias;  // in gpt-oss
   Span q_bias, k_bias, v_bias;  // instead of the norms of queries and keys, in some models
   // Only in Gemma: norms for what each part of the layer made and for what the router and
   // the experts read, and scales for the experts' shares and for the layer.
@@ -195,6 +196,8 @@ constexpr int kInnerOuts[3] = {2, 8, 64}, kOuterOuts[3] = {8, 8, 64};
 // Simdgroups that share one tile of 8, 16 or 32 tokens. More of them read the weights
 // faster, until their sums no longer fit in the 32 KB of threadgroup memory.
 constexpr int kParts[3] = {24, 16, 4};
+constexpr int kTinyGroup = 32;  // weights with the same scale in MXFP4
+
 // Large products go through their outputs in strips of this many threadgroups.
 constexpr int kStrip = 8;
 
@@ -238,6 +241,8 @@ struct ulm_engine {
   id<MTLCommandQueue> queue;
   id<MTLLibrary> library;
   id<MTLLibrary> router_library = nil;  // if the router's weights have other bits
+  id<MTLLibrary> expert_library = nil;  // if those of the experts have another format
+  id<MTLBuffer> no_bias = nil;          // zeros for what an MLP made, which has its bias already
   id residency = nil;
   dispatch_queue_t refresh_queue = nil;
   dispatch_source_t refresh = nil;
@@ -357,7 +362,10 @@ struct ulm_engine {
     [values setConstantValue:&parts type:MTLDataTypeInt atIndex:5];
     [values setConstantValue:&tables type:MTLDataTypeBool atIndex:6];
     id<MTLComputePipelineState> p =
-        build(router && router_library ? router_library : library, name, values);
+        build(router && router_library                                ? router_library
+              : expert_library && !strncmp(name, "expert_", 7) ? expert_library
+                                                              : library,
+              name, values);
     if (p) pipelines[key] = p;
     return p;
   }
@@ -425,6 +433,13 @@ struct ulm_engine {
   // The same matrix of every expert in a layer.
   bool find_experts(const std::string& name, int in, int out, Linear& l) {
     l.count = c.experts;
+    if (c.gpt_oss) {  // MXFP4: a byte is the scale of a group, and every output has a bias
+      const uint64_t rows = (uint64_t)l.count * out;
+      l.in = in, l.out = out;
+      return find(name + ".weight", rows * in / 2, l.weight) &&
+             find(name + ".scales", rows * (in / kTinyGroup), l.scales) &&
+             find(name + ".bias", rows * 2, l.biases);
+    }
     if (!find(name, in, out, c.bits, l)) return false;
     return !rounded || ((l.round_input = pipeline("round_tokens", in, out)) && allocate_table(l));
   }
@@ -676,19 +691,21 @@ void encode_linear(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, 
 }
 
 void encode_norm(ulm_engine* m, Encoder e, const Span& weight, bool add, int n,
-                 id<MTLBuffer> from = nil, id<MTLBuffer> to = nil) {
+                 id<MTLBuffer> from = nil, id<MTLBuffer> to = nil, const Span& bias = {}) {
   [e setComputePipelineState:add ? m->add_norm : m->norm];
   bind(e, 0, from ? from : m->h);
   bind(e, 1, m->d);
   bind(e, 2, weight);
   bind(e, 3, to ? to : m->x);
+  if (bias.buffer) bind(e, 4, bias);
+  else if (m->no_bias) bind(e, 4, m->no_bias);
   [e setThreadgroupMemoryLength:8 * 4 atIndex:0];
   [e dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(8 * 32, 1, 1)];
 }
 
 // Adds what attention made to h, and normalizes h for the MLP.
 void encode_after_attention(ulm_engine* m, Encoder e, const Layer& l, int n) {
-  if (!m->c.gemma) return encode_norm(m, e, l.mlp_norm, true, n);
+  if (!m->c.gemma) return encode_norm(m, e, l.mlp_norm, true, n, nil, nil, l.o_bias);
   [e setComputePipelineState:m->add_attention];
   bind(e, 0, m->h);
   bind(e, 1, m->d);
@@ -838,6 +855,7 @@ void encode_queries(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, id<
   bind(e, 7, m->a);
   if (a.gated) bind(e, 8, m->q);
   if (s.chooses) bind(e, 9, m->chosen);
+  if (l.sinks.buffer) bind(e, 10, l.sinks);
   if (s.n_runs) {
     [e setComputePipelineState:s.chooses ? a.prompt_chosen : a.prompt];
     bind(e, 1, s.runs);
@@ -1079,6 +1097,7 @@ Stages expert_stages(ulm_engine* m, Encoder e, const Layer* l, int n) {
                          c.dim / kOuterOuts[size]};
     [e setBytes:step length:sizeof step atIndex:5];
     if (c.gemma) bind(e, 6, l->expert_scales);
+    if (c.gpt_oss) bind(e, 6, l->router_bias);
     [e setThreadgroupMemoryLength:c.experts * 4 atIndex:0];
     [e setThreadgroupMemoryLength:(n * c.chosen + 15) / 16 * 16 atIndex:1];
     const int threads = MIN(32 * n, max_threads(m->route) / 32 * 32);
@@ -1620,6 +1639,8 @@ bool find_attention(ulm_engine* m, const std::string& layer, Layer& l) {
          (!c.bias || (m->find(p + "q_proj.bias", q_out * 2, l.q_bias) &&
                       m->find(p + "k_proj.bias", kv_out * 2, l.k_bias) &&
                       m->find(p + "v_proj.bias", kv_out * 2, l.v_bias))) &&
+         (!c.gpt_oss || (m->find(p + "o_proj.bias", c.dim * 2, l.o_bias) &&
+                         m->find(p + "sinks", c.heads * 2, l.sinks))) &&
          (!c.qk_norm || (m->find(p + "q_norm.weight", a.head_dim * 2, l.q_norm) &&
                          m->find(p + "k_norm.weight", a.head_dim * 2, l.k_norm)));
 }
@@ -1797,7 +1818,8 @@ bool find_delta(ulm_engine* m, const std::string& p, Layer& l) {
 }
 
 // The shapes of a model for kernels.metal, which describes them.
-NSString* macros(const ulm_config& c, const Attention& a, int bits, bool attention_only) {
+NSString* macros(const ulm_config& c, const Attention& a, int bits, bool attention_only,
+                 bool tiny = false) {
   return [NSString
       stringWithFormat:@"#define T %s\n#define BITS %d\n#define GROUP %d\n#define DIM %d\n"
                         "#define HEADS %d\n#define KV_HEADS %d\n#define HEAD_DIM %d\n"
@@ -1806,16 +1828,18 @@ NSString* macros(const ulm_config& c, const Attention& a, int bits, bool attenti
                         "#define BLOCK %d\n#define MAX_BLOCKS %d\n#define EXPERTS %d\n"
                         "#define CHOSEN %d\n#define GEMMA %d\n#define SOFTCAP %.9ef\n"
                         "#define ROTARY %d\n#define GATED %d\n#define DELTA_KEYS %d\n"
-                        "#define DELTA_VALUES %d\n#define DELTA_SIGMOID %d\n#define ATTENTION_ONLY %d\n"
+                        "#define DELTA_VALUES %d\n#define DELTA_SIGMOID %d\n"
+                        "#define ATTENTION_ONLY %d\n#define GPT_OSS %d\n#define MXFP4 %d\n"
                         "#define SCORE_SCALE %.9ef\n#define SOURCES %d\n#define BIAS %d\n"
                         "#define STREAMS %d\n#define LOW %d\n#define DOWN %d\n"
                         "#define LOOK_TABLES %d\n#define LOOK_WIDTH %d\n#define LOOK_STEP %d\n"
                         "#define INDEX_HEADS %d\n#define INDEX_MOST %d\n",
-                       c.bfloat ? "bfloat" : "half", bits, c.group, c.dim, a.heads, a.c.kv_heads,
-                       a.c.head_dim, a.c.window, c.vocab, c.qk_norm, c.eps, a.share, a.split,
+                       c.bfloat ? "bfloat" : "half", bits, tiny ? kTinyGroup : c.group, c.dim,
+                       a.heads, a.c.kv_heads, a.c.head_dim, a.c.window, c.vocab, c.qk_norm,
+                       c.eps, a.share, a.split,
                        c.block_tokens, c.max_blocks, c.experts, c.chosen, c.gemma, c.softcap,
                        a.c.rotary, a.gated, c.delta_keys, c.delta_values,
-                       c.delta_sigmoid, attention_only,
+                       c.delta_sigmoid, attention_only, c.gpt_oss, tiny,
                        c.score_scale ? c.score_scale : 1 / sqrtf(a.c.head_dim), c.guesser.sources,
                        c.bias, c.streams, c.squeezed, (c.squeezed + c.streams + 63) / 64 * 64,
                        table_count(c.lookup), c.lookup.width, c.lookup.size, c.index_heads,
@@ -1928,7 +1952,7 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
                          [device supportsFamily:(MTLGPUFamily)1010 /* Apple10 */];
       tensor = c.tensor && has_accelerators;
     }
-    id<MTLLibrary> router_library = nil;
+    id<MTLLibrary> router_library = nil, expert_library = nil;
     const auto compile = [&] {
       options.languageVersion = MTLLanguageVersion3_1;
       if (@available(macOS 26.4, *))
@@ -1938,15 +1962,17 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
                     "#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>\n"
                     "#define TENSOR 1\n"
                  : @"#include <metal_stdlib>\n#define TENSOR 0\n";
-      const auto library = [&](const Attention& a, int bits, bool attention_only) {
-        NSString* text = [NSString stringWithFormat:@"%@%@#line 1\n%s", headers,
-                                                    macros(c, a, bits, attention_only), source];
+      const auto library = [&](const Attention& a, int bits, bool attention_only,
+                               bool tiny = false) {
+        NSString* sizes = macros(c, a, bits, attention_only, tiny);
+        NSString* text = [NSString stringWithFormat:@"%@%@#line 1\n%s", headers, sizes, source];
         return [device newLibraryWithSource:text options:options error:&error];
       };
       for (int i : used)
         if (!(kinds[i].library = library(kinds[i], c.bits, i > 0))) return false;
       if (c.experts && c.router_bits != c.bits)
         if (!(router_library = library(kinds[0], c.router_bits, false))) return false;
+      if (c.gpt_oss && !(expert_library = library(kinds[0], 4, false, true))) return false;
       return true;
     };
     bool compiled = compile();
@@ -1968,6 +1994,7 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
     m->queue = [device newCommandQueue];
     m->library = kinds[0].library;
     m->router_library = router_library;
+    m->expert_library = expert_library;
     m->tensor = tensor;
     m->has_accelerators = has_accelerators;
     const uint64_t n = padded(c.max_tokens), two = 2;
@@ -2231,14 +2258,19 @@ int ulm_finalize(ulm_engine* m) {
           !(l.share = m->read_row(p + "mlp.shared_expert_gate", c.dim, c.router_bits)))
         return -1;
       if (c.experts) {
-        const std::string router = p + (c.gemma ? "router.proj" : "mlp.gate");
-        const std::string experts = p + (c.gemma ? "experts.switch_glu." : "mlp.switch_mlp.");
+        const std::string router = p + (c.gemma     ? "router.proj"
+                                        : c.gpt_oss ? "mlp.router"
+                                                    : "mlp.gate");
+        const std::string experts = p + (c.gemma     ? "experts.switch_glu."
+                                         : c.gpt_oss ? "mlp.experts."
+                                                     : "mlp.switch_mlp.");
         l.router.in = c.dim, l.router.out = c.experts;
         const bool found_router =
             c.dense_router
                 ? m->find(router + ".weight", (uint64_t)c.dim * c.experts * 2, l.router.weight)
                 : m->find(router, c.dim, c.experts, l.router, kNever, true);
         if (!found_router ||
+            (c.gpt_oss && !m->find(router + ".bias", c.experts * 2, l.router_bias)) ||
             !m->find_experts(experts + "gate_proj", c.dim, c.expert_hidden, l.expert_gate) ||
             !m->find_experts(experts + "up_proj", c.dim, c.expert_hidden, l.expert_up) ||
             !m->find_experts(experts + "down_proj", c.expert_hidden, c.dim, l.expert_down))
@@ -2339,6 +2371,10 @@ int ulm_finalize(ulm_engine* m) {
       if (!m->index_tokens || !m->choose_groups) return -1;
     }
     m->embed = m->pipeline("embed");
+    if (c.gpt_oss) {
+      if (!(m->no_bias = m->allocate(c.dim * 2))) return -1;
+      memset(m->no_bias.contents, 0, c.dim * 2);
+    }
     m->norm = m->pipeline("add_norm", 0, 0, false);
     m->add_norm = m->pipeline("add_norm", 0, 0, true);
     m->swiglu = m->pipeline("swiglu");

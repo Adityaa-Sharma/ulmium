@@ -10,9 +10,11 @@ from ulmium.engine import (
     attention_kinds,
     delta_gate,
     gemma3_config,
+    gpt_oss_config,
     inverse_frequencies,
     router_bits,
     state_bytes,
+    yarn_scale,
 )
 from ulmium.text import Generation
 
@@ -161,3 +163,59 @@ def test_router_bits():
     ):
         with pytest.raises(EngineError):
             router_bits(model | others)
+
+
+GPT_OSS = {
+    "num_local_experts": 32,
+    "intermediate_size": 2880,
+    "quantization": {
+        "group_size": 32,
+        "bits": 4,
+        "mode": "mxfp4",
+        "lm_head": {"group_size": 64, "bits": 8, "mode": "affine"},
+        "model.layers.0.mlp.router": {"group_size": 64, "bits": 8, "mode": "affine"},
+    },
+}
+
+
+def test_gpt_oss():
+    cfg, quant = gpt_oss_config(GPT_OSS)
+    assert cfg["num_experts"] == 32 and cfg["moe_intermediate_size"] == 2880
+    assert quant == {"group_size": 64, "bits": 8, "mode": "affine"}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"swiglu_limit": 5.0},
+        {"attention_bias": False},
+        {"hidden_act": "gelu"},
+        {"quantization": {"group_size": 64, "bits": 4}},
+        {"quantization": GPT_OSS["quantization"] | {"lm_head": {"group_size": 64, "bits": 4}}},
+    ],
+)
+def test_other_gpt_oss_is_refused(change):
+    with pytest.raises(EngineError):
+        gpt_oss_config(GPT_OSS | change)
+
+
+def test_yarn():
+    """Compares with the formula of the paper, as the tests of the engine use its frequencies."""
+    rope = {
+        "rope_type": "yarn",
+        "factor": 32.0,
+        "beta_fast": 32.0,
+        "beta_slow": 1.0,
+        "original_max_position_embeddings": 4096,
+        "truncate": False,
+    }
+    cfg = {"rope_theta": 150000, "rope_scaling": rope}
+    plain = 150000.0 ** (-np.arange(0, 64, 2) / 64)
+    low, high = (64 * np.log(4096 / (2 * np.pi * t)) / (2 * np.log(150000)) for t in (32, 1))
+    slow = np.clip((np.arange(32) - low) / (high - low), 0, 1)
+    np.testing.assert_allclose(
+        inverse_frequencies(cfg, 64), plain * (1 - slow) + plain / 32 * slow, rtol=1e-6
+    )
+    assert yarn_scale(cfg) == pytest.approx(1.3465736)
+    with pytest.raises(EngineError):
+        yarn_scale({"rope_theta": 150000, "rope_scaling": rope | {"mscale": 1.0}})
