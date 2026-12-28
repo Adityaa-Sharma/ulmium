@@ -14,7 +14,8 @@ from .engine import EngineError, from_bfloat
 MATCH = 3  # tokens that must have come before in the same order to guess what follows them
 # Steps of up to 4 tokens take the large models hardly longer than those of 1, 5 tokens about 5%
 # and 6 about 25% longer. All of them round the same way, so that guesses do not change the
-# answers. Steps of 7 and 8 round differently.
+# answers. Steps of 7 and 8 round differently, except with models whose config is exact: there,
+# steps of 3 to 8 tokens take about 15% longer than those of 1.
 GUESSES, MOST_GUESSES = 4, 7
 # A draft model makes this many in any case, and more while it is sure of them: if all guesses so
 # far are right with a probability above SURE.
@@ -176,19 +177,23 @@ class Repeats:
 
 
 class Guesser:
+    """Guesses from the text where it repeats itself, and otherwise from the draft model.
+
+    A trained guesser always does it itself: it is right more often than the text is."""
+
     def __init__(self, draft: Draft | Trained | None = None, most: int = GUESSES):
         """most is the number of guesses at a time, up to MOST_GUESSES."""
         self.draft = draft
         self.most = most
         self.ahead = draft.ahead if draft else 0  # tokens that need room in the KV cache
-        self.repeats = Repeats()
+        self.repeats = None if isinstance(draft, Trained) else Repeats()
 
     def guess(self, request, seeds: list[int], most: int) -> list[int]:
         """Up to this many tokens that may come next. seeds has at least as many."""
         if most < 1:
             return []
         count = min(most, self.most)
-        found = self.repeats.guess(request, count)
+        found = self.repeats.guess(request, count) if self.repeats else []
         if found or not self.draft:
             return found
         return self.draft.guess(request, seeds, count)

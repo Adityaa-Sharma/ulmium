@@ -163,6 +163,42 @@ inline void add_products(device const uchar* w, Scales scales, Inputs inputs, ui
   }
 }
 
+#if BITS == 4 && GROUP == 64
+// A step of up to 8 tokens must give each of them exactly what a step of its own does, or else
+// guesses could change an answer. Sums of rounded numbers depend on their order, and that of the
+// accelerators is not known. So these steps add up integers, which are always exact:
+//   x = k * step,  with a power of two per token and group, so that |k| < 2^14
+//   y = sum over g of ((k_g . (q_g - 8)) * scale_g + sum(k_g) * (bias_g + 8 * scale_g)) * step_g
+// Numbers of x lose no bits if they are at least an eighth of the largest of their group. The
+// sums of a group fit in the 24 bits of a float. Only the sum over the groups rounds, and all
+// kernels make it in the same order: SUMS sums with every 24th group each, then each eight of them
+// in pairs, and then the results one after the other.
+constant constexpr int SUMS = 24;
+
+struct Step {
+  float up, step;
+};
+// largest has the bits of the group's largest |x|. NaN and infinity make every output NaN.
+inline Step step_for(uint largest) {
+  const uint exponent = max(largest >> 23, 27u);
+  return {as_type<float>((267u - exponent) << 23),
+          as_type<float>(exponent == 255 ? 0x7fc00000u : (exponent - 13) << 23)};
+}
+
+inline uint largest_of(float4 v) {
+  const uint4 bits = as_type<uint4>(v) & 0x7fffffffu;
+  return max(max(bits.x, bits.y), max(bits.z, bits.w));
+}
+
+// Adds a group to a sum. sum and step are those of the group's k.
+template <typename V>
+inline V add_group(V acc, V product, float sum, V scale, V bias, float step) {
+#pragma METAL fp math_mode(safe)
+  return acc + fma(scale, product, fma(V(8.0f), scale, bias) * sum) * step;
+}
+
+#endif
+
 // Steps of a few tokens. A threadgroup is 2 simdgroups for the same TOKENS tokens.
 template <int TOKENS, int OUTS>
 kernel void qmv(device const uchar* w [[buffer(0)]],
@@ -191,6 +227,98 @@ template [[host_name("qmv3")]] kernel decltype(qmv<3, 2>) qmv<3, 2>;
 template [[host_name("qmv4")]] kernel decltype(qmv<4, 2>) qmv<4, 2>;
 template [[host_name("qmv5")]] kernel decltype(qmv<5, 4>) qmv<5, 4>;
 template [[host_name("qmv6")]] kernel decltype(qmv<6, 4>) qmv<6, 4>;
+
+#if BITS == 4 && GROUP == 64
+// The same with integers. Four lanes share a group. They take turns at SUMS / 8 of the sums.
+template <int TOKENS, int OUTS>
+kernel void qmv_exact(device const uchar* w [[buffer(0)]],
+                      device const T* scales [[buffer(1)]],
+                      device const T* biases [[buffer(2)]],
+                      device const T* x [[buffer(3)]],
+                      device T* y [[buffer(4)]],
+                      uint2 tg [[threadgroup_position_in_grid]],
+                      uint sg [[simdgroup_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]]) {
+#pragma METAL fp math_mode(safe)
+  const int out0 = (tg.x * 2 + sg) * OUTS;
+  w += ulong(out0) * (IN / 2);
+  scales += ulong(out0) * (IN / GROUP);
+  biases += ulong(out0) * (IN / GROUP);
+  x += tg.y * TOKENS * IN;
+  float acc[SUMS / 8][TOKENS][OUTS] = {};
+  for (int first = lane * 16; first < IN; first += SUMS * GROUP) {
+#pragma clang loop unroll(full)
+    for (int s = 0; s < SUMS / 8; s++) {
+      const int j = first + s * (8 * GROUP);
+      if (j >= IN) continue;
+      ushort4 packed[OUTS];
+#pragma clang loop unroll(full)
+      for (int o = 0; o < OUTS; o++)
+        packed[o] = *(device const packed_ushort4*)(w + o * (IN / 2) + j / 2);
+      float4 v[TOKENS][4];
+      Step step[TOKENS];
+#pragma clang loop unroll(full)
+      for (int t = 0; t < TOKENS; t++) {
+        uint largest = 0;
+#pragma clang loop unroll(full)
+        for (int i = 0; i < 4; i++) {
+          v[t][i] = float4(*(device const packed_vec<T, 4>*)(x + t * IN + j + i * 4));
+          largest = max(largest, largest_of(v[t][i]));
+        }
+        step[t] = step_for(quad_max(largest));
+      }
+      float product[TOKENS][OUTS] = {}, sum[TOKENS] = {};
+#pragma clang loop unroll(full)
+      for (int i = 0; i < 4; i++) {
+#pragma clang loop unroll(full)
+        for (int t = 0; t < TOKENS; t++) {
+          v[t][i] = rint(v[t][i] * step[t].up);
+          sum[t] += dot(v[t][i], 1.0f);
+        }
+#pragma clang loop unroll(full)
+        for (int o = 0; o < OUTS; o++) {
+          const float4 q =
+              float4(half4((ushort4(packed[o][i]) >> ushort4(0, 4, 8, 12)) & 15) - 8.0h);
+#pragma clang loop unroll(full)
+          for (int t = 0; t < TOKENS; t++) product[t][o] += dot(v[t][i], q);
+        }
+      }
+#pragma clang loop unroll(full)
+      for (int t = 0; t < TOKENS; t++) {
+        sum[t] = quad_sum(sum[t]);
+#pragma clang loop unroll(full)
+        for (int o = 0; o < OUTS; o++) {
+          const int g = o * (IN / GROUP) + j / GROUP;
+          const float scale = scales[g], bias = biases[g];
+          acc[s][t][o] =
+              add_group(acc[s][t][o], quad_sum(product[t][o]), sum[t], scale, bias, step[t].step);
+        }
+      }
+    }
+  }
+  y += tg.y * TOKENS * OUT + out0;
+#pragma clang loop unroll(full)
+  for (int t = 0; t < TOKENS; t++)
+#pragma clang loop unroll(full)
+    for (int o = 0; o < OUTS; o++) {
+      float total = 0;
+#pragma clang loop unroll(full)
+      for (int s = 0; s < SUMS / 8; s++) {
+        float sum = acc[s][t][o];
+#pragma clang loop unroll(full)
+        for (ushort other = 4; other < 32; other *= 2) sum += simd_shuffle_xor(sum, other);
+        total = s ? total + sum : sum;
+      }
+      y[t * OUT + o] = T(total);
+    }
+}
+template [[host_name("qmv_exact1")]] kernel decltype(qmv_exact<1, 1>) qmv_exact<1, 1>;
+template [[host_name("qmv_exact2")]] kernel decltype(qmv_exact<1, 4>) qmv_exact<1, 4>;
+template [[host_name("qmv_exact3")]] kernel decltype(qmv_exact<3, 2>) qmv_exact<3, 2>;
+template [[host_name("qmv_exact4")]] kernel decltype(qmv_exact<4, 2>) qmv_exact<4, 2>;
+template [[host_name("qmv_exact5")]] kernel decltype(qmv_exact<5, 4>) qmv_exact<5, 4>;
+template [[host_name("qmv_exact6")]] kernel decltype(qmv_exact<6, 4>) qmv_exact<6, 4>;
+#endif
 
 // Quantized matrix-matrix product for prompt batches. A threadgroup of 4
 // simdgroups makes a 32x32 output tile (tokens x outputs), dequantizing each
@@ -571,6 +699,125 @@ inline void unpack(uint4 packed, threadgroup int8_t* to) {
     o[2 * k] = even[k];
     o[2 * k + 1] = odd[k];
   }
+}
+
+// The product of qmv for up to 8 tokens, on the accelerators. They multiply our packed weights
+// only by unsigned bytes, so k + OFFSET = 256 * high + low, and the 16 rows of a tile are the high
+// parts of 8 tokens and then the low ones. A lane holds the row of a token and that 8 further
+// down, so it can put the products of k together again. A threadgroup makes 32 outputs, and each
+// of its SUMS simdgroups one of the sums. Many simdgroups with few outputs read memory faster.
+constant constexpr int OFFSET = 1 << 14;
+using ExactX = tensor<device uint8_t, extents<int, GROUP, 16>, tensor_inline>;
+using ExactW = tensor<device Packed, extents<int, GROUP, 32>, tensor_inline>;
+using ExactProduct = mpp::tensor_ops::matmul2d<
+    mpp::tensor_ops::matmul2d_descriptor(16, 32, GROUP, false, true), execution_simdgroup>;
+
+// Leaves a 1 in every lane whose registers hold something else than expected.
+kernel void exact_check(device uint* wrong [[buffer(0)]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+  ExactProduct product;
+  auto y = product.template get_destination_cooperative_tensor<ExactX, ExactW, int>();
+  wrong[lane] = !in_order(y, 16, 32, lane);
+}
+
+// One thread per token and group.
+kernel void round_exact(device const T* x [[buffer(0)]],
+                        device uchar* codes [[buffer(1)]],
+                        device float2* steps [[buffer(2)]],  // [token][group], step and sum
+                        uint2 p [[thread_position_in_grid]]) {
+  x += p.y * IN + p.x * GROUP;
+  codes += p.y * IN + p.x * GROUP;
+  float4 v[GROUP / 4];
+  uint largest = 0;
+  for (int i = 0; i < GROUP / 4; i++) {
+    v[i] = float4(*(device const packed_vec<T, 4>*)(x + i * 4));
+    largest = max(largest, largest_of(v[i]));
+  }
+  const Step step = step_for(largest);
+  int sum = 0;
+  for (int i = 0; i < GROUP / 4; i++) {
+    const int4 k = int4(rint(v[i] * step.up));
+    sum += k.x + k.y + k.z + k.w;
+    *(device packed_uchar4*)(codes + i * 4) = uchar4((k + OFFSET) >> 8);
+    *(device packed_uchar4*)(codes + 8 * IN + i * 4) = uchar4((k + OFFSET) & 255);
+  }
+  steps[p.y * (IN / GROUP) + p.x] = float2(step.step, sum);
+}
+
+// The sums of a group's weights for four neighbouring outputs. w points to those of the first.
+// The 8 lanes that hold the same outputs each add up 8 weights of all of them.
+inline int4 weight_sums(device const uchar* w, uint lane) {
+  uint4 sums;
+#pragma clang loop unroll(full)
+  for (int i = 0; i < 4; i++)
+    sums[i] = *(device const uint*)(w + ulong(i) * (IN / 2) + lane_row(lane) * 4);
+  sums = (sums & 0x0f0f0f0fu) + ((sums >> 4) & 0x0f0f0f0fu);
+  sums = (sums * 0x01010101u) >> 24;
+  sums += simd_shuffle_xor(sums, 2);  // these bits of a lane's number are its row
+  sums += simd_shuffle_xor(sums, 4);
+  sums += simd_shuffle_xor(sums, 16);
+  return int4(sums);
+}
+
+kernel void qmm_exact(device uchar* w [[buffer(0)]],
+                      device const T* scales [[buffer(1)]],
+                      device const T* biases [[buffer(2)]],
+                      device uint8_t* codes [[buffer(3)]],
+                      device T* y [[buffer(4)]],
+                      device const float2* steps [[buffer(5)]],
+                      uint tg [[threadgroup_position_in_grid]],
+                      uint sg [[simdgroup_index_in_threadgroup]],
+                      uint tid [[thread_index_in_threadgroup]],
+                      uint lane [[thread_index_in_simdgroup]],
+                      threadgroup float4* shared [[threadgroup(0)]]) {
+#pragma METAL fp math_mode(safe)
+  const int groups = IN / GROUP;
+  const ulong out0 = tg * 32;
+  w += out0 * (IN / 2);
+  scales += out0 * groups;
+  biases += out0 * groups;
+  steps += lane_row(lane) * groups;
+  ExactProduct product;
+  float4 acc[2] = {};
+  for (int g = sg; g < groups; g += SUMS) {
+    ExactX xg(codes + g * GROUP, extents<int, GROUP, 16>(), array<int, 2>{1, IN});
+    ExactW wg(w + g * (GROUP / 2), extents<int, GROUP, 32>(), array<int, 2>{1, IN});
+    auto part = product.template get_destination_cooperative_tensor<ExactX, ExactW, int>();
+    product.run(xg, wg, part);
+    const float2 step = steps[g];
+#pragma clang loop unroll(full)
+    for (int k = 0; k < 2; k++) {
+      const uint col = lane_col(lane) * 4 + 16 * k;
+      int4 sums = -OFFSET * weight_sums(w + ulong(col) * (IN / 2) + g * (GROUP / 2), lane);
+      float4 scale, bias;
+#pragma clang loop unroll(full)
+      for (int i = 0; i < 4; i++) {
+        sums[i] += part[8 * k + i] * 256 + part[8 * k + 4 + i];
+        scale[i] = scales[(col + i) * groups + g];
+        bias[i] = biases[(col + i) * groups + g];
+      }
+      acc[k] = add_group(acc[k], float4(sums) - 8.0f * step.y, step.y, scale, bias, step.x);
+    }
+  }
+#pragma clang loop unroll(full)
+  for (int k = 0; k < 2; k++) shared[(sg * 32 + lane) * 2 + k] = acc[k];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid >= 64) return;
+  float4 sums[SUMS];
+#pragma clang loop unroll(full)
+  for (int s = 0; s < SUMS; s++) sums[s] = shared[s * 64 + tid];
+  float4 total = 0;
+#pragma clang loop unroll(full)
+  for (int s = 0; s < SUMS; s += 8) {
+#pragma clang loop unroll(full)
+    for (int n = 4; n > 0; n /= 2)
+#pragma clang loop unroll(full)
+      for (int i = 0; i < n; i++) sums[s + i] = sums[s + 2 * i] + sums[s + 2 * i + 1];
+    total = s ? total + sums[s] : sums[s];
+  }
+  const uint from = tid / 2, col = lane_col(from) * 4 + tid % 2 * 16;
+  *(device packed_vec<T, 4>*)(y + ulong(lane_row(from)) * OUT + out0 + col) =
+      packed_vec<T, 4>(vec<T, 4>(total));
 }
 
 // Where a lane finds its two rows of rounded inputs, r and r + 8. load() gives 16 bytes of
@@ -1285,7 +1532,7 @@ using Four = vec<T, 4>;
 // Every LATE notes, forget starts from 0 again. The note of token p is at p % NOTES. There is
 // room for LATE - 1 notes, a step of FEW tokens after them, and another one after that. The
 // ring keeps the last inputs before such a step.
-constant constexpr int LATE = 8, FEW = 6, NOTES = LATE - 1 + 2 * FEW, RING = TAPS - 1 + FEW;
+constant constexpr int LATE = 8, FEW = 8, NOTES = LATE - 1 + 2 * FEW, RING = TAPS - 1 + FEW;
 
 struct Notes {
   float4 key[NOTES][DELTA_KEYS][QUADS];

@@ -6,7 +6,6 @@ import sys
 import time
 
 from .engine import EngineError
-from .guess import GUESSES
 from .llm import LLM
 from .scheduler import Request
 from .text import Detokenizer
@@ -165,9 +164,8 @@ def main():
         p.add_argument(
             "--guesses",
             type=int,
-            default=GUESSES,
-            help="with --draft: tokens to guess at a time, up to 7. More can be faster, but 6 and "
-            "7 can change answers slightly (default: 4)",
+            help="with --draft: tokens to guess at a time, up to 7. With a small model, 6 and 7 "
+            "can change answers slightly (default: 7 with a trained guesser, otherwise 4)",
         )
         return p
 

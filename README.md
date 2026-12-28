@@ -75,8 +75,8 @@ Ulmium is not ahead everywhere:
   of a Mac with 32 GB.
 - With a draft model, Ulmium is about 10% faster than mlx-lm at its best setting over all our
   prompts, but slower for maths and, with Qwen3-32B, for changing given code.
-- With a trained guesser for Qwen3.8-27B, mlx-dspark is about 12% faster at its default setting,
-  mostly for maths and changing given code. There, 5 of its 13 answers changed, and none of ours.
+- With a trained guesser for Qwen3.8-27B, Ulmium is only about 3% faster than mlx-dspark over all
+  our prompts. Maths and changing given code are level, and lists and summaries 1 to 3% slower.
 - With a single request to Gemma 3 12B, mlx-lm needs less memory: 8.1 GB against 9.2.
 
 [docs/benchmarks.md](https://github.com/Ulmium/ulmium/blob/main/docs/benchmarks.md) has every
@@ -146,13 +146,14 @@ Qwen3.8-27B can use a guesser that was trained for it, which reads along inside 
 ulmium serve mlx-community/Qwen3.8-27B-4bit --draft incoai/Qwen3.8-27B-DFlash2
 ```
 
-This made it 2.5 times as fast on our Mac, from 1.9 times for lists to 3.5 times for changing given
-code, and needs about 0.6 GB more memory. All 13 answers in our test were the same as without it.
+This made it 2.9 times as fast on our Mac, from twice for stories and lists to 5.7 times for
+changing given code, and needs about 0.7 GB more memory. It guesses 7 tokens at a time, and all 13
+answers in our test were still the same as without it.
 
 `--guesses 7` lets a small model go on past 4 guesses where it is sure of itself. Changing given
 code was then about 1.4 times as fast again with Qwen3-14B, maths 1.2 times and other texts up to
-1.1 times, but explanations and lists were slightly slower. The large model rounds differently in these
-longer steps, so answers can differ. Most of ours were worded differently.
+1.1 times, but explanations and lists were slightly slower. Models such as Qwen3-14B round
+differently in these longer steps, so answers can differ. Most of ours were worded differently.
 
 A small model needs the same tokens as the large one, as those of the Qwen3 family have. Guessing
 pauses while several requests run. For Qwen3.6, Ulmium has no guesser yet.
