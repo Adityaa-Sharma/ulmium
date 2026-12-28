@@ -188,7 +188,7 @@ constexpr int kFewBytes = 4 * kCell * 4 + 16 + kLate * 16;  // struct Few
 constexpr int kInt8Threshold = 33;
 
 // A tile of an expert has up to this many tokens: 1 when the step has a single token, 4 in
-// other steps with 16-bit products and 64 with 8-bit ones.
+// other steps, and 64 in large ones that go to the neural accelerators.
 constexpr int kPairs[3] = {1, 4, 64};
 // Outputs of a threadgroup of expert_in and expert_out for such a tile.
 constexpr int kInnerOuts[3] = {2, 8, 64}, kOuterOuts[3] = {8, 8, 64};
@@ -196,6 +196,8 @@ constexpr int kInnerOuts[3] = {2, 8, 64}, kOuterOuts[3] = {8, 8, 64};
 // Simdgroups that share one tile of 8, 16 or 32 tokens. More of them read the weights
 // faster, until their sums no longer fit in the 32 KB of threadgroup memory.
 constexpr int kParts[3] = {24, 16, 4};
+// Steps with at least this many tokens read the MXFP4 weights of experts on the accelerators.
+constexpr int kTinyThreshold = 33;
 constexpr int kTinyGroup = 32;  // weights with the same scale in MXFP4
 
 // Large products go through their outputs in strips of this many threadgroups.
@@ -212,6 +214,11 @@ int max_threads(id<MTLComputePipelineState> p) { return (int)p.maxTotalThreadsPe
 
 // The compiler may allow a kernel fewer threads than it was written for, and running it with
 // more is undefined. Says so if there are too few, and returns whether there are enough.
+// Whether a kernel reads the weights of experts, which can have a library of their own.
+bool is_expert_kernel(const char* name) {
+  return (!strncmp(name, "expert_", 7) && strcmp(name, "expert_sum")) || !strcmp(name, "tiny_check");
+}
+
 bool report_threads(bool enough, const char* what, const char* instead) {
   if (!enough)
     fprintf(stderr, "ulmium: this GPU runs too few threads for the %s kernels, using the %s\n",
@@ -242,6 +249,7 @@ struct ulm_engine {
   id<MTLLibrary> library;
   id<MTLLibrary> router_library = nil;  // if the router's weights have other bits
   id<MTLLibrary> expert_library = nil;  // if those of the experts have another format
+  bool tiny = false;                    // whether large steps read those on the accelerators
   id<MTLBuffer> no_bias = nil;          // zeros for what an MLP made, which has its bias already
   id residency = nil;
   dispatch_queue_t refresh_queue = nil;
@@ -363,7 +371,7 @@ struct ulm_engine {
     [values setConstantValue:&tables type:MTLDataTypeBool atIndex:6];
     id<MTLComputePipelineState> p =
         build(router && router_library                                ? router_library
-              : expert_library && !strncmp(name, "expert_", 7) ? expert_library
+              : expert_library && is_expert_kernel(name) ? expert_library
                                                               : library,
               name, values);
     if (p) pipelines[key] = p;
@@ -561,6 +569,7 @@ bool needs_sums(ulm_engine* m, const Linear& l, int n) {
 
 // A step uses the 8-bit products for all of its tokens or for none.
 bool uses_int8(ulm_engine* m, int n) { return m->rounded && n >= kInt8Threshold; }
+bool uses_tiny(ulm_engine* m, int n) { return m->tiny && n >= kTinyThreshold; }
 
 void encode_round(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in,
                   id<MTLBuffer> rounded, id<MTLBuffer> steps, int n) {
@@ -1068,7 +1077,9 @@ void encode_router(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, 
 // by expert first, and that decides how much there is to do.
 Stages expert_stages(ulm_engine* m, Encoder e, const Layer* l, int n) {
   const bool int8 = uses_int8(m, n);
-  const int size = int8 ? 2 : n > 1 ? 1 : 0;
+  const bool tiny = uses_tiny(m, n);
+  const int size = int8 || tiny ? 2 : n > 1 ? 1 : 0;
+  const int outs[2] = {kInnerOuts[size], kOuterOuts[size]};
   // The 16-bit kernels read scales and biases from the tables too, if there are any.
   const auto bind_matrix = [=](int index, const Linear& l) {
     bind(e, index, l.weight);
@@ -1076,7 +1087,7 @@ Stages expert_stages(ulm_engine* m, Encoder e, const Layer* l, int n) {
     bind(e, index + 1, l.scales);
     bind(e, index + 2, l.biases);
   };
-  const MTLSize group = MTLSizeMake(int8 ? 128 : 64, 1, 1);
+  const MTLSize group = MTLSizeMake(size == 2 ? 128 : 64, 1, 1);
   Stages stages;
   if (!m->c.dense_router && needs_sums(m, l->router, n))
     stages.push_back([=] { encode_sums(m, e, l->router, m->router_x, n, m->router_sums); });
@@ -1093,8 +1104,7 @@ Stages expert_stages(ulm_engine* m, Encoder e, const Layer* l, int n) {
     bind(e, 2, m->pairs);
     bind(e, 3, m->tiles);
     bind(e, 4, m->grids);
-    const int step[4] = {n, kPairs[size], c.expert_hidden / kInnerOuts[size],
-                         c.dim / kOuterOuts[size]};
+    const int step[4] = {n, kPairs[size], c.expert_hidden / outs[0], c.dim / outs[1]};
     [e setBytes:step length:sizeof step atIndex:5];
     if (c.gemma) bind(e, 6, l->expert_scales);
     if (c.gpt_oss) bind(e, 6, l->router_bias);
@@ -2336,6 +2346,15 @@ int ulm_finalize(ulm_engine* m) {
     if (c.experts) {
       const char *in[] = {"expert_in1", "expert_in4"}, *out[] = {"expert_out1", "expert_out4"};
       const bool tables = m->rounded != nil;
+      if (c.gpt_oss && m->tensor && c.dim % 64 == 0 && c.expert_hidden % 64 == 0 &&
+          slots_match(m, "tiny_check", "large-step expert", "ones for small steps")) {
+        m->expert_in[2] = m->pipeline("expert_in_tiny", c.dim, c.expert_hidden);
+        m->expert_out[2] = m->pipeline("expert_out_tiny", c.expert_hidden, c.dim);
+        if (!m->expert_in[2] || !m->expert_out[2]) return -1;
+        m->tiny = report_threads(
+            MIN(max_threads(m->expert_in[2]), max_threads(m->expert_out[2])) >= 128,
+            "large-step expert", "ones for small steps");
+      }
       for (int i = 0; i < 2; i++) {
         m->expert_in[i] = m->pipeline(in[i], c.dim, c.expert_hidden, false, 1, 1, 1, tables);
         m->expert_out[i] = m->pipeline(out[i], c.expert_hidden, c.dim, false, 1, 1, 1, tables);

@@ -251,7 +251,7 @@ def gpt_oss_config(cfg: dict) -> tuple[dict, dict]:
     """Checks what the kernels take for granted in gpt-oss. Returns its config in the names of
     other models, and how all but the experts are quantized."""
     quant = cfg.get("quantization") or cfg.get("quantization_config") or {}
-    others = [v for v in quant.values() if isinstance(v, dict)]
+    others = [{"mode": "affine"} | v for v in quant.values() if isinstance(v, dict)]
     known = [
         ("quantization", (quant.get("mode"), quant.get("bits")) == ("mxfp4", 4)),
         ("quantization group", quant.get("group_size") == 32),

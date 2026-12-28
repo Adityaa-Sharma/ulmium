@@ -1740,6 +1740,181 @@ kernel void expert_sum(device const packed_vec<T, 4>* y [[buffer(0)]],
   d[p.y * (DIM / 4) + p.x] = packed_vec<T, 4>(vec<T, 4>(sum));
 }
 
+#if TENSOR && MXFP4
+// The same on the neural accelerators, in tiles of 64 pairs. A simdgroup multiplies 16 or 32
+// of them by 32 outputs. The weights go into registers with their scales, which 16-bit floats
+// can hold exactly.
+template <int ROWS>
+using TinyProduct = mpp::tensor_ops::matmul2d<
+    mpp::tensor_ops::matmul2d_descriptor(ROWS, 32, 16, false, true, false, ADD_UP),
+    execution_simdgroup>;
+
+// Where a lane has output i of a product. 32 rows are twice 16 rows.
+inline uint tiny_row(uint lane, int i) { return lane_row(lane) + i / 4 % 2 * 8 + i / 16 * 16; }
+inline uint tiny_column(uint lane, int i) { return lane_col(lane) * 4 + i % 4 + i / 8 % 2 * 16; }
+
+template <int ROWS>
+inline bool tiny_fits(uint lane) {
+  TinyProduct<ROWS> product;
+  auto x = product.template get_left_input_cooperative_tensor<T, T, float>();
+  auto w = product.template get_right_input_cooperative_tensor<T, T, float>();
+  auto y = product.template get_destination_cooperative_tensor<decltype(x), decltype(w), float>();
+  bool ok = in_order(x, ROWS, 16, lane) && in_order(w, 32, 16, lane) && y.get_capacity() == ROWS;
+  for (ushort i = 0; ok && i < ROWS; i++) {
+    const auto at = y.get_multidimensional_index(i);
+    ok = uint(at[0]) == tiny_column(lane, i) && uint(at[1]) == tiny_row(lane, i);
+  }
+  return ok;
+}
+kernel void tiny_check(device uint* wrong [[buffer(0)]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+  wrong[lane] = !(tiny_fits<16>(lane) && tiny_fits<32>(lane));
+}
+
+// w and scales start at the first output. A lane adds up 8 outputs of every eighth row
+// in sums, whose places are those of tiny_column and tiny_row.
+template <int ROWS>
+inline void tiny_product(device const uchar* w,
+                         device const uchar* scales,
+                         device const T* const (&x)[ROWS / 8],
+                         uint lane,
+                         thread float (&sums)[ROWS]) {
+  const int groups = IN / GROUP, row = lane_row(lane), col = lane_col(lane);
+  TinyProduct<ROWS> product;
+  auto inputs = product.template get_left_input_cooperative_tensor<T, T, float>();
+  auto weights = product.template get_right_input_cooperative_tensor<T, T, float>();
+  auto acc = product.template get_destination_cooperative_tensor<decltype(inputs),
+                                                                 decltype(weights), float>();
+#pragma clang loop unroll(full)
+  for (int i = 0; i < ROWS; i++) acc[i] = 0;
+  // A lane reads 8 neighbouring weights of every group, and uses four at a time. The order
+  // inside a group is free, as long as x has the same.
+  w += ulong(row) * (IN / 2) + col * 4;
+  scales += ulong(row) * groups;
+  for (int g = 0; g < groups; g++) {
+    uint packed[4];
+    float scale[4];
+#pragma clang loop unroll(full)
+    for (int o = 0; o < 4; o++) {
+      packed[o] = *(device const uint*)(w + ulong(o * 8) * (IN / 2) + g * (GROUP / 2));
+      scale[o] = tiny_scale(scales[o * 8 * groups + g]);
+    }
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 2; i++) {
+#pragma clang loop unroll(full)
+      for (int r = 0; r < ROWS / 8; r++) {
+        const vec<T, 4> v = *(device const vec<T, 4>*)(x[r] + g * GROUP + col * 8 + i * 4);
+#pragma clang loop unroll(full)
+        for (int c = 0; c < 4; c++) inputs[r * 4 + c] = v[c];
+      }
+#pragma clang loop unroll(full)
+      for (int o = 0; o < 4; o++) {
+        const ushort4 codes = ushort4(ushort(packed[o] >> (i * 16))) >> ushort4(0, 4, 8, 12);
+        const float4 v = tiny_floats(codes) * scale[o];
+#pragma clang loop unroll(full)
+        for (int c = 0; c < 4; c++) weights[o * 4 + c] = T(v[c]);
+      }
+      product.run(inputs, weights, acc);
+    }
+  }
+#pragma clang loop unroll(full)
+  for (int i = 0; i < ROWS; i++) sums[i] = acc[i];
+}
+struct TinyInner {
+  device const uchar *gate, *gate_scales;
+  device const T* gate_bias;
+  device const uchar *up, *up_scales;
+  device const T *up_bias, *x;
+  device T* inner;
+  device const uint* pairs;
+  uint count, lane;
+  template <int ROWS>
+  void run() const {
+    device const T* inputs[ROWS / 8];
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < ROWS / 8; r++) {
+      const uint row = lane_row(lane) + r * 8;
+      inputs[r] = x + pairs[row < count ? row : 0] / CHOSEN * IN;
+    }
+    float a[ROWS], b[ROWS];
+    tiny_product<ROWS>(gate, gate_scales, inputs, lane, a);
+    tiny_product<ROWS>(up, up_scales, inputs, lane, b);
+#pragma clang loop unroll(full)
+    for (int i = 0; i < ROWS; i++) {
+      const uint col = tiny_column(lane, i);
+      inner[tiny_row(lane, i) * OUT + col] =
+          T(swiglu_clamped(a[i] + float(gate_bias[col]), b[i] + float(up_bias[col])));
+    }
+  }
+};
+
+struct TinyOuter {
+  device const uchar *w, *scales;
+  device const T *bias, *inner;
+  device T* y;
+  device const uint* pairs;
+  uint count, lane;
+  template <int ROWS>
+  void run() const {
+    device const T* inputs[ROWS / 8];
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < ROWS / 8; r++) inputs[r] = inner + (lane_row(lane) + r * 8) * IN;
+    float sums[ROWS];
+    tiny_product<ROWS>(w, scales, inputs, lane, sums);
+#pragma clang loop unroll(full)
+    for (int i = 0; i < ROWS; i++) {
+      const uint row = tiny_row(lane, i), col = tiny_column(lane, i);
+      if (row < count) y[pairs[row] * OUT + col] = T(sums[i] + float(bias[col]));
+    }
+  }
+};
+
+// A threadgroup is 4 simdgroups: twice 32 pairs by twice 32 outputs.
+kernel void expert_in_tiny(device const uchar* gate [[buffer(0)]],
+                           device const uchar* gate_scales [[buffer(1)]],
+                           device const T* gate_bias [[buffer(2)]],
+                           device const uchar* up [[buffer(3)]],
+                           device const uchar* up_scales [[buffer(4)]],
+                           device const T* up_bias [[buffer(5)]],
+                           device const T* x [[buffer(6)]],
+                           device T* inner [[buffer(7)]],
+                           device const uint* pairs [[buffer(8)]],
+                           device const Tile* tiles [[buffer(9)]],
+                           uint2 tg [[threadgroup_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+  const Tile tile = tiles[tg.y];
+  const uint before = sg / 2 * 32, first = tg.y * 64 + before, col = tg.x * 64 + sg % 2 * 32;
+  if (before >= tile.count) return;
+  const ulong out0 = ulong(tile.expert) * OUT + col, w = out0 * (IN / 2), s = out0 * (IN / GROUP);
+  const TinyInner rows{gate + w, gate_scales + s, gate_bias + out0, up + w,
+                       up_scales + s, up_bias + out0, x, inner + first * OUT + col,
+                       pairs + first, tile.count - before, lane};
+  if (rows.count > 16) rows.run<32>();
+  else rows.run<16>();
+}
+
+kernel void expert_out_tiny(device const uchar* w [[buffer(0)]],
+                            device const uchar* scales [[buffer(1)]],
+                            device const T* bias [[buffer(2)]],
+                            device const T* inner [[buffer(3)]],
+                            device T* y [[buffer(4)]],
+                            device const uint* pairs [[buffer(5)]],
+                            device const Tile* tiles [[buffer(6)]],
+                            uint2 tg [[threadgroup_position_in_grid]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+  const Tile tile = tiles[tg.y];
+  const uint before = sg / 2 * 32, first = tg.y * 64 + before, col = tg.x * 64 + sg % 2 * 32;
+  if (before >= tile.count) return;
+  const ulong out0 = ulong(tile.expert) * OUT + col;
+  const TinyOuter rows{w + out0 * (IN / 2), scales + out0 * (IN / GROUP), bias + out0,
+                       inner + first * IN, y + col, pairs + first, tile.count - before, lane};
+  if (rows.count > 16) rows.run<32>();
+  else rows.run<16>();
+}
+#endif
+
 #if TENSOR && BITS == 4 && GROUP == 64
 // The same with 8-bit products, in tiles of 64 pairs. The tokens of a tile come from
 // anywhere in the step. Its rows of inner are complete tiles again.

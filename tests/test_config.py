@@ -173,7 +173,7 @@ GPT_OSS = {
         "bits": 4,
         "mode": "mxfp4",
         "lm_head": {"group_size": 64, "bits": 8, "mode": "affine"},
-        "model.layers.0.mlp.router": {"group_size": 64, "bits": 8, "mode": "affine"},
+        "model.layers.0.mlp.router": {"group_size": 64, "bits": 8},  # which means affine
     },
 }
 
