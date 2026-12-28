@@ -8,6 +8,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .ngrams import Ngrams
+
 HERE = Path(__file__).parent
 BLOCK_TOKENS = 32
 ULM_SLOTS = 3  # steps that can be in flight
@@ -18,6 +20,8 @@ CELL, TAPS = 128, 4  # the size of a head in linear attention, and of its convol
 NOTES, RING = 23, 11
 FEW = 8  # tokens of a sequence in a step that the next one can take back, but for the first
 KEPT_STATES = 4  # for the starts of later requests, if there is room
+TABLES, NGRAM = 32, 4  # that a layer can look up at most, and how many tokens for a row
+POOL, INDEX_DIM = 4, 128  # tokens per group, and head size, of selective attention
 BEST, SOURCES = 16, 8  # tokens that a trained guesser suggests, and layers it may read, at most
 GB = 2**30
 
@@ -37,6 +41,18 @@ class GuesserConfig(C.Structure):
     ]
 
 
+class Lookup(C.Structure):
+    _fields_ = [
+        *((name, C.c_int32) for name in "layer size each width end".split()),
+        ("factor", C.c_uint64 * NGRAM),
+        ("rows", C.c_int64 * TABLES),
+    ]
+
+    @property
+    def tables(self) -> int:
+        return (self.size - 1) * self.each if self.size else 0
+
+
 class Config(C.Structure):
     _fields_ = (
         [("attention", Attention * 2)]
@@ -45,11 +61,12 @@ class Config(C.Structure):
             for name in (
                 "kinds vocab dim hidden layers heads bits group qk_norm bfloat bias block_tokens "
                 "blocks max_blocks max_tokens max_outputs tensor int8 experts chosen "
-                "expert_hidden router_bits gemma gated delta_keys delta_values states"
+                "expert_hidden router_bits gemma gated delta_keys delta_values delta_sigmoid states "
+                "dense_router streams squeezed index_heads index_most"
             ).split()
         ]
         + [(name, C.c_float) for name in ("eps", "softcap", "score_scale")]
-        + [("guesser", GuesserConfig)]
+        + [("guesser", GuesserConfig), ("lookup", Lookup)]
     )
 
     @property
@@ -242,7 +259,7 @@ def guesser_config(path: Path, model: Config) -> tuple[GuesserConfig, dict]:
         ("input_embedding_scale", own.get("input_embedding_scale", 1) == 1),
         ("output_multiplier", own.get("output_multiplier", 1) == 1),
         ("quantization group", model.group == 64 and not model.gemma),
-        ("kind of model", model.qk_norm),
+        ("kind of model", model.qk_norm and model.streams == 1),
         ("sizes", cfg["intermediate_size"] % 64 == 0 and own["selector_rank"] % 64 == 0),
     ]
     for name, fits in known:
@@ -277,7 +294,8 @@ def scratch_bytes(c: Config) -> int:
         kv = max(kv, g.attention.kv_heads * g.attention.head_dim)
     cells, keys = c.delta_values * CELL, 2 * c.delta_keys * CELL  # of linear attention
     hidden = max(c.hidden, g.hidden)
-    widest = max(c.dim, g.sources * c.dim, hidden, q, cells)
+    streams, found = c.streams * c.dim, c.lookup.tables * c.lookup.width
+    widest = max(c.dim, g.sources * c.dim, hidden, q, cells, streams, found)
     half = 3 * c.dim + max(q * (1 + c.gated), keys + cells) + max(q, keys) + max(q, cells)
     half += 2 * max(kv, cells) + cells + 8 * c.delta_values + ULM_SLOTS * c.dim
     rounding = widest + 12 * widest // c.group
@@ -294,6 +312,17 @@ def scratch_bytes(c: Config) -> int:
         mlp += inner * (4 + 2 * c.expert_hidden + 8 * c.expert_hidden // c.group)
         if c.hidden:  # both kinds of MLP at once, so not in the same memory
             mlp += rows * ((7 if c.gemma else 3) * c.dim + 12 * c.dim // c.group)
+    if c.streams > 1:
+        down = (c.squeezed + c.streams + 63) // 64 * 64
+        mlp += rows * (2 * (3 * streams - c.dim + down + c.squeezed + found) + 4 * c.streams)
+        # Padded copies of the matrices that squeeze the streams.
+        row = streams * c.bits // 8 + 4 * streams // c.group
+        mlp += (2 * c.layers + 1) * down * row
+    if found:
+        mlp += ULM_SLOTS * rows * (found * c.bits // 8 + 4 * found // c.group)
+    if c.index_heads:
+        mlp += rows * (2 * (2 * c.index_heads + 1) * INDEX_DIM + c.max_blocks)
+        mlp += 64 * 4 * c.max_blocks * BLOCK_TOKENS // POOL
     return rows * (2 * half + rounding) + exact + mlp + 2 * outputs * c.dim + ULM_SLOTS * step
 
 
@@ -301,7 +330,8 @@ def state_bytes(c: Config, layers: int) -> int:
     """What a sequence keeps for this many layers with linear attention."""
     channels = (2 * c.delta_keys + c.delta_values) * CELL
     notes = NOTES * ((c.delta_keys + c.delta_values) * CELL + c.delta_values)
-    return layers * (4 * (c.delta_values * CELL * CELL + notes) + 2 * RING * channels)
+    lookups = 2 * ((TAPS - 1) * c.lookup.size + FEW) * c.streams * c.dim if c.lookup.size else 0
+    return layers * (4 * (c.delta_values * CELL * CELL + notes) + 2 * RING * channels) + lookups
 
 
 def plan_memory(
@@ -336,6 +366,51 @@ def plan_memory(
         return kv // block, context, int8, 1 + more
     blocks = max(0, min(free, 4 * GB, block * most * seqs) // block)
     return blocks, min(context, blocks * BLOCK_TOKENS), int8, 1 + more
+
+
+def qwen4_parts(cfg: dict) -> dict:
+    """What Qwen4 has besides the parts of Qwen3.6, as fields of Config."""
+    fixed = [
+        ("hc_count", cfg["hc_count"] == 4),
+        ("hc_lowrank", cfg["hc_lowrank"] % 64 == 0),
+        ("indexer_head_dim", cfg["indexer_head_dim"] == INDEX_DIM),
+        ("indexer_kv_heads", cfg["indexer_kv_heads"] == 1),
+        ("indexer_compress_ratio", cfg["indexer_compress_ratio"] == POOL),
+        ("indexer_n_heads", cfg["indexer_n_heads"] % 2 == 0),
+        ("ple_conv_kernel_size", cfg.get("ple_conv_kernel_size", TAPS) == TAPS),
+        ("ple_layer_ids", len(cfg["ple_layer_ids"]) == 1),
+    ]
+    for name, fits in fixed:
+        if not fits:
+            raise EngineError(f"{name}={cfg.get(name)} is not supported yet")
+    ngrams = Ngrams(cfg)
+    width, rest = divmod(cfg["ple_embed_dim"], len(ngrams.tables))
+    if rest or width % 64 or len(ngrams.tables) > TABLES or ngrams.size > NGRAM:
+        raise EngineError(f"{len(ngrams.tables)} tables for {ngrams.size} tokens are too many")
+    return {
+        "dense_router": True,
+        "streams": cfg["hc_count"],
+        "squeezed": cfg["hc_lowrank"],
+        "index_heads": cfg["indexer_n_heads"],
+        "index_most": cfg["indexer_budget"] // POOL,
+        "lookup": Lookup(
+            layer=cfg["ple_layer_ids"][0] - 1,  # they count from 1
+            size=ngrams.size,
+            each=ngrams.each,
+            width=width,
+            end=ngrams.eos,
+            factor=(C.c_uint64 * NGRAM)(*ngrams.factors),
+            rows=(C.c_int64 * TABLES)(*ngrams.tables),
+        ),
+    }
+
+
+def delta_gate(cfg: dict) -> bool:
+    """Whether linear attention gates its answers with a sigmoid instead of SiLU."""
+    gate = cfg.get("output_gate_type") or "silu"
+    if gate not in ("silu", "swish", "sigmoid"):
+        raise EngineError(f"output_gate_type={gate} is not supported yet")
+    return gate == "sigmoid"
 
 
 def router_bits(quant: dict) -> int:
@@ -391,17 +466,19 @@ class Model:
         path = Path(path)
         cfg = json.loads((path / "config.json").read_text())
         # Models that also read images describe their text part separately, and name its
-        # tensors like this.
+        # tensors like this, unless only that part was converted.
         prefix = "language_model." if "text_config" in cfg else ""
         cfg |= cfg.get("text_config", {})
         kind = cfg.get("model_type")
-        hybrid = kind in ("qwen3_5_text", "qwen3_5_moe_text")  # linear attention in most layers
+        qwen4 = kind == "qwen4_moe_text"
+        shares = qwen4 or kind == "qwen3_5_moe_text"  # one more expert, which all tokens go through
+        hybrid = shares or kind == "qwen3_5_text"  # linear attention in most layers
         gemma = {"gemma3_text": 3, "gemma4_text": 4}.get(kind, 0)
         plain = kind in ("llama", "mistral", "qwen2")  # no norms for queries and keys
         if not hybrid and not gemma and not plain and kind not in ("qwen3", "qwen3_moe"):
             raise EngineError(
                 f"unsupported model type {kind!r}: this version runs llama, mistral, qwen2, "
-                "qwen3, qwen3_moe, qwen3_5, qwen3_5_moe, gemma3 and gemma4"
+                "qwen3, qwen3_moe, qwen3_5, qwen3_5_moe, qwen4_moe, gemma3 and gemma4"
             )
         if kind == "mistral" and cfg.get("sliding_window"):  # in every layer
             cfg.setdefault("layer_types", ["sliding_attention"] * cfg["num_hidden_layers"])
@@ -434,7 +511,7 @@ class Model:
                 )
             if -1 not in layer_kinds:  # then nothing would use them
                 delta_keys = delta_values = 0
-        if kind == "qwen3_5_moe_text":  # one more expert, which all tokens go through
+        if shares:
             hidden = cfg["shared_expert_intermediate_size"]
             experts, chosen = cfg["num_experts"], cfg["num_experts_per_tok"]
         elif kind != "qwen3_moe":
@@ -475,6 +552,8 @@ class Model:
         if not files:
             raise EngineError(f"no safetensors files in {path}")
         headers = [read_header(f) for f in files]
+        if not any(k.startswith(prefix) for h, _ in headers for k in h):
+            prefix = ""
         headers = [
             ({k.removeprefix(prefix): v for k, v in h.items() if k.startswith(prefix)}, start)
             for h, start in headers
@@ -518,13 +597,23 @@ class Model:
             router_bits=router_bits(quant),
             gemma=gemma,
             gated=hybrid,
+            delta_sigmoid=hybrid and delta_gate(cfg),
             delta_keys=delta_keys,
             delta_values=delta_values,
             eps=cfg["rms_norm_eps"],
             softcap=(gemma and cfg.get("final_logit_softcapping")) or 0,
             score_scale=cfg["query_pre_attn_scalar"] ** -0.5 if gemma == 3 else gemma == 4,
+            **(qwen4_parts(cfg) if qwen4 else {"streams": 1}),
         )
-        weights = sum(v["data_offsets"][1] - v["data_offsets"][0] for v in tensors.values())
+        if qwen4:
+            if kinds[0].rotary > INDEX_DIM:
+                raise EngineError("selective attention cannot rotate that much of a head")
+            block_bytes += 2 * (BLOCK_TOKENS + BLOCK_TOKENS // POOL) * INDEX_DIM * len(attention)
+        weights = sum(
+            v["data_offsets"][1] - v["data_offsets"][0]
+            for k, v in tensors.items()
+            if ".ngram_embedding." not in k  # they stay in the file
+        )
         extra, frequencies, self.books = [], [], None
         if guesser:
             guesser = Path(guesser)
@@ -749,11 +838,13 @@ class Model:
         """Copies what the last step, which had this many tokens, kept as float32.
 
         The shape is [layers + 1][tokens][dim], from the first layer's input to the last
-        one's output, before the final norm. Wait for the step first.
+        one's output, before the final norm. Wait for the step first. In models with several
+        streams, dim counts all of them.
         """
         c = self.config
-        out = self._read(self._lib.ulm_trace(self._handle), 0, (c.layers + 1) * tokens, c.dim)
-        return out.reshape(c.layers + 1, tokens, c.dim)
+        width = c.dim * c.streams
+        out = self._read(self._lib.ulm_trace(self._handle), 0, (c.layers + 1) * tokens, width)
+        return out.reshape(c.layers + 1, tokens, width)
 
     def _read(self, address: int, first: int, rows: int, width: int) -> np.ndarray:
         raw = (C.c_uint16 * (rows * width)).from_address(address + first * width * 2)

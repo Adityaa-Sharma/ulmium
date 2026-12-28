@@ -215,6 +215,7 @@ Ulmium loads 4-bit and 8-bit MLX checkpoints of these families of language model
 | Qwen3 | 0.6B, 4B, 14B, 32B |
 | Qwen3 mixture of experts | 30B-A3B |
 | Qwen3.5, 3.6 and 3.8 | Qwen3.8-27B, Qwen3.6-35B-A3B |
+| Qwen4 mixture of experts | Qwen4-35B-A3B |
 | Gemma 3 | 12B |
 | Gemma 4 | 26B-A4B |
 | Qwen2 and 2.5 | Qwen2.5-0.5B, Qwen2.5-Coder-7B |
@@ -252,6 +253,8 @@ Read the licenses of the models before you use them: that of LTX-2.3 has conditi
 - **Mapped weights.** The GPU reads a safetensors file from mapped memory if its data
   starts at a multiple of 4 bytes. MLX does not align its files, so many have to be copied
   into memory instead.
+- **Lookup tables on the SSD.** Qwen4 looks up the last few tokens in large tables, 11.5 GB in
+  the 4-bit Qwen4-35B-A3B. They stay in the file, and every step reads only the rows it needs.
 
 ## Not done yet
 
