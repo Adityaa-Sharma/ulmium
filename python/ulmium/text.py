@@ -24,6 +24,11 @@ class Generation(Extension):
         return parser.parse_statements(["name:endgeneration"], drop_needle=True)
 
 
+# Some models have these as special tokens, which decoding leaves out. But without them, nobody
+# can tell where the answer starts.
+MARKS = ("<think>", "</think>", "<tool_call>", "</tool_call>")
+
+
 class Text:
     def __init__(self, path: str | Path):
         path = Path(path)
@@ -39,6 +44,8 @@ class Text:
         if self.special["eos_token"]:
             ids.add(self.tokenizer.token_to_id(self.special["eos_token"]))
         self.stop_ids = frozenset(ids - {None})
+        found = {self.tokenizer.token_to_id(mark): mark for mark in MARKS}
+        self.marks = {i: mark for i, mark in found.items() if i is not None}
 
         template = cfg.get("chat_template")
         if isinstance(template, list):
@@ -64,6 +71,9 @@ class Text:
     def encode(self, text: str) -> list[int]:
         return self.tokenizer.encode(text).ids
 
+    def decode(self, tokens: list[int]) -> str:
+        return Detokenizer(self).add(tokens, True)
+
     def encode_chat(self, messages: list[dict], **kwargs) -> list[int]:
         if self.template is None:
             raise ValueError("this model has no chat template")
@@ -82,12 +92,25 @@ class Detokenizer:
 
     def __init__(self, text: Text):
         self._decode = text.tokenizer.decode
+        self._marks = text.marks
+        self._clear()
+
+    def _clear(self):
         self._ids: list[int] = []
         self._start = 0  # first token of the decoding window
         self._sent = 0  # tokens whose text has been returned
 
     def add(self, tokens: list[int], final: bool = False) -> str:
-        self._ids += tokens
+        out = ""
+        for token in tokens:
+            if token in self._marks:
+                out += self._new_text(True) + self._marks[token]
+                self._clear()
+            else:
+                self._ids.append(token)
+        return out + self._new_text(final)
+
+    def _new_text(self, final: bool) -> str:
         before = self._decode(self._ids[self._start : self._sent])
         after = self._decode(self._ids[self._start :])
         if after.endswith("\ufffd") and not final:

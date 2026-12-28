@@ -83,7 +83,7 @@ class LLM:
         requests = [
             Request(self.text.encode(p), stop_ids=self.text.stop_ids, **sampling) for p in prompts
         ]
-        return [self.text.tokenizer.decode(r.output) for r in self.run(requests)]
+        return [self.text.decode(r.output) for r in self.run(requests)]
 
     def embed(self, texts: list[str | list[int]], dimensions: int | None = None) -> np.ndarray:
         """Returns one unit-length vector per text, as rows of a float32 array."""

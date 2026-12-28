@@ -1,5 +1,6 @@
 import base64
 import json
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -20,6 +21,7 @@ class FakeText:
         tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="<0>"))
         tokenizer.decoder = decoders.Fuse()
         self.tokenizer = tokenizer.compile()
+        self.marks = {}
 
     def encode(self, text):
         return [ord(c) for c in text]
@@ -156,12 +158,18 @@ def test_stop_strings_across_pieces():
 def test_detokenizer_holds_back_partial_characters():
     pieces = {(1,): "\ufffd", (1, 2): "é", (1, 2, 3): "é!"}
 
-    class Tok:
-        class tokenizer:
-            @staticmethod
-            def decode(ids):
-                return pieces.get(tuple(ids), "")
-
-    d = Detokenizer(Tok)
+    tokenizer = SimpleNamespace(decode=lambda ids: pieces.get(tuple(ids), ""))
+    d = Detokenizer(SimpleNamespace(tokenizer=tokenizer, marks={}))
     assert d.add([1]) == ""
     assert d.add([2]) == "é"
+
+
+def test_marks_of_thinking_stay_in_the_text():
+    """In Qwen4 they are special tokens, which decoding leaves out."""
+
+    words = {1: "Hm", 2: ".", 3: "Yes"}
+    tokenizer = SimpleNamespace(decode=lambda ids: "".join(words[i] for i in ids))
+    text = SimpleNamespace(tokenizer=tokenizer, marks={9: "</think>"})
+    d = Detokenizer(text)
+    assert [d.add([1]), d.add([2, 9, 3]), d.add([2], True)] == ["Hm", ".</think>Yes", "."]
+    assert Detokenizer(text).add([9, 9], True) == "</think></think>"
