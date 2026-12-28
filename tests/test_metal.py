@@ -1113,8 +1113,10 @@ def test_guesses_change_nothing(loaded, tmp_path, path, temperature):
         assert got == want and scheduler.accepted > 0.8 * scheduler.guessed > 0
         got, scheduler = run(Guesser(Draft(draft), 5))
         assert got == want and scheduler.accepted > 0
-        got, scheduler = run(Guesser(Draft(draft), 7))  # rounds differently, so answers may differ
+        got, scheduler = run(Guesser(Draft(draft), 7))
         assert [len(g) for g in got] == [len(w) for w in want] and scheduler.accepted > 0
+        if model.config.exact:  # others round differently, so answers may differ
+            assert got == want
     finally:
         draft.close()
 
@@ -1127,9 +1129,9 @@ def test_guesses_change_nothing(loaded, tmp_path, path, temperature):
     ],
 )
 def test_small_steps_round_the_same(tmp_path, path, case):
-    """Up to 6 tokens of a sequence in a step give the same numbers as one at a time, and so do
-    those of 2 or 3 sequences. Else guesses could change an answer. More sequences may take a
-    faster way, which rounds differently."""
+    """Up to 6 tokens of a sequence in a step give the same numbers as one at a time, or 8 with
+    4-bit weights and without experts, and so do those of 2 or 3 sequences. Else guesses could
+    change an answer. More sequences may take a faster way, which rounds differently."""
     make(tmp_path, case)
     model = Model(tmp_path, max_context=128, max_seqs=8, max_tokens=128, kv_gb=0.05, **path)
     tokens = np.random.default_rng(5).integers(0, VOCAB, (4, 41))
@@ -1150,7 +1152,7 @@ def test_small_steps_round_the_same(tmp_path, path, case):
         model.wait(slot, min(n, 8))
         return [model.logits(slot, row).copy() for row in range(min(n, 8))]
 
-    for size in range(1, 7):
+    for size in range(1, 9 if model.config.exact else 7):
         for own in range(8):
             step([own], 17, 0)
         want = [[step([own], 1, at)[0] for at in range(17, 41)] for own in range(4)]

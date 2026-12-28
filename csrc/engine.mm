@@ -52,6 +52,8 @@ struct Linear {
   int in = 0, out = 0;
   int count = 1;  // matrices of this size in the tensors, one per expert
   bool direct = false;  // its small tiles need no group sums
+  bool exact = false;  // qmv and qmm_exact add up integers
+  id<MTLComputePipelineState> round_exact = nil, qmm_exact = nil;  // for 3 to 8 tokens
   id<MTLComputePipelineState> qmv[6] = {}, qmm = nil;  // qmv for 1 to 6 tokens
   // Neural accelerator kernels: tiles of 8, 16 and 32 tokens, and 2x2 tiles of 32.
   id<MTLComputePipelineState> group_sums = nil, tile[3] = {}, block = nil;
@@ -123,13 +125,16 @@ struct Slot {
 // From this many tokens, tiles beat matrix-vector products: kTensorThreshold for
 // qmm_tensor, kDirectThreshold for qmm_direct, kMatrixThreshold without accelerators.
 constexpr int kTensorThreshold = 5, kDirectThreshold = 4, kMatrixThreshold = 21;
-// Steps of up to this many tokens round like single ones, if a sequence has several of them.
-constexpr int kExactTokens = 6;
+constexpr int kExactThreshold = 3;  // for qmm_exact
+// Steps of up to this many tokens round like single ones, if a sequence has several of them:
+// kExactTokens where qmv adds up integers, and kSafeTokens otherwise.
+constexpr int kExactTokens = 8, kSafeTokens = 6;
+constexpr int kSums = 24;  // simdgroups of qmm_exact
 // Narrower models than this use qmm_direct for steps of up to kDirectTokens tokens. On an
 // M6 it is 3 to 4% faster per step at a width of 1024, but up to 4% slower at 2560.
 constexpr int kDirectWidth = 2048, kDirectTokens = 16;
 // Attention takes this many consecutive tokens of a sequence as one tile.
-constexpr int kRun = 32, kMinRun = 8;
+constexpr int kRun = 32, kMinRun = kExactTokens + 1;
 // Elements that share a factor in mix_tokens.
 constexpr int kMixed = 16;
 
@@ -141,7 +146,7 @@ constexpr int kOpen = 4, kOpenLong = 512;
 constexpr int kCell = 128, kTaps = 4;
 // Steps with at most kFew tokens per sequence write a state only every kLate tokens, see
 // kernels.metal. Until then they need the notes of so many tokens.
-constexpr int kLate = 8, kFew = 6, kNotes = kLate - 1 + 2 * kFew, kRing = kTaps - 1 + kFew;
+constexpr int kLate = 8, kFew = 8, kNotes = kLate - 1 + 2 * kFew, kRing = kTaps - 1 + kFew;
 constexpr int kFewBytes = 4 * kCell * 4 + 16 + kLate * 16;  // struct Few
 
 // Steps with at least this many tokens round their activations to 8 bits. With fewer, the
@@ -233,6 +238,8 @@ struct ulm_engine {
   Span final_norm;
   // up becomes the input of the down product, in 16 bits or rounded to 8.
   id<MTLBuffer> h, x, q, rotated, k, v, a, d, gate, up, last, sums;
+  bool exact = false;  // small steps add up integers
+  id<MTLBuffer> exact_codes, exact_steps;  // what qmm_exact reads, or nil without it
   // For linear attention: what decides how much each head forgets and learns, the values,
   // and the resulting factors. The rest of it uses the memory of ordinary attention.
   id<MTLBuffer> fades, rates, cells, gates;
@@ -374,9 +381,9 @@ struct ulm_engine {
     const auto build = [&](const char* kernel, int sgs = 1, int parts = 1) {
       return pipeline(kernel, in, out, false, sgs, sgs, parts, false, router);
     };
-    const char* small[] = {"qmv1", "qmv2", "qmv3", "qmv4", "qmv5", "qmv6"};
+    l.exact = exact;
     for (int i = 0; i < 6; i++) {
-      l.qmv[i] = build(small[i]);
+      l.qmv[i] = build(((l.exact ? "qmv_exact" : "qmv") + std::to_string(i + 1)).c_str());
       if (!l.qmv[i]) return false;
       if (max_threads(l.qmv[i]) < 64) {
         if (i >= 4) {  // then smaller ones do it
@@ -406,6 +413,12 @@ struct ulm_engine {
                l.tile[i].staticThreadgroupMemoryLength + sums <= device.maxThreadgroupMemoryLength))
             break;
         }
+      }
+      if (l.exact && exact_codes && out % 64 == 0) {
+        l.round_exact = build("round_exact");
+        l.qmm_exact = build("qmm_exact");
+        if (!l.round_exact || !l.qmm_exact) return false;
+        if (max_threads(l.qmm_exact) < kSums * 32) l.qmm_exact = nil;  // then qmv does it
       }
       if (out % 64 == 0) {
         if (!(l.block = build("qmm_tensor32", 2))) return false;
@@ -461,16 +474,20 @@ void start_refresh(ulm_engine* m) API_AVAILABLE(macos(15.0)) {
 void barrier(Encoder e) { [e memoryBarrierWithScope:MTLBarrierScopeBuffers]; }
 
 // The tiles round differently from the products for a few tokens. So a sequence with several
-// tokens only uses them for more than kExactTokens, or else guesses could change an answer.
+// tokens only uses them for more than that, or else guesses could change an answer.
 bool uses_tensor(ulm_engine* m, const Linear& l, int n) {
   if (!l.group_sums) return false;
-  if (m->several) return n > kExactTokens;
-  return n >= (l.direct ? kDirectThreshold : kTensorThreshold);
+  if (m->several) return n > (l.exact ? kExactTokens : kSafeTokens);
+  return n >= (l.direct ? kDirectThreshold : l.qmm_exact ? kExactTokens + 1 : kTensorThreshold);
+}
+
+bool uses_exact(ulm_engine* m, const Linear& l, int n) {
+  return l.qmm_exact && n >= kExactThreshold && n <= kExactTokens && !uses_tensor(m, l, n);
 }
 
 // Whether something has to be worked out about a product's input first.
 bool needs_sums(ulm_engine* m, const Linear& l, int n) {
-  return uses_tensor(m, l, n) && !(l.direct && n <= kDirectTokens);
+  return uses_exact(m, l, n) || (uses_tensor(m, l, n) && !(l.direct && n <= kDirectTokens));
 }
 
 // A step uses the 8-bit products for all of its tokens or for none.
@@ -491,6 +508,15 @@ void encode_round(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in,
 bool encode_sums(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, int n,
                  id<MTLBuffer> sums = nil) {
   if (!needs_sums(m, l, n)) return false;
+  if (uses_exact(m, l, n)) {
+    [e setComputePipelineState:l.round_exact];
+    bind(e, 0, in);
+    bind(e, 1, m->exact_codes);
+    bind(e, 2, m->exact_steps);
+    [e dispatchThreads:MTLSizeMake(l.in / m->c.group, n, 1)
+        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+    return true;
+  }
   if (l.int8 && uses_int8(m, n)) {
     encode_round(m, e, l, in, m->rounded, m->steps, n);
     return true;
@@ -558,6 +584,16 @@ void encode_linear(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, 
   bind(e, 0, l.weight);
   bind(e, 1, l.scales);
   bind(e, 2, l.biases);
+  if (uses_exact(m, l, n)) {
+    [e setComputePipelineState:l.qmm_exact];
+    bind(e, 3, m->exact_codes);
+    bind(e, 4, out);
+    bind(e, 5, m->exact_steps);
+    [e setThreadgroupMemoryLength:kSums * 64 * 16 atIndex:0];
+    [e dispatchThreadgroups:MTLSizeMake(l.out / 32, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(kSums * 32, 1, 1)];
+    return;
+  }
   if (uses_tensor(m, l, n)) return encode_tiles(m, e, l, in, out, n, sums ? sums : m->sums);
   if (matrix) {
     [e setComputePipelineState:l.qmm];
@@ -1607,10 +1643,16 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
     // q, k and v share one rounded input, so k and v must also have whole tiles of 64
     // outputs. The other matrices always do.
     const bool fits = c.bits == 4 && c.group == 64;
+    const bool slots = tensor && fits && (c.int8 || !c.experts) &&
+                       slots_match(m, "slot_check", "8-bit prompt", "16-bit ones");
+    m->exact = fits && !c.experts;
+    if (m->exact && slots && slots_match(m, "exact_check", "small-step", "ones without them")) {
+      m->exact_codes = m->allocate(2 * kExactTokens * widest);
+      m->exact_steps = m->allocate(kExactTokens * (widest / c.group) * 2 * sizeof(float));
+    }
     m->direct = tensor && fits && c.dim < kDirectWidth &&
                 slots_match(m, "direct_check", "small-batch", "ones that need group sums");
-    if (tensor && c.int8 && fits && whole_tiles &&
-        slots_match(m, "slot_check", "8-bit prompt", "16-bit ones")) {
+    if (slots && c.int8 && whole_tiles) {
       m->rounded = m->allocate(n * widest);
       m->steps = m->allocate(n * (widest / c.group) * 2 * sizeof(float));
       m->mlp_steps = m->allocate(n * (c.hidden / c.group) * 2 * sizeof(float));

@@ -15,8 +15,8 @@ FIRST_BLOCKS = 64  # of the KV cache when a model loads
 MIN_CONTEXT = 256  # with less than this, a model does not load on its own
 CELL, TAPS = 128, 4  # the size of a head in linear attention, and of its convolution
 # Tokens with notes that wait to go into a state, and inputs that it keeps. See kernels.metal.
-NOTES, RING = 19, 9
-FEW = 6  # tokens of a sequence in a step that the next one can take back, but for the first
+NOTES, RING = 23, 11
+FEW = 8  # tokens of a sequence in a step that the next one can take back, but for the first
 KEPT_STATES = 4  # for the starts of later requests, if there is room
 BEST, SOURCES = 16, 8  # tokens that a trained guesser suggests, and layers it may read, at most
 GB = 2**30
@@ -51,6 +51,11 @@ class Config(C.Structure):
         + [(name, C.c_float) for name in ("eps", "softcap", "score_scale")]
         + [("guesser", GuesserConfig)]
     )
+
+    @property
+    def exact(self) -> bool:
+        """Whether steps of up to 8 tokens of a sequence round like single ones, not only of 6."""
+        return self.bits == 4 and self.group == 64 and not self.experts
 
 
 class EngineError(RuntimeError):
@@ -275,6 +280,7 @@ def scratch_bytes(c: Config) -> int:
     half = 3 * c.dim + max(q * (1 + c.gated), keys + cells) + max(q, keys) + max(q, cells)
     half += 2 * max(kv, cells) + cells + 8 * c.delta_values + ULM_SLOTS * c.dim
     rounding = widest + 12 * widest // c.group
+    exact = 16 * widest + 64 * widest // c.group  # of up to 8 tokens
     step = rows * (40 + 4 * c.max_blocks) + 2 * outputs * c.vocab
     mlp = rows * (4 * hidden + 8 * c.hidden // c.group)
     if g.layers:
@@ -287,7 +293,7 @@ def scratch_bytes(c: Config) -> int:
         mlp += inner * (4 + 2 * c.expert_hidden + 8 * c.expert_hidden // c.group)
         if c.hidden:  # both kinds of MLP at once, so not in the same memory
             mlp += rows * ((7 if c.gemma else 3) * c.dim + 12 * c.dim // c.group)
-    return rows * (2 * half + rounding) + mlp + 2 * outputs * c.dim + ULM_SLOTS * step
+    return rows * (2 * half + rounding) + exact + mlp + 2 * outputs * c.dim + ULM_SLOTS * step
 
 
 def state_bytes(c: Config, layers: int) -> int:

@@ -245,7 +245,6 @@ def test_answers_stay_the_same(pair, temperature):
         return out, scheduler
 
     guesser = Guesser(Trained(model))
-    guesser.repeats.guess = lambda *_: []
     got, scheduler = run(guesser)
     assert scheduler.guessed > 100
     assert got == run(None)[0]
