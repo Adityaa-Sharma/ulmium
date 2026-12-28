@@ -123,11 +123,11 @@ def test_gemma3_config():
 
 
 def test_state_bytes():
-    """128 x 128 numbers per head, the inputs of the last 4 tokens, and for up to 8 tokens
+    """128 x 128 numbers per head, the inputs of the last 9 tokens, and for up to 19 tokens
     a key, corrections and a number per head, for every layer."""
     c = Config(delta_keys=16, delta_values=32)
-    notes = 8 * (16 * 128 + 32 * 128 + 32)
-    assert state_bytes(c, 30) == 30 * (2 * 4 * 64 * 128 + 4 * (32 * 128 * 128 + notes))
+    notes = 19 * (16 * 128 + 32 * 128 + 32)
+    assert state_bytes(c, 30) == 30 * (2 * 9 * 64 * 128 + 4 * (32 * 128 * 128 + notes))
 
 
 def test_router_bits():

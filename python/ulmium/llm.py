@@ -1,11 +1,12 @@
 """Offline generation and embeddings."""
 
+import json
 from pathlib import Path
 
 import numpy as np
 
-from .engine import BLOCK_TOKENS, EngineError, Model
-from .guess import GUESSES, MOST_GUESSES, Draft, Guesser
+from .engine import BLOCK_TOKENS, EngineError, Model, is_trained_guesser
+from .guess import ALWAYS, GUESSES, MOST_GUESSES, Draft, Guesser, Trained
 from .scheduler import Request, Scheduler
 from .text import Text
 
@@ -28,34 +29,37 @@ class LLM:
     """
 
     def __init__(self, model: str, draft: str | None = None, guesses: int = GUESSES, **options):
-        """draft is a small model with the same tokens. While there is only one request, it
-        guesses what the large one will say, which can then check several tokens at a time.
-        guesses is how many, from 1 to 7. More than 3 are faster for texts that are easy to
-        guess, but the large model then rounds differently, which can change an answer.
+        """draft is a small model with the same tokens, or a guesser trained for this model. While
+        there is only one request, it guesses what the large one will say, which can then check
+        several tokens at a time.
+        guesses is how many, from 1 to 7. More than 4 are faster for texts that are easy to
+        guess, but with 6 or 7 the large model rounds differently, which can change an answer.
         """
         if not 1 <= guesses <= MOST_GUESSES:
             raise EngineError(f"guesses must be from 1 to {MOST_GUESSES}")
         path = resolve(model)
         self.text = Text(path)
-        self.draft = self._load_draft(draft, options) if draft else None
+        guesser = None
+        if draft:
+            guesser = resolve(draft)
+            if not is_trained_guesser(json.loads((guesser / "config.json").read_text())):
+                guesser = None
+        self.draft = self._load_draft(draft, options) if draft and not guesser else None
         try:
             reserved = self.draft.bytes if self.draft else 0
-            self.model = Model(path, reserved=reserved, **options)
+            self.model = Model(path, reserved=reserved, guesser=guesser, **options)
             if self.draft and self.model.config.vocab != self.draft.config.vocab:
                 raise EngineError("the draft model has other tokens than the model")
-            if self.draft and self.model.config.states:
-                raise EngineError("models with linear attention cannot use a draft model yet")
         except BaseException:
             if self.draft:
                 self.draft.close()
             raise
-        self.scheduler = Scheduler(
-            self.model, guesser=Guesser(Draft(self.draft), guesses) if self.draft else None
-        )
+        helper = Trained(self.model) if guesser else Draft(self.draft) if self.draft else None
+        self.scheduler = Scheduler(self.model, guesser=Guesser(helper, guesses) if helper else None)
 
     def _load_draft(self, draft: str, options: dict) -> Model:
-        if options.get("max_seqs", GUESSES + 1) <= GUESSES:
-            raise EngineError(f"a draft model needs max_seqs of {GUESSES + 1} or more")
+        if options.get("max_seqs", ALWAYS + 1) <= ALWAYS:
+            raise EngineError(f"a draft model needs max_seqs of {ALWAYS + 1} or more")
         path = resolve(draft)
         if Text(path).tokenizer.get_vocab() != self.text.tokenizer.get_vocab():
             raise EngineError("the draft model has other tokens than the model")

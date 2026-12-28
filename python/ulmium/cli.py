@@ -159,14 +159,15 @@ def main():
         p.add_argument(
             "--draft",
             metavar="MODEL",
-            help="a small model with the same tokens, which makes a single request faster",
+            help="a small model with the same tokens, or a DFlash 2 guesser trained for this model, "
+            "which makes a single request faster",
         )
         p.add_argument(
             "--guesses",
             type=int,
             default=GUESSES,
-            help="with --draft: tokens to guess at a time, up to 7. More than 3 can be faster, "
-            "but can change answers slightly (default: 3)",
+            help="with --draft: tokens to guess at a time, up to 7. More can be faster, but 6 and "
+            "7 can change answers slightly (default: 4)",
         )
         return p
 

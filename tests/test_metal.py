@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from ulmium import engine
-from ulmium.engine import EngineError, Model, _library, inverse_frequencies, scratch_bytes
+from ulmium.engine import FEW, EngineError, Model, _library, inverse_frequencies, scratch_bytes
 from ulmium.guess import Draft, Guesser
 from ulmium.llm import LLM
 from ulmium.scheduler import Request, Scheduler
@@ -395,7 +395,9 @@ class Checkpoint:
 class Hybrid(Checkpoint):
     """Qwen3.5 and later models: most layers have linear attention, and the others a gate."""
 
-    def __init__(self, path, kind="F16", values=8, keys=4, full=1, heads=2, experts=0):
+    def __init__(
+        self, path, kind="F16", values=8, keys=4, full=1, heads=2, experts=0, layers=LAYERS
+    ):
         """The layer called full has ordinary attention. With experts, every token also goes
         through a shared one."""
         self.rng = np.random.default_rng(0)
@@ -404,12 +406,12 @@ class Hybrid(Checkpoint):
         self.experts, self.chosen, self.gemma = experts, 8, 0
         self.plain = "mlp.shared_expert." if experts else "mlp."
         self.router, self.stack = "mlp.gate", "mlp.switch_mlp."
-        self.attention = [(1, 256, 0, False) if i == full else None for i in range(LAYERS)]
+        self.attention = [(1, 256, 0, False) if i == full else None for i in range(layers)]
         self.w, self.raw, self.middle = {}, {}, {}
         self.linear("model.embed_tokens", VOCAB, DIM, 1.0)
         self.linear("lm_head", VOCAB, DIM, 1.0)
         self.vector("model.norm", DIM)
-        for i in range(LAYERS):
+        for i in range(layers):
             p = f"model.layers.{i}."
             self.vector(p + "input_layernorm", DIM)
             self.vector(p + "post_attention_layernorm", DIM)
@@ -435,7 +437,7 @@ class Hybrid(Checkpoint):
         text = {
             "model_type": "qwen3_5_text",
             "hidden_size": DIM,
-            "num_hidden_layers": LAYERS,
+            "num_hidden_layers": layers,
             "layer_types": ["full_attention" if a else "linear_attention" for a in self.attention],
             "num_attention_heads": heads,
             "num_key_value_heads": 1,
@@ -465,7 +467,7 @@ class Hybrid(Checkpoint):
                 "shared_expert_intermediate_size": 192,
             }
             for name in ("gate", "shared_expert_gate"):
-                for i in range(LAYERS):
+                for i in range(layers):
                     name_in_file = f"language_model.model.layers.{i}.mlp.{name}"
                     quant[name_in_file] = {"bits": 8, "group_size": 64}
         else:
@@ -1090,7 +1092,7 @@ def test_guesses_change_nothing(loaded, tmp_path, path, temperature):
     are mostly wrong here."""
     _, model = loaded
     if model.config.states:
-        pytest.skip("linear attention cannot take back tokens")
+        pytest.skip("test_guesses_change_no_state does this without a draft model")
     draft = Model(tmp_path, max_context=256, max_seqs=1, max_tokens=128, **path)
     prompts = [np.random.default_rng(4).integers(0, VOCAB, n).tolist() for n in (5, 100)]
 
@@ -1109,10 +1111,92 @@ def test_guesses_change_nothing(loaded, tmp_path, path, temperature):
         guesser.repeats.guess = lambda *_: []
         got, scheduler = run(guesser)
         assert got == want and scheduler.accepted > 0.8 * scheduler.guessed > 0
-        got, scheduler = run(Guesser(Draft(draft), 7))
+        got, scheduler = run(Guesser(Draft(draft), 5))
         assert got == want and scheduler.accepted > 0
+        got, scheduler = run(Guesser(Draft(draft), 7))  # rounds differently, so answers may differ
+        assert [len(g) for g in got] == [len(w) for w in want] and scheduler.accepted > 0
     finally:
         draft.close()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        *("qwen3-4bit", "qwen3-8bit", "llama-4bit-f16", "qwen3-wide", "hybrid", "hybrid-24-heads"),
+        *("mixture-4bit", "mixture-128-experts", "mixture-8bit", "hybrid-mixture", "gemma-mixture"),
+    ],
+)
+def test_small_steps_round_the_same(tmp_path, path, case):
+    """Up to 6 tokens of a sequence in a step give the same numbers as one at a time, and so do
+    those of 2 or 3 sequences. Else guesses could change an answer. More sequences may take a
+    faster way, which rounds differently."""
+    make(tmp_path, case)
+    model = Model(tmp_path, max_context=128, max_seqs=8, max_tokens=128, kv_gb=0.05, **path)
+    tokens = np.random.default_rng(5).integers(0, VOCAB, (4, 41))
+
+    def step(owns, size, at):
+        """The next tokens of some sequences, each with a state and blocks of its own."""
+        n = len(owns) * size
+        slot = model.submit(
+            np.concatenate([tokens[own % 4, at : at + size] for own in owns]),
+            np.tile(np.arange(at, at + size), len(owns)),
+            np.repeat(np.arange(len(owns)), size),
+            np.concatenate([table(model, 2 * own, 2 * own + 1) for own in owns]),
+            range(max(0, n - 8), n),
+            [0] * min(n, 8),
+            [0] * min(n, 8),
+            states=[(own, -1, 0, 0) for own in owns] if model.config.states else None,
+        )
+        model.wait(slot, min(n, 8))
+        return [model.logits(slot, row).copy() for row in range(min(n, 8))]
+
+    for size in range(1, 7):
+        for own in range(8):
+            step([own], 17, 0)
+        want = [[step([own], 1, at)[0] for at in range(17, 41)] for own in range(4)]
+        for at in range(17, 41 - size + 1, size):  # one sequence
+            for i, got in enumerate(step([4], size, at)):
+                assert np.array_equal(got, want[0][at - 17 + i]), f"{size} tokens, at {at + i}"
+        step([4], 17, 0)
+        for at in range(17, 41 if size < 4 else 17):  # several
+            for own, got in enumerate(step(range(4, 4 + size), 1, at)):
+                assert np.array_equal(got, want[own][at - 17]), f"{size} sequences, at {at}"
+    model.close()
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+@pytest.mark.parametrize("case", HYBRIDS)
+def test_guesses_change_no_state(tmp_path, path, case, temperature):
+    """Every third guess is wrong."""
+    make(tmp_path, case)
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05, **path)
+    prompts = [np.random.default_rng(4).integers(0, VOCAB, n).tolist() for n in (5, 100)]
+
+    class Known:
+        ahead, made = 0, 0
+
+        def guess(self, request, seeds, most):
+            answer = next(w for p, w in zip(prompts, want) if p == request.prompt)
+            at = len(request.output)
+            guesses = answer[at : at + min(most, 3)]
+            for i in range(len(guesses)):
+                self.made += 1
+                guesses[i] = (guesses[i] + (self.made % 3 == 0)) % VOCAB
+            return guesses
+
+    def run(guesser):
+        scheduler = Scheduler(model, guesser=guesser)
+        requests = [Request(p, 60, temperature=temperature, seed=7) for p in prompts]
+        for r in requests:
+            scheduler.add(r)
+            while scheduler.busy:
+                scheduler.step()
+        return [r.output for r in requests], scheduler
+
+    want = run(None)[0]
+    got, scheduler = run(Known())
+    assert got == want and 0.3 * scheduler.guessed < scheduler.accepted < scheduler.guessed
+    model.close()
 
 
 def test_gpu_sampling_follows_the_softmax(loaded):
@@ -1260,6 +1344,52 @@ def test_states_are_written_late(tmp_path, path, case):
     model.close()
 
 
+@pytest.mark.parametrize("seed", range(4))
+@pytest.mark.parametrize("case", ["hybrid", "hybrid-bfloat", "hybrid-24-heads"])
+def test_states_take_back_guesses(tmp_path, path, case, seed):
+    """Steps with wrong guesses at their end must leave nothing behind.
+
+    With up to 4 tokens in a step, all numbers are the same as with single tokens.
+    """
+    checkpoint = make(tmp_path, case)
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05, **path)
+    rng = np.random.default_rng(seed)
+    tokens = rng.integers(0, VOCAB, 70)
+    start, most = int(rng.integers(1, 9)), 4 if seed < 3 else FEW
+
+    def step(own, tokens, at):
+        n = len(tokens)
+        slot = model.submit(
+            tokens,
+            np.arange(at, at + n),
+            [0] * n,
+            table(model, 3 * own, 3 * own + 1, 3 * own + 2),
+            range(n),
+            [0] * n,
+            [0] * n,
+            states=[(own, -1, 0, 0)],
+        )
+        model.wait(slot, n)
+        return [model.logits(slot, row).copy() for row in range(n)]
+
+    for own in range(2):
+        step(own, tokens[:start], 0)
+    want = [step(0, tokens[at : at + 1], at)[0] for at in range(start, len(tokens))]
+    at = start
+    while at < len(tokens):
+        n = min(int(rng.integers(1, most + 1)), len(tokens) - at)
+        right = int(rng.integers(1, n + 1))
+        guessed = tokens[at : at + n].copy()
+        guessed[right:] = rng.integers(0, VOCAB, n - right)
+        for got in step(1, guessed, at)[:right]:
+            if most == 4:
+                assert np.array_equal(got, want[at - start])
+            else:
+                close(got, checkpoint.forward(tokens[: at + 1])[-1])
+            at += 1
+    model.close()
+
+
 def test_a_chat_goes_on_from_a_kept_state(tmp_path):
     make(tmp_path, "hybrid")
     model = Model(tmp_path, max_context=256, max_seqs=2, max_tokens=128, kv_gb=0.05, int8=False)
@@ -1335,7 +1465,7 @@ def test_fewer_threads_are_enough(tmp_path, monkeypatch, capfd, case):
     checkpoint = make(tmp_path, case)
 
     def limit(source):
-        names = "qmm_tensor qmm_direct qmm_int8 mlp_int8 prompt_attention delta_one"
+        names = "qmm_tensor qmm_direct qmm_int8 mlp_int8 prompt_attention delta_few"
         for name in names.split():
             kernel = f"kernel void {name}("
             assert source.count(kernel) == 1

@@ -18,6 +18,7 @@
 //   SHARE    query heads per attention threadgroup, which read one KV head
 //   SPLIT    simdgroups that share the head elements of a query in prompt_attention
 //   ATTENTION_ONLY  for the layers of a model whose attention differs from the others'
+//   SOURCES  layers whose results a trained guesser reads, or 0 without one
 //   BLOCK    tokens per KV block
 //   MAX_BLOCKS  entries per sequence in the block table
 //   TENSOR   whether to build the kernels that use the GPU's neural accelerators
@@ -117,10 +118,13 @@ struct Separate {  // scales and biases as in the checkpoint
     return float2(scales[o * (IN / GROUP) + g], biases[o * (IN / GROUP) + g]);
   }
 };
-// Adds one lane's share to acc. w starts at the first of the outputs.
+// Adds one lane's share to acc. w starts at the first of the outputs. Without safe math, the
+// compiler would add in another order for other numbers of tokens and outputs, and what a token
+// gives would depend on the size of its step.
 template <int TOKENS, int OUTS, typename Inputs, typename Scales>
 inline void add_products(device const uchar* w, Scales scales, Inputs inputs, uint lane,
                          thread float (&acc)[TOKENS][OUTS]) {
+#pragma METAL fp math_mode(safe)
   constexpr int QUADS = 16 / BITS;  // a lane reads 8 bytes of weights at a time
   constexpr int PER = QUADS * 4;
   const int row_bytes = IN * BITS / 8;
@@ -169,6 +173,7 @@ kernel void qmv(device const uchar* w [[buffer(0)]],
                 uint2 tg [[threadgroup_position_in_grid]],
                 uint sg [[simdgroup_index_in_threadgroup]],
                 uint lane [[thread_index_in_simdgroup]]) {
+#pragma METAL fp math_mode(safe)
   const int out0 = (tg.x * 2 + sg) * OUTS;
   const ulong first = ulong(out0) * (IN / GROUP);
   float acc[TOKENS][OUTS] = {};
@@ -184,6 +189,8 @@ template [[host_name("qmv1")]] kernel decltype(qmv<1, 1>) qmv<1, 1>;
 template [[host_name("qmv2")]] kernel decltype(qmv<1, 4>) qmv<1, 4>;
 template [[host_name("qmv3")]] kernel decltype(qmv<3, 2>) qmv<3, 2>;
 template [[host_name("qmv4")]] kernel decltype(qmv<4, 2>) qmv<4, 2>;
+template [[host_name("qmv5")]] kernel decltype(qmv<5, 4>) qmv<5, 4>;
+template [[host_name("qmv6")]] kernel decltype(qmv<6, 4>) qmv<6, 4>;
 
 // Quantized matrix-matrix product for prompt batches. A threadgroup of 4
 // simdgroups makes a 32x32 output tile (tokens x outputs), dequantizing each
@@ -1264,23 +1271,26 @@ kernel void expert_out_int8(device const uchar* w [[buffer(0)]],
 //   S = fade * S,  S += rate * (v - S k) k^T,  y = S q
 // SHARED heads have the same query and key. All three come from the inputs of a token and of
 // the TAPS - 1 tokens before it. Those of earlier steps are in a ring per sequence, which
-// has token p at p % TAPS. A sequence starts from zero, whatever its memory holds. S for all
+// has token p at p % RING. A sequence starts from zero, whatever its memory holds. S for all
 // heads and layers together with the rings is what we call a sequence's state.
 constant constexpr int CELL = 128, TAPS = 4, SHARED = DELTA_VALUES / DELTA_KEYS;
 constant constexpr int CHANNELS = (2 * DELTA_KEYS + DELTA_VALUES) * CELL;  // queries first
 constant constexpr int QUADS = CELL / 4;  // a lane has one of them in most kernels
 using Four = vec<T, 4>;
 
-// S is large, and steps with one token per sequence would read and write all of it. So they
+// S is large, and steps with a few tokens per sequence would read and write all of it. So they
 // only write it every LATE tokens. Until then they leave it as it was and note, per token,
 // its key and its corrections. With forget as the sum of -log(fade) so far, S is really
 //   exp(-forget) S + sum over notes j of exp(forget_j - forget) correction_j key_j^T
-constant constexpr int LATE = 8;
+// Every LATE notes, forget starts from 0 again. The note of token p is at p % NOTES. There is
+// room for LATE - 1 notes, a step of FEW tokens after them, and another one after that. The
+// ring keeps the last inputs before such a step.
+constant constexpr int LATE = 8, FEW = 6, NOTES = LATE - 1 + 2 * FEW, RING = TAPS - 1 + FEW;
 
 struct Notes {
-  float4 key[LATE][DELTA_KEYS][QUADS];
-  float correction[LATE][DELTA_VALUES][CELL];
-  float forget[LATE][DELTA_VALUES];
+  float4 key[NOTES][DELTA_KEYS][QUADS];
+  float correction[NOTES][DELTA_VALUES][CELL];
+  float forget[NOTES][DELTA_VALUES];
 };
 
 // What a step does with the state of a sequence, see ulm_state in engine.h. It starts with
@@ -1299,7 +1309,7 @@ struct Recent {
       // The tokens of a sequence follow each other in a step.
       const bool here = !exists[i] || (back <= tok && seq[tok - min(back, tok)] == seq[tok]);
       from[i] = here ? inputs + (tok - min(back, tok)) * CHANNELS
-                     : ring + (pos - back) % TAPS * CHANNELS;
+                     : ring + (pos - back) % RING * CHANNELS;
     }
   }
   // Four neighbouring channels after the convolution and its activation function.
@@ -1362,10 +1372,56 @@ inline Four finish_head(float4 y, device const T* norm, device const T* gate, ui
   return Four(y * inv * weight * activate(float4(((device const Four*)gate)[lane])));
 }
 
-// For steps with one token per sequence. A threadgroup is one head of one token. Each of its
-// simdgroups takes 8 rows of S at a time, and a lane 32 numbers of a row.
-kernel void delta_one(device const T* inputs [[buffer(0)]],     // [token][CHANNELS]
-                      device T* ring [[buffer(1)]],             // [state][TAPS][CHANNELS]
+// What a threadgroup of delta_few has of one token.
+struct Few {
+  float4 query[QUADS], key[QUADS], value[QUADS], y[QUADS];
+  float product, rate, fade, forget;  // product is key times query
+  // For every note before it since S was last whole: its key times ours and times the query,
+  // both with its weight.
+  float4 known[LATE];
+};
+
+// The keys of LATE notes, for fold. Metal has no lambda expressions.
+struct NotedKeys {
+  device const Notes* notes;
+  int first, key_head, part;
+  float4 operator()(int n, int j) const {
+    return notes->key[(first + n) % NOTES][key_head][part + j];
+  }
+};
+
+// The same if some of them are from this step.
+struct RecentKeys {
+  NotedKeys noted;
+  threadgroup const Few* few;
+  int first;  // counted from the start of the step
+  float4 operator()(int n, int j) const {
+    return first + n < 0 ? noted(n, j) : float4(few[first + n].key[noted.part + j]);
+  }
+};
+
+// Works notes into a lane's numbers of a row. The last of them decides how much S fades.
+template <typename Key>
+inline void fold(thread float4 (&s)[8], thread const float (&corrections)[LATE],
+                 thread const float (&weights)[LATE], float fade, Key key) {
+#pragma clang loop unroll(full)
+  for (int j = 0; j < 8; j++) s[j] = fade * s[j] + corrections[LATE - 1] * key(LATE - 1, j);
+  for (int n = 0; n < LATE - 1; n++) {
+    const float times = corrections[n] * weights[n];
+#pragma clang loop unroll(full)
+    for (int j = 0; j < 8; j++) s[j] += times * key(n, j);
+  }
+}
+
+// For steps with up to FEW tokens per sequence. A threadgroup is one head of one sequence. Each
+// of its simdgroups takes 8 rows of S at a time, and a lane 32 numbers of a row.
+//
+// The last tokens may be guesses that the next step takes back. So S in memory only ever
+// gets notes of earlier steps, but always LATE at once, and a token that comes after LATE new
+// notes sees them worked in as well. That way the results do not depend on how the tokens
+// were split into steps.
+kernel void delta_few(device const T* inputs [[buffer(0)]],     // [token][CHANNELS]
+                      device T* ring [[buffer(1)]],             // [state][RING][CHANNELS]
                       device const T* conv [[buffer(2)]],       // [CHANNELS][TAPS]
                       device const T* a [[buffer(3)]],          // [token][head]
                       device const T* b [[buffer(4)]],          // [token][head]
@@ -1378,83 +1434,121 @@ kernel void delta_one(device const T* inputs [[buffer(0)]],     // [token][CHANN
                       device const T* gate [[buffer(11)]],       // [token][head][CELL]
                       device T* out [[buffer(12)]],              // the same
                       device Notes* notes [[buffer(13)]],        // [state]
+                      device const int2* runs [[buffer(14)]],    // first token, count
                       uint2 tg [[threadgroup_position_in_grid]],
                       uint sg [[simdgroup_index_in_threadgroup]],
                       uint sgs [[simdgroups_per_threadgroup]],
                       uint lane [[thread_index_in_simdgroup]],
-                      threadgroup float4* shared [[threadgroup(0)]]) {
-  const int head = tg.x, tok = tg.y, p = pos[tok], state = uses[seq[tok]].state;
-  const int i = tok * DELTA_VALUES + head, count = uses[seq[tok]].notes;
-  const bool write = p == 0 || count == LATE - 1;
+                      threadgroup Few* few [[threadgroup(0)]]) {
+  const int head = tg.x, key_head = head / SHARED, first = runs[tg.y].x, tokens = runs[tg.y].y;
+  const int start = pos[first], state = uses[seq[first]].state, noted = uses[seq[first]].notes;
   notes += state;
-  threadgroup float4 *query = shared, *key = query + QUADS, *value = key + QUADS;
-  threadgroup float4 *y = value + QUADS, *match = y + QUADS;
-  // For every note: its key times ours and times the query, and its weight, which is in both.
-  threadgroup float4* known = match + 1;
-  if (sg == 0) {
-    ring += ulong(state) * TAPS * CHANNELS;
+  ring += ulong(state) * RING * CHANNELS;
+
+  for (int t = sg; t < tokens; t += sgs) {
+    const int tok = first + t, p = start + t, whole = p - (noted + t) % LATE;
+    threadgroup Few& mine = few[t];
     const Recent recent(inputs, ring, tok, p, seq);
     float4 q, k;
-    const float product = query_key(recent, conv, head / SHARED, lane, q, k);
-    query[lane] = q;
-    key[lane] = k;
-    value[lane] = recent.mix(conv, (2 * DELTA_KEYS + head) * CELL + lane * 4);
-    const float before = count ? notes->forget[count - 1][head] : 0.0f;
-    const float forget = before + forget_more(a[i], decay[head]);
-    if (lane == 0) match[0] = float4(product, sigmoid(b[i]), exp(-forget), 0.0f);
-    for (int j = 0; j < count; j++) {
-      const float4 old = notes->key[j][head / SHARED][lane];
+    const float product = query_key(recent, conv, key_head, lane, q, k);
+    mine.query[lane] = q;
+    mine.key[lane] = k;
+    mine.value[lane] = recent.mix(conv, (2 * DELTA_KEYS + head) * CELL + lane * 4);
+    float forget = whole < start ? notes->forget[(start - 1) % NOTES][head] : 0.0f;
+    for (int i = max(whole, start) - start; i <= t; i++)
+      forget += forget_more(a[(first + i) * DELTA_VALUES + head], decay[head]);
+    if (lane == 0) {
+      mine.product = product;
+      mine.rate = sigmoid(b[tok * DELTA_VALUES + head]);
+      mine.fade = exp(-forget);
+      mine.forget = forget;
+      notes->forget[p % NOTES][head] = forget;
+    }
+    for (int i = whole; i < start; i++) {
+      const float4 old = notes->key[i % NOTES][key_head][lane];
       const float2 sums = simd_sum(float2(dot(old, k), dot(old, q)));
-      const float weight = exp(notes->forget[j][head] - forget);
-      if (lane == 0) known[j] = float4(sums * weight, weight, 0.0f);
+      const float weight = exp(notes->forget[i % NOTES][head] - forget);
+      if (lane == 0) mine.known[i - whole] = float4(sums * weight, 0.0f, 0.0f);
     }
-    if (!write) {
-      if (head % SHARED == 0) notes->key[count][head / SHARED][lane] = k;
-      if (lane == 0) notes->forget[count][head] = forget;
-    }
-    remember(inputs + tok * CHANNELS, ring + p % TAPS * CHANNELS, head, lane);
+    if (head % SHARED == 0) notes->key[p % NOTES][key_head][lane] = k;
+    remember(inputs + tok * CHANNELS, ring + p % RING * CHANNELS, head, lane);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tokens > 1) {  // the notes of this step
+    for (int t = sg; t < tokens; t += sgs) {
+      const int whole = t - (noted + t) % LATE;  // counted from the start of the step
+      threadgroup Few& mine = few[t];
+      const float4 q = mine.query[lane], k = mine.key[lane];
+      for (int i = max(whole, 0); i < t; i++) {
+        const float4 old = few[i].key[lane];
+        const float2 sums = simd_sum(float2(dot(old, k), dot(old, q)));
+        const float weight = exp(few[i].forget - mine.forget);
+        if (lane == 0) mine.known[i - whole] = float4(sums * weight, 0.0f, 0.0f);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
 
-  const float product = match[0].x, rate = match[0].y, fade = match[0].z;
   const int part = lane % 4 * 8;
+  // The notes that go into S in memory, and the token that has LATE others right before it.
+  const bool full = noted >= LATE;
+  const int base = start - noted, turn = LATE - noted % LATE;
+  float old_weights[LATE], weights[LATE], old_fade = 0, fade = 0;
+  if (full) {
+    const float last = notes->forget[(base + LATE - 1) % NOTES][head];
+    old_fade = exp(-last);
+    for (int n = 0; n < LATE; n++)
+      old_weights[n] = exp(notes->forget[(base + n) % NOTES][head] - last);
+  }
+  if (turn < tokens) {
+    const float last = few[turn - 1].forget;
+    fade = exp(-last);
+    for (int n = 0; n < LATE; n++) {
+      const int i = turn - LATE + n;
+      weights[n] = exp((i < 0 ? notes->forget[(start + i) % NOTES][head] : few[i].forget) - last);
+    }
+  }
   for (uint r = sg * 8 + lane / 4; r < CELL; r += sgs * 8) {
     device float4* mine = states + ((ulong(state) * DELTA_VALUES + head) * CELL + r) * QUADS + part;
     float4 s[8];
-    float2 sums = 0;  // the products of a row with k and with q
-#pragma clang loop unroll(full)
-    for (int j = 0; j < 8; j++) {
-      s[j] = p ? float4(mine[j]) : float4(0.0f);
-      sums += float2(dot(s[j], key[part + j]), dot(s[j], query[part + j]));
-    }
-    sums += simd_shuffle_xor(sums, 1);
-    sums += simd_shuffle_xor(sums, 2);
-    sums *= fade;
     float corrections[LATE];
-    for (int j = 0; j < count; j++) {
-      corrections[j] = notes->correction[j][head][r];
-      sums += corrections[j] * float2(known[j].xy);
-    }
-    const float d = rate * (((threadgroup float*)value)[r] - sums.x);
-    if (part == 0) ((threadgroup float*)y)[r] = sums.y + d * product;
-    if (!write) {
-      if (part == 0) notes->correction[count][head][r] = d;
-      continue;
-    }
 #pragma clang loop unroll(full)
-    for (int j = 0; j < 8; j++) s[j] = fade * s[j] + d * key[part + j];
-    for (int n = 0; n < count; n++) {
-      const float times = corrections[n] * known[n].z;
+    for (int j = 0; j < 8; j++) s[j] = mine[j];
+    if (full) {
+      for (int n = 0; n < LATE; n++)
+        corrections[n] = notes->correction[(base + n) % NOTES][head][r];
+      fold(s, corrections, old_weights, old_fade, NotedKeys{notes, base, key_head, part});
 #pragma clang loop unroll(full)
-      for (int j = 0; j < 8; j++) s[j] += times * notes->key[n][head / SHARED][part + j];
+      for (int j = 0; j < 8; j++) mine[j] = s[j];
     }
+    for (int n = 0; n < noted % LATE; n++)
+      corrections[n] = notes->correction[(start - noted % LATE + n) % NOTES][head][r];
+    for (int t = 0; t < tokens; t++) {
+      if (t == turn)
+        fold(s, corrections, weights, fade,
+             RecentKeys{{notes, start + turn - LATE, key_head, part}, few, turn - LATE});
+      threadgroup Few& now = few[t];
+      const int count = (noted + t) % LATE;
+      float2 sums = 0;  // the products of a row with k and with q
 #pragma clang loop unroll(full)
-    for (int j = 0; j < 8; j++) mine[j] = s[j];
+      for (int j = 0; j < 8; j++)
+        sums += float2(dot(s[j], now.key[part + j]), dot(s[j], now.query[part + j]));
+      sums += simd_shuffle_xor(sums, 1);
+      sums += simd_shuffle_xor(sums, 2);
+      sums *= now.fade;
+      for (int n = 0; n < count; n++) sums += corrections[n] * float2(now.known[n].xy);
+      const float d = now.rate * (((threadgroup float*)now.value)[r] - sums.x);
+      corrections[count] = d;
+      if (part == 0) {
+        ((threadgroup float*)now.y)[r] = sums.y + d * now.product;
+        notes->correction[(start + t) % NOTES][head][r] = d;
+      }
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (sg == 0) {
-    device Four* to = (device Four*)(out + i * CELL);
-    to[lane] = finish_head(y[lane], norm, gate + i * CELL, lane);
+  for (int t = sg; t < tokens; t += sgs) {
+    const int at = ((first + t) * DELTA_VALUES + head) * CELL;
+    ((device Four*)(out + at))[lane] = finish_head(few[t].y[lane], norm, gate + at, lane);
   }
 }
 
@@ -1478,7 +1572,7 @@ kernel void delta_inputs(device const T* inputs [[buffer(0)]],
                          uint lane [[thread_index_in_simdgroup]]) {
   const int key_head = tg.x, tok = tg.y;
   const Use use = uses[seq[tok]];
-  const Recent recent(inputs, ring + ulong(use.state) * TAPS * CHANNELS, tok, pos[tok], seq);
+  const Recent recent(inputs, ring + ulong(use.state) * RING * CHANNELS, tok, pos[tok], seq);
   float4 q, k;
   const float match = query_key(recent, conv, key_head, lane, q, k);
   keys += (key_head * tokens + tok) * 2 * QUADS + lane;
@@ -1495,13 +1589,14 @@ kernel void delta_inputs(device const T* inputs [[buffer(0)]],
   // Whoever goes on from here needs the last inputs too.
   for (int i = 1; i < TAPS; i++) {
     if (!recent.exists[i]) continue;
-    device T* to = ring + (ulong(use.keep_in) * TAPS + (pos[tok] + 1 + i) % TAPS) * CHANNELS;
+    const int from = pos[tok] - (TAPS - 1 - i);
+    device T* to = ring + (ulong(use.keep_in) * RING + from % RING) * CHANNELS;
     for (int j = 0; j < SHARED; j++) remember(recent.from[i], to, key_head * SHARED + j, lane);
   }
 }
 
 // Then the tokens of each sequence in a step, one after the other. A simdgroup has 8 rows of
-// one head's S in its registers, like in delta_one. S is factor * s, so that a token
+// one head's S in its registers, like in delta_few. S is factor * s, so that a token
 // changes only the factor when S fades.
 kernel void delta_run(device float4* states [[buffer(0)]],
                       device const half4* keys [[buffer(1)]],
@@ -1528,12 +1623,14 @@ kernel void delta_run(device float4* states [[buffer(0)]],
   float factor = 1;
 #pragma clang loop unroll(full)
   for (int j = 0; j < 8; j++) s[j] = pos[first] ? float4(states[j]) : float4(0.0f);
-  if (use.notes) {
-    notes += use.state;
-    const float forget = notes->forget[use.notes - 1][head];
+  notes += use.state;
+  for (int from = pos[first] - use.notes; from < pos[first]; from += LATE) {
+    const int to = min(from + LATE, pos[first]);
+    const float forget = notes->forget[(to - 1) % NOTES][head];
 #pragma clang loop unroll(full)
     for (int j = 0; j < 8; j++) s[j] *= exp(-forget);
-    for (int n = 0; n < use.notes; n++) {
+    for (int p = from; p < to; p++) {
+      const int n = p % NOTES;
       const float times = notes->correction[n][head][row] * exp(notes->forget[n][head] - forget);
 #pragma clang loop unroll(full)
       for (int j = 0; j < 8; j++) s[j] += times * notes->key[n][head / SHARED][part + j];
@@ -1589,7 +1686,7 @@ kernel void delta_gate(device const Four* y [[buffer(0)]],
   ((device Four*)(out + at))[lane] = finish_head(mine, norm, gate + at, lane);
   const int later = tok + TAPS - 1;
   if (later >= tokens || seq[later] != seq[tok]) {
-    ring += (ulong(uses[seq[tok]].state) * TAPS + pos[tok] % TAPS) * CHANNELS;
+    ring += (ulong(uses[seq[tok]].state) * RING + pos[tok] % RING) * CHANNELS;
     remember(inputs + tok * CHANNELS, ring, head, lane);
   }
 }
@@ -2066,4 +2163,112 @@ kernel void sample(device const T* logits [[buffer(0)]],
     out[row] = bi[0] < VOCAB ? bi[0] : 0;
   }
 }
+
+// ---------------------------------------------------------------- trained guesser
+
+#if SOURCES
+// Copies h beside what the other layers of the same tokens left. out starts at the first
+// token's place for this layer.
+kernel void keep_beside(device const T* h [[buffer(0)]],
+                        device T* out [[buffer(1)]],
+                        uint2 p [[thread_position_in_grid]]) {
+  out[p.y * SOURCES * DIM + p.x] = h[p.y * DIM + p.x];
+}
+
+// Rounds a matrix to BITS bits, in the same format as the model's. A thread does one group.
+kernel void quantize(device const bfloat* from [[buffer(0)]],
+                     device uchar* w [[buffer(1)]],
+                     device T* scales [[buffer(2)]],
+                     device T* biases [[buffer(3)]],
+                     uint2 p [[thread_position_in_grid]]) {
+  const ulong group = ulong(p.y) * (IN / GROUP) + p.x;
+  from += group * GROUP;
+  w += group * (GROUP * BITS / 8);
+  float least = from[0], most = least;
+  for (int i = 1; i < GROUP; i++) {
+    least = min(least, float(from[i]));
+    most = max(most, float(from[i]));
+  }
+  constexpr int LEVELS = (1 << BITS) - 1;
+  // Rounded first, so that the weights make up for it.
+  const T bias = T(least), scale = T(max((most - least) / LEVELS, 1e-7f));
+  scales[group] = scale;
+  biases[group] = bias;
+  for (int i = 0; i < GROUP; i += 8 / BITS) {
+    uint packed = 0;
+    for (int j = 0; j < 8 / BITS; j++) {
+      const float q = rint(precise::divide(float(from[i + j]) - float(bias), float(scale)));
+      packed |= uint(clamp(q, 0.0f, float(LEVELS))) << (j * BITS);
+    }
+    w[i * BITS / 8] = uchar(packed);
+  }
+}
+
+// Mixes every token with the one before it, in place. How much of each depends on the
+// element (base) and on the token (factors, one per MIXED elements). Both have a part for
+// what goes into attention or the MLP, and one for what comes out of it.
+constant constexpr int MIXED = 16;
+struct Mixing { int part, tokens; };
+kernel void mix_tokens(device T* x [[buffer(0)]],
+                       device const T* factors [[buffer(1)]],  // [token][part][2][DIM / MIXED]
+                       device const T* base [[buffer(2)]],     // [part][2][DIM]
+                       constant Mixing& use [[buffer(3)]],
+                       uint d [[thread_position_in_grid]]) {
+  constexpr int GROUPS = DIM / MIXED;
+  base += use.part * 2 * DIM + d;
+  factors += use.part * 2 * GROUPS + d / MIXED;
+  for (int t = use.tokens - 1; t >= 0; t--) {  // the last one first, as it reads the others
+    device const T* f = factors + t * 4 * GROUPS;
+    float mixed = (float(base[0]) + float(f[0])) * float(x[t * DIM + d]);
+    if (t) mixed += (float(base[DIM]) + float(f[GROUPS])) * float(x[(t - 1) * DIM + d]);
+    x[t * DIM + d] = T(mixed);
+  }
+}
+
+// The BEST tokens with the largest logits of a row, from the best one on. The largest of what
+// each thread sees has at least BEST others like it, so nothing below the last of those counts.
+constant constexpr int BEST = 16, LISTED = 1024;
+kernel void best_tokens(device const T* logits [[buffer(0)]],
+                        device int* tokens [[buffer(1)]],    // [row][BEST]
+                        device float* scores [[buffer(2)]],  // [row][BEST]
+                        uint row [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]],
+                        uint threads [[threads_per_threadgroup]],
+                        threadgroup float* tops [[threadgroup(0)]],     // [threads]
+                        threadgroup float2* list [[threadgroup(1)]],    // [LISTED]
+                        threadgroup atomic_uint* shared [[threadgroup(2)]]) {
+  logits += ulong(row) * VOCAB;
+  float top = LOWEST;
+  for (int i = tid; i < VOCAB; i += threads) top = max(top, float(logits[i]));
+  tops[tid] = top;
+  if (tid == 0) {
+    atomic_store_explicit(&shared[0], 0, memory_order_relaxed);
+    atomic_store_explicit(&shared[1], as_type<uint>(LOWEST), memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  int before = 0;
+  for (uint i = 0; i < threads; i++) before += tops[i] > top || (tops[i] == top && i < tid);
+  if (before == BEST - 1)
+    atomic_store_explicit(&shared[1], as_type<uint>(top), memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float least = as_type<float>(atomic_load_explicit(&shared[1], memory_order_relaxed));
+  if (top >= least)
+    for (int i = tid; i < VOCAB; i += threads) {
+      if (float(logits[i]) < least) continue;
+      const uint at = atomic_fetch_add_explicit(&shared[0], 1, memory_order_relaxed);
+      if (at < LISTED) list[at] = float2(logits[i], i);  // a token fits into a float
+    }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint count = min(atomic_load_explicit(&shared[0], memory_order_relaxed), uint(LISTED));
+  for (uint i = tid; i < count; i += threads) {
+    const float2 mine = list[i];
+    int rank = 0;
+    for (uint j = 0; j < count && rank < BEST; j++)
+      rank += list[j].x > mine.x || (list[j].x == mine.x && list[j].y < mine.y);
+    if (rank >= BEST) continue;
+    tokens[row * BEST + rank] = int(mine.y);
+    scores[row * BEST + rank] = mine.x;
+  }
+}
+#endif
 #endif

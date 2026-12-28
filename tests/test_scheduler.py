@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 from ulmium.blocks import BlockPool
-from ulmium.engine import EngineError, plan_memory
+from ulmium.engine import FEW, EngineError, plan_memory
 from ulmium.guess import Draft, Guesser, Repeats
 from ulmium.scheduler import Request, Scheduler, sample_cpu
 
@@ -107,8 +107,8 @@ class FakeModel:
             if c.states:
                 own, _, keep_at, keep_in = states[s]
                 before = self.states[own] if p else []
-                assert len(before) == p
-                self.states[own] = [*before, t]
+                assert p <= len(before) < p + FEW  # it can take back a few tokens
+                self.states[own] = [*before[:p], t]
                 if keep_at == p + 1:
                     self.states[keep_in] = self.states[own]
 
@@ -116,8 +116,7 @@ class FakeModel:
             p, table = pos[row], tables[seq[row]]
             found = [self.kv[table[i // c.block_tokens], i % c.block_tokens] for i in range(p + 1)]
             assert -1 not in found
-            # A sequence can only be read after its last token, which has gone into the state.
-            assert not c.states or self.states[states[seq[row]][0]] == found
+            assert not c.states or self.states[states[seq[row]][0]][: p + 1] == found
             return next_token([int(t) for t in found])
 
         out = [read(row) for row in rows]
@@ -613,6 +612,7 @@ def test_guesses_change_nothing(seed):
     rng = random.Random(seed)
     draft = Wrong(rng.choice([2, 3, 7, 10_000]), blocks=2, most=16, max_tokens=rng.choice([3, 64]))
     options = {"max_tokens": rng.choice([3, 8, 64]), "max_outputs": rng.choice([1, 3, 8])}
+    options["states"] = rng.choice([0, 12])
     model = FakeModel(blocks=40, **options)
     draft.sure = rng.random() < 0.5
     guesser = Guesser(Draft(draft), rng.choice([1, 3, 7]))
@@ -738,7 +738,7 @@ def test_wrong_guesses_leave_blocks_behind(size):
     """In a cache that still grows, the next step may need fewer blocks than there are."""
 
     class Bad:
-        count = 1
+        count, ahead = 1, 0
 
         def guess(self, request, seeds, most):
             self.count = 8 - self.count
@@ -748,4 +748,31 @@ def test_wrong_guesses_leave_blocks_behind(size):
     r = Request(list(range(size)), 40)
     run(scheduler, [r])
     assert r.output == expected(r.prompt, 40)
+    assert_no_leak(scheduler)
+
+
+@pytest.mark.parametrize("states", [0, 12])
+def test_a_trained_guesser_gets_room(states):
+    """It writes to the KV cache of the model, behind the text."""
+    model = FakeModel(blocks=16, usual=64, states=states)
+
+    class Trained:
+        ahead = 7
+
+        def guess(self, request, seeds, most):
+            at, limit = len(request.tokens) - 1, 16 * 4
+            assert request.pos == at and len(request.blocks) * 4 >= min(at + 7, limit)
+            for p in range(at, min(at + 7, limit)):  # nobody else may need what was there
+                model.kv[request.blocks[p // 4], p % 4] = -1
+            right = expected(request.tokens, 2)
+            return [*right, VOCAB - 1][:most]
+
+    scheduler = Scheduler(model, guesser=Trained())
+    prompt = list(range(30))
+    requests = [Request(p, 60) for p in (prompt, prompt[:9], prompt + [5], prompt[:25])]
+    for r in requests:
+        run(scheduler, [r])
+        assert r.output == expected(r.prompt, r.max_tokens)
+    assert scheduler.accepted > 60
+    assert requests[2].cached_tokens > 0
     assert_no_leak(scheduler)
