@@ -12,9 +12,10 @@ import numpy as np
 from .engine import EngineError, from_bfloat
 
 MATCH = 3  # tokens that must have come before in the same order to guess what follows them
-# Steps of up to 8 tokens take the large models up to a sixth longer than those of 1. With 4-bit
-# weights and without experts, all of them round the same way, so that guesses do not change the
-# answers. With other models, steps of 7 and 8 tokens round differently.
+# Steps of up to 4 tokens take the large models hardly longer than those of 1, 5 tokens about 5%
+# and 6 about 25% longer. All of them round the same way, so that guesses do not change the
+# answers. Steps of 7 and 8 round differently, except with models whose config is exact: there,
+# steps of 3 to 8 tokens take about 15% longer than those of 1.
 GUESSES, MOST_GUESSES = 4, 7
 # A draft model makes this many in any case, and more while it is sure of them: if all guesses so
 # far are right with a probability above SURE.

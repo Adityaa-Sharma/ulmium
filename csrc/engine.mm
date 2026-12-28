@@ -134,7 +134,7 @@ constexpr int kSums = 24;  // simdgroups of qmm_exact
 // M6 it is 3 to 4% faster per step at a width of 1024, but up to 4% slower at 2560.
 constexpr int kDirectWidth = 2048, kDirectTokens = 16;
 // Attention takes this many consecutive tokens of a sequence as one tile.
-constexpr int kRun = 32, kMinRun = kExactTokens + 1;
+constexpr int kRun = 32, kMinRun = 8;
 // Elements that share a factor in mix_tokens.
 constexpr int kMixed = 16;
 
@@ -1645,7 +1645,9 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
     const bool fits = c.bits == 4 && c.group == 64;
     const bool slots = tensor && fits && (c.int8 || !c.experts) &&
                        slots_match(m, "slot_check", "8-bit prompt", "16-bit ones");
-    m->exact = fits && !c.experts;
+    // Integers make steps of 2 to 5 tokens up to a sixth slower. That pays off with a trained
+    // guesser, which is right about more tokens at a time, and those are for models with states.
+    m->exact = fits && !c.experts && c.states;
     if (m->exact && slots && slots_match(m, "exact_check", "small-step", "ones without them")) {
       m->exact_codes = m->allocate(2 * kExactTokens * widest);
       m->exact_steps = m->allocate(kExactTokens * (widest / c.group) * 2 * sizeof(float));
@@ -2089,7 +2091,7 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
     for (int i = 0, end; i < n; i = end) {
       for (end = i + 1; end < n && end < i + kRun && seq[end] == seq[i] && pos[end] == pos[end - 1] + 1;)
         end++;
-      if (m->prompt_attention && end - i >= kMinRun) {
+      if (m->prompt_attention && end - i >= (m->exact ? kExactTokens + 1 : kMinRun)) {
         runs[2 * s.n_runs] = i;
         runs[2 * s.n_runs++ + 1] = end - i;
       } else {

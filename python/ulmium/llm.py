@@ -33,8 +33,8 @@ class LLM:
         there is only one request, it guesses what the large one will say, which can then check
         several tokens at a time.
         guesses is how many, from 1 to 7. The default is 7 with a trained guesser, and otherwise
-        4. They change no answer, except that a large model with experts or 8-bit weights rounds
-        differently with 6 or 7.
+        4. With a small model, 6 or 7 are faster for texts that are easy to guess, but the large
+        one rounds differently then, which can change an answer.
         """
         if guesses is not None and not 1 <= guesses <= MOST_GUESSES:
             raise EngineError(f"guesses must be from 1 to {MOST_GUESSES}")

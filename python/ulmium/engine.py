@@ -55,7 +55,7 @@ class Config(C.Structure):
     @property
     def exact(self) -> bool:
         """Whether steps of up to 8 tokens of a sequence round like single ones, not only of 6."""
-        return self.bits == 4 and self.group == 64 and not self.experts
+        return self.bits == 4 and self.group == 64 and not self.experts and self.states > 0
 
 
 class EngineError(RuntimeError):
@@ -280,7 +280,7 @@ def scratch_bytes(c: Config) -> int:
     half = 3 * c.dim + max(q * (1 + c.gated), keys + cells) + max(q, keys) + max(q, cells)
     half += 2 * max(kv, cells) + cells + 8 * c.delta_values + ULM_SLOTS * c.dim
     rounding = widest + 12 * widest // c.group
-    exact = 16 * widest + 64 * widest // c.group  # of up to 8 tokens
+    exact = 16 * widest + 64 * widest // c.group if c.exact else 0  # of up to 8 tokens
     step = rows * (40 + 4 * c.max_blocks) + 2 * outputs * c.vocab
     mlp = rows * (4 * hidden + 8 * c.hidden // c.group)
     if g.layers:
