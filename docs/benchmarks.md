@@ -1,11 +1,11 @@
 # Benchmarks
 
-Measured from 25 to 28 December 2026 on one machine: a Mac with an Apple M6 (12 GPU cores), 32 GB
+Measured from 25 to 29 December 2026 on one machine: a Mac with an Apple M6 (12 GPU cores), 32 GB
 of memory and macOS 27.3. It was on AC power with low power mode off.
 
 | Engine | Version |
 |---|---|
-| Ulmium | commit `e0bce11` for text with Qwen3-0.6B and 4B, `11fa6ff` for Gemma 4, Qwen3-30B-A3B, Qwen3.6 and Qwen3.8, `e724a9e` for Gemma 3, `30d2015` for a draft model, `2858cb1` for a trained guesser, `5629370` for more guesses |
+| Ulmium | commit `e0bce11` for text with Qwen3-0.6B and 4B, `11fa6ff` for Gemma 4, Qwen3-30B-A3B, Qwen3.6 and Qwen3.8, `e724a9e` for Gemma 3, `30d2015` for a draft model, `2858cb1` for a trained guesser, `5629370` for more guesses, `6600be2` for gpt-oss, Mistral, Qwen2.5, Llama and Qwen4 |
 | mlx-lm | 0.32.2, with MLX 0.33.0 |
 | vLLM | 0.35.0, with vllm-metal 0.35.0 and MLX 0.32.5 |
 | llama.cpp | b13712, the official macOS arm64 release |
@@ -159,6 +159,70 @@ The first three models in tokens per second, as prompt reading / generation:
 - **Quality.** Perplexity on 8,176 tokens of English text, Ulmium against MLX: 4.896 and 4.895
   for Qwen3-30B-A3B, 3.135 and 3.141 for Qwen3.6-35B-A3B, 3.626 and 3.622 for Qwen3.8-27B. For
   Gemma 4 on text in its chat format it was 7.29 and 7.33.
+
+### gpt-oss, Mistral, Qwen2.5, Llama and Qwen4
+
+Measured on 29 December 2026 at commit `6600be2`, with 128 generated tokens per request. The
+engines took turns, in another order every round, and the chip rested before every run. Numbers
+are the median of three rounds for gpt-oss-20b, Llama and Qwen2.5-0.5B, and of two for the others.
+
+| Model | Requests | Prompt | Total, s: Ulmium | mlx-lm | mlx-lm, 8-bit prompts | Prompt / generation, tok/s: Ulmium | mlx-lm | mlx-lm, 8-bit prompts |
+|---|---|---|---|---|---|---|---|---|
+| gpt-oss-20b | 1 | 128 | **2.39** | 2.78 | 2.78 | 1158 / 55.8 | 876 / 50.8 | 884 / 50.7 |
+| | 1 | 1024 | **2.84** | 3.20 | 3.18 | 1969 / 54.7 | 1998 / 49.9 | 2031 / 49.9 |
+| | 8 | 128 | **6.08** | 11.03 | 11.05 | 1890 / 183 | 2190 / 98.0 | 2204 / 97.8 |
+| | 8 | 1024 | **10.05** | 14.64 | 14.58 | 1958 / 164 | 2252 / 94.2 | 2317 / 94.0 |
+| | 16 | 128 | **7.96** | 15.88 | 15.81 | 1903 / 290 | 2201 / 138 | 2222 / 139 |
+| | 16 | 1024 | **15.63** | 23.01 | 22.90 | 1926 / 251 | 2252 / 131 | 2319 / 130 |
+| Mistral-7B | 1 | 128 | **3.48** | 3.63 | 3.60 | 1613 / 37.3 | 838 / 37.4 | 1013 / 37.4 |
+| | 1 | 1024 | **4.07** | 4.49 | 4.25 | 1844 / 36.2 | 1187 / 35.9 | 1649 / 36.0 |
+| | 8 | 128 | **4.36** | 5.39 | 5.08 | 1796 / 268 | 1280 / 226 | 1808 / 230 |
+| | 8 | 1024 | **8.51** | 13.98 | 11.32 | 2043 / 213 | 985 / 183 | 1414 / 187 |
+| | 16 | 128 | **4.93** | 6.79 | 6.18 | 2080 / 506 | 1253 / 400 | 1809 / 409 |
+| | 16 | 1024 | **13.26** | 24.10 | 18.96 | 2052 / 339 | 970 / 287 | 1388 / 289 |
+| Qwen2.5-Coder-7B | 1 | 128 | **3.46** | 3.67 | 3.65 | 1701 / 37.5 | 898 / 36.9 | 1022 / 36.9 |
+| | 1 | 1024 | **4.01** | 4.43 | 4.22 | 2080 / 36.1 | 1253 / 36.0 | 1697 / 35.9 |
+| | 8 | 128 | **4.25** | 5.18 | 4.89 | 2057 / 270 | 1311 / 236 | 1846 / 239 |
+| | 8 | 1024 | **8.09** | 13.22 | 10.34 | 2227 / 217 | 1007 / 203 | 1536 / 207 |
+| | 16 | 128 | **4.93** | 6.35 | 5.81 | 2241 / 497 | 1298 / 432 | 1844 / 440 |
+| | 16 | 1024 | **12.65** | 22.70 | 16.91 | 2208 / 342 | 988 / 336 | 1512 / 340 |
+| Llama-3.2-1B | 1 | 128 | **0.63** | 0.69 | 0.69 | 5411 / 209 | 3736 / 201 | 3825 / 201 |
+| | 1 | 1024 | **0.75** | 0.87 | 0.85 | 9627 / 197 | 8009 / 178 | 9649 / 178 |
+| | 8 | 128 | **0.82** | 1.06 | 1.04 | 9066 / 1428 | 8536 / 1113 | 10503 / 1121 |
+| | 8 | 1024 | **1.56** | 2.44 | 2.21 | 12313 / 1077 | 7756 / 757 | 9689 / 770 |
+| | 16 | 128 | **0.91** | 1.41 | 1.36 | 12928 / 2668 | 8925 / 1759 | 11076 / 1780 |
+| | 16 | 1024 | **2.35** | 3.65 | 3.22 | 12956 / 1650 | 7830 / 1337 | 9739 / 1359 |
+| Qwen2.5-0.5B | 1 | 128 | **0.31** | 0.36 | 0.36 | 6875 / 436 | 4894 / 401 | 4698 / 402 |
+| | 1 | 1024 | **0.39** | 0.42 | 0.42 | 17664 / 384 | 14800 / 379 | 15521 / 378 |
+| | 8 | 128 | **0.41** | 0.61 | 0.60 | 16234 / 2906 | 16661 / 1929 | 16408 / 1946 |
+| | 8 | 1024 | **0.89** | 1.17 | 1.12 | 24774 / 1708 | 18210 / 1455 | 20477 / 1468 |
+| | 16 | 128 | **0.48** | 0.78 | 0.77 | 25724 / 4990 | 18600 / 3130 | 18870 / 3165 |
+| | 16 | 1024 | **1.43** | 1.88 | 1.78 | 26004 / 2229 | 18429 / 2097 | 20782 / 2113 |
+| Qwen4-35B-A3B | 1 | 128 | 2.17 | – | – | 776 / 63.4 | – | – |
+| | 1 | 1024 | 2.74 | – | – | 1472 / 62.2 | – | – |
+| | 8 | 128 | 5.03 | – | – | 1616 / 231 | – | – |
+| | 8 | 1024 | 10.02 | – | – | 1506 / 209 | – | – |
+| | 16 | 128 | 7.67 | – | – | 1454 / 319 | – | – |
+| | 16 | 1024 | 17.77 | – | – | 1493 / 264 | – | – |
+
+- **Reading prompts.** With several requests to gpt-oss-20b, mlx-lm's better mode reads prompts 17
+  to 20% faster than Ulmium, and with 8 requests of 128 tokens to Llama-3.2-1B 16% faster. Ulmium's
+  lower totals come from generation there.
+- **Close calls.** With one request, generation is a tie for Mistral-7B, Qwen2.5-Coder-7B and, with
+  1024 prompt tokens, Qwen2.5-0.5B: the speeds are less than 2% apart. So it is for
+  Qwen2.5-Coder-7B with 16 requests of 1024 tokens.
+- **mlx-lm with 8-bit prompts.** That option only has an effect on weights in `bfloat16`. The
+  Mistral, Llama and Qwen2.5 files are in `float16`, so they were converted to `bfloat16` when they
+  were loaded for this mode. The other mode used the files as they are.
+- **Qwen4.** mlx-lm 0.32.2 cannot run it, so there is nothing to compare with.
+- **Repeated runs.** The first runs of gpt-oss-20b and Qwen2.5-0.5B were replaced as a whole. Other
+  work on the Mac had slowed all engines during the first, and it was on battery for a minute
+  during the second.
+- **Quality.** On 8,192 tokens of text, perplexity differs from mlx-lm's by +0.32% for Qwen2.5-0.5B,
+  +0.18% for Qwen2.5-Coder-7B, +0.06% for Llama-3.2-1B and -0.07% for Mistral-7B. Without 8-bit
+  prompts it is within 0.03% for all four. For gpt-oss-20b, both engines were compared with mlx-lm
+  in 32-bit floats on two chats of 1,024 tokens: the mean KL divergence was 0.0067 for Ulmium and
+  0.0076 for mlx-lm.
 
 ### Gemma 3 12B
 
@@ -438,7 +502,10 @@ separate sweep, on texts that were not used for the results.
   `Qwen3.6-35B-A3B-4bit` and `Qwen3.8-27B-4bit`. llama.cpp used Q4_0 files of Gemma 4 and
   Qwen3.8-27B, and `UD-Q4_K_S` for Qwen3.6-35B-A3B, which has no Q4_0. The Qwen files are from
   `unsloth`. The 4-bit formats differ, so llama.cpp doesn't run identical weights.
-  With all of the larger models, Gemma 3 included, Ulmium ran with `--max-seqs 16
+  gpt-oss, Mistral, Qwen2.5, Llama and Qwen4 used `gpt-oss-20b-MXFP4-Q8`,
+  `Mistral-7B-Instruct-v0.3-4bit`, `Qwen2.5-Coder-7B-Instruct-4bit`, `Qwen2.5-0.5B-Instruct-4bit`,
+  `Llama-3.2-1B-Instruct-4bit` and `Qwen4-35B-A3B-4bit-text` from `mlx-community`.
+  With all of these models, Gemma 3 included, Ulmium ran with `--max-seqs 16
   --max-context 2048`.
 - **vLLM.** `--max-num-batched-tokens 1024` gave the best total time of 1024, 2048 and 4096
   with the 4B model and 8 prompts of 1500 tokens. `VLLM_METAL_COMPILED_MLP=1` made no
