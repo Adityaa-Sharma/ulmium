@@ -1,0 +1,49 @@
+name: Speed on your Mac
+description: Tell us how fast Ulmium runs on your Mac, or that it doesn't
+title: "Speed on "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you! We have only an M6, so results from other Macs help a lot. Plug the Mac in, turn off
+        low power mode, and close apps that use the GPU. Please finish the title with your chip, such as "Speed on M2 Pro".
+  - type: textarea
+    id: mac
+    attributes:
+      label: Your Mac
+      description: |
+        Paste what this prints. It shows the chip, GPU cores, memory in bytes, and the versions of macOS and Ulmium.
+        ```sh
+        system_profiler SPDisplaysDataType | grep -E "Chipset Model|Total Number of Cores"; sysctl -n hw.memsize; sw_vers -productVersion; pip show ulmium | grep Version
+        ```
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: speed
+    attributes:
+      label: Speed
+      description: |
+        Paste what this prints, or the error. With 16 GB of memory or more, `mlx-community/Qwen3-4B-4bit` is worth a run too.
+        ```sh
+        ulmium bench mlx-community/Qwen3-0.6B-4bit
+        ```
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: mlx
+    attributes:
+      label: mlx-lm on the same Mac (optional)
+      description: |
+        This compares one of the rows. `-b` is the number of requests and `-p` the length of the prompts.
+        ```sh
+        pip install mlx-lm
+        mlx_lm.benchmark --model mlx-community/Qwen3-0.6B-4bit -p 1024 -g 128 -b 8
+        ```
+      render: text
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else (optional)
+      description: For example, whether the answers of `ulmium generate` made sense, or whether the Mac was on battery.
