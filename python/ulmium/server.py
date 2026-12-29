@@ -15,6 +15,7 @@ from starlette.routing import Route
 from .guide import JSON, Guides
 from .scheduler import Request
 from .text import Detokenizer, StopStrings, Thinking
+from .tools import Calls, check_tools
 
 
 class Worker:
@@ -141,6 +142,23 @@ def parse_format(body: dict) -> dict | None:
     return outer["schema"]
 
 
+def parse_tools(body: dict, text) -> list[dict]:
+    """Returns the tools that the model may call."""
+    if not body.get("tools"):
+        return []
+    tools = check_tools(body["tools"])
+    choice = body.get("tool_choice") or "auto"
+    if choice == "none":
+        return []
+    if choice != "auto":
+        raise ValueError("tool_choice must be auto or none, others are not supported yet")
+    if not text.calls:
+        raise ValueError("this model cannot call tools")
+    if parse_format(body):
+        raise ValueError("response_format and tools do not work together yet")
+    return tools
+
+
 def parse_input(value, encode, vocab: int) -> list[list[int]]:
     """Reads one text or token list, or a list of them."""
 
@@ -170,20 +188,27 @@ def create_app(scheduler, text, name: str) -> Starlette:
     guides = Guides(text, scheduler.model.config.vocab)
     started = int(time.time())
 
-    async def pieces(request: Request, stops: list[str], split: Thinking | None):
-        """Yields (text, thinking, finish reason). Without split, thinking is part of the text."""
-        detokenizer, stop = Detokenizer(text), StopStrings(stops)
+    async def pieces(
+        request: Request, stops: list[str], split: Thinking | None, find: Calls | None
+    ):
+        """Yields (text, thinking, tool calls, finish reason). Without split, thinking is part of
+        the text, and without find, so are calls."""
+        detokenizer, stop = Detokenizer(text, bool(find)), StopStrings(stops)
         tokens = worker.stream(request)
         try:
             async for new, reason in tokens:
-                piece, thinking = detokenizer.add(new, bool(reason)), ""
+                piece, thinking, calls = detokenizer.add(new, bool(reason)), "", []
                 if split:
                     thinking, piece = split.add(piece)
+                if find:
+                    piece, calls = find.add(piece, bool(reason))
+                    if find.count and reason == "stop":
+                        reason = "tool_calls"
                 piece = stop.add(piece, bool(reason))
                 if stop.hit:
                     reason = "stop"
-                if piece or thinking or reason:
-                    yield piece, thinking, reason
+                if piece or thinking or calls or reason:
+                    yield piece, thinking, calls, reason
                 if stop.hit:
                     return
         finally:
@@ -199,10 +224,12 @@ def create_app(scheduler, text, name: str) -> Starlette:
                 if not isinstance(messages, list) or not messages:
                     raise ValueError("messages must be a non-empty list")
                 extra = body.get("chat_template_kwargs") or {}
-                if body.get("tools"):
-                    extra = {**extra, "tools": body["tools"]}
+                tools = parse_tools(body, text)
+                if tools:
+                    extra = {**extra, "tools": tools}
                 prompt = text.encode_chat(messages, **extra)
             else:
+                tools = []
                 prompt = body.get("prompt")
                 if isinstance(prompt, str):
                     prompt = text.encode(prompt)
@@ -220,7 +247,9 @@ def create_app(scheduler, text, name: str) -> Starlette:
                 # A large schema takes a while, and others should not wait for it.
                 request.guide = await asyncio.to_thread(guides.make, schema, prompt)
                 request.stop_ids = text.stop_ids
-                split = Thinking(bool(text.is_thinking(prompt))) if chat else None
+            if chat and (tools or schema is not None):
+                split = Thinking(bool(text.is_thinking(prompt)))
+            find = Calls(text.calls, tools) if tools else None
         except (ValueError, TypeError) as error:
             return _error(str(error), 400)
 
@@ -238,7 +267,7 @@ def create_app(scheduler, text, name: str) -> Starlette:
                 "prompt_tokens_details": {"cached_tokens": request.cached_tokens},
             }
 
-        stream = pieces(request, stops, split)
+        stream = pieces(request, stops, split, find)
         # The first piece comes before the response so that errors get a status.
         try:
             first = await anext(stream)
@@ -253,10 +282,11 @@ def create_app(scheduler, text, name: str) -> Starlette:
                 yield item
 
         if not body.get("stream"):
-            parts, thoughts, reason = [], [], None
+            parts, thoughts, found, reason = [], [], [], None
             try:
-                async for piece, thinking, reason in everything():
+                async for piece, thinking, calls, reason in everything():
                     parts.append(piece)
+                    found += calls
                     thoughts.append(thinking)
             except RuntimeError as error:
                 return _error(str(error), 500)
@@ -266,6 +296,8 @@ def create_app(scheduler, text, name: str) -> Starlette:
                 choice["message"] = {"role": "assistant", "content": content}
                 if any(thoughts):
                     choice["message"]["reasoning_content"] = "".join(thoughts)
+                if found:
+                    choice["message"] |= {"content": content or None, "tool_calls": found}
             else:
                 choice["text"] = content
             kind = "chat.completion" if chat else "text_completion"
@@ -278,14 +310,19 @@ def create_app(scheduler, text, name: str) -> Starlette:
                 data = {**base, "object": kind, "choices": choices, **more}
                 return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
 
-            opened = False
+            opened, count = False, 0
             try:
-                async for piece, thinking, reason in everything():
+                async for piece, thinking, calls, reason in everything():
                     choice = {"index": 0, "finish_reason": reason}
                     if chat:
-                        choice["delta"] = {"content": piece} if piece or not thinking else {}
+                        more = thinking or calls
+                        choice["delta"] = {"content": piece} if piece or not more else {}
                         if thinking:
                             choice["delta"]["reasoning_content"] = thinking
+                        if calls:
+                            numbered = [{"index": count + i, **c} for i, c in enumerate(calls)]
+                            choice["delta"]["tool_calls"] = numbered
+                            count += len(calls)
                         if not opened:
                             choice["delta"]["role"] = "assistant"
                     else:

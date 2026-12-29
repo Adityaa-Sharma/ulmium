@@ -18,7 +18,7 @@ from ulmium.text import Text, Thinking
 VOCAB = 1000  # with tokens at the end that stand for nothing, as many models have
 SPECIAL = {
     "plain": ["<eos>"],
-    "qwen": ["<eos>", "<think>", "</think>"],
+    "qwen": ["<eos>", "<think>", "</think>", "<tool_call>", "</tool_call>"],
     "gemma": ["<eos>", "<|channel>", "<channel|>"],
     "gpt-oss": ["<eos>", "<|start|>", "<|channel|>", "<|message|>", "<|end|>", "<|return|>"],
 }
