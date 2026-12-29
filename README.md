@@ -77,6 +77,8 @@ Ulmium is not ahead everywhere:
   prompts, but slower for maths and, with Qwen3-32B, for changing given code.
 - With a trained guesser for Qwen3.8-27B, Ulmium is only about 3% faster than mlx-dspark over all
   our prompts. Maths and changing given code are level, and lists and summaries 1 to 3% slower.
+- With several requests to gpt-oss-20b, mlx-lm reads prompts 17 to 20% faster. Ulmium still finishes
+  first, as it generates about twice as fast.
 - With a single request to Gemma 3 12B, mlx-lm needs less memory: 8.1 GB against 9.2.
 
 [docs/benchmarks.md](https://github.com/Ulmium/ulmium/blob/main/docs/benchmarks.md) has every
