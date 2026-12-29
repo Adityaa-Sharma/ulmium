@@ -173,7 +173,8 @@ template knows tools. The template of Gemma 3 does not, so a request with tools 
   name, they do that anyway, if the schema has no parts that Ulmium does not support.
 - `parallel_tool_calls: false` allows one call per answer. gpt-oss makes only one anyway.
 - With `tools` or `response_format`, thinking is returned in `reasoning_content`.
-- In Llama 3, nothing marks where a call begins. So `strict` works only with `tool_choice` there.
+- In Llama 3, nothing marks where a call begins. So `strict` and `parallel_tool_calls: false` only
+  work there if `tool_choice` asks for a call. Without that, `strict` gets an error.
 
 ### Embeddings
 

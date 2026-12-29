@@ -5,7 +5,8 @@
 - `response_format` in the server and `schema` in `LLM.generate` make answers follow a JSON schema.
   With thinking models, this applies to the answer after the thinking.
 - The server returns tool calls in the OpenAI format, for Qwen, Gemma 4, gpt-oss, Mistral and
-  Llama 3. `tool_choice`, `strict` and `parallel_tool_calls` are enforced.
+  Llama 3. `tool_choice`, `strict` and `parallel_tool_calls` are enforced. In Llama 3, the last
+  two need a `tool_choice` that asks for a call.
 - `tools` with a model whose chat template does not know them is now an error.
 - What Gemma 4 thinks, if `enable_thinking` is on, now stands between `<think>` and `</think>` in
   the text, as with other models.
