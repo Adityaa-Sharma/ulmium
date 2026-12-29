@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ulmium"
-version = "0.1.0"
+version = "0.2.0"
 description = "Fast LLM inference engine for Apple silicon with hand-written Metal kernels"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -34,6 +34,7 @@ dev = ["pytest", "httpx", "ruff"]
 [project.urls]
 Repository = "https://github.com/Ulmium/ulmium"
 Benchmarks = "https://github.com/Ulmium/ulmium/blob/main/docs/benchmarks.md"
+Changelog = "https://github.com/Ulmium/ulmium/blob/main/CHANGELOG.md"
 Issues = "https://github.com/Ulmium/ulmium/issues"
 
 [project.scripts]

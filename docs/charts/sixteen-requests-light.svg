@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="458" viewBox="0 0 800 458" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" role="img">
+<title>Time to finish 16 requests at once</title>
+<text x="0" y="20" font-size="18" fill="#191919" font-weight="600">Time to finish 16 requests at once</text>
+<text x="0" y="42" font-size="13" fill="#666666" >Seconds, lower is better. 1,024 prompt and 128 new tokens per request, 4-bit models.</text>
+<rect x="190" y="64" width="12" height="12" rx="3" fill="#257de0"/>
+<text x="208" y="75" font-size="13" fill="#191919" >Ulmium</text>
+<rect x="282" y="64" width="12" height="12" rx="3" fill="#f47230"/>
+<text x="300" y="75" font-size="13" fill="#191919" >mlx-lm</text>
+<text x="178" y="121.5" font-size="13" fill="#191919" text-anchor="end">Qwen3-4B</text>
+<path fill="#257de0" d="M190 100h63.5q4 0 4 4v8q0 4 -4 4h-63.5z"/>
+<text x="264.5" y="112.5" font-size="12" fill="#191919" font-weight="600">8.7 s</text>
+<path fill="#f47230" d="M190 118h92.6q4 0 4 4v8q0 4 -4 4h-92.6z"/>
+<text x="293.6" y="130.5" font-size="12" fill="#191919" >12.4 s</text>
+<text x="178" y="173.5" font-size="13" fill="#191919" text-anchor="end">Qwen3-30B-A3B</text>
+<path fill="#257de0" d="M190 152h89.4q4 0 4 4v8q0 4 -4 4h-89.4z"/>
+<text x="290.4" y="164.5" font-size="12" fill="#191919" font-weight="600">12.0 s</text>
+<path fill="#f47230" d="M190 170h151.0q4 0 4 4v8q0 4 -4 4h-151.0z"/>
+<text x="352.0" y="182.5" font-size="12" fill="#191919" >19.9 s</text>
+<text x="178" y="225.5" font-size="13" fill="#191919" text-anchor="end">Qwen2.5-Coder-7B</text>
+<path fill="#257de0" d="M190 204h94.7q4 0 4 4v8q0 4 -4 4h-94.7z"/>
+<text x="295.7" y="216.5" font-size="12" fill="#191919" font-weight="600">12.7 s</text>
+<path fill="#f47230" d="M190 222h128.0q4 0 4 4v8q0 4 -4 4h-128.0z"/>
+<text x="329.0" y="234.5" font-size="12" fill="#191919" >16.9 s</text>
+<text x="178" y="277.5" font-size="13" fill="#191919" text-anchor="end">Qwen3.6-35B-A3B</text>
+<path fill="#257de0" d="M190 256h98.9q4 0 4 4v8q0 4 -4 4h-98.9z"/>
+<text x="299.9" y="268.5" font-size="12" fill="#191919" font-weight="600">13.2 s</text>
+<path fill="#f47230" d="M190 274h133.9q4 0 4 4v8q0 4 -4 4h-133.9z"/>
+<text x="334.9" y="286.5" font-size="12" fill="#191919" >17.7 s</text>
+<text x="178" y="329.5" font-size="13" fill="#191919" text-anchor="end">Gemma 4 26B-A4B</text>
+<path fill="#257de0" d="M190 308h105.0q4 0 4 4v8q0 4 -4 4h-105.0z"/>
+<text x="306.0" y="320.5" font-size="12" fill="#191919" font-weight="600">14.0 s</text>
+<path fill="#f47230" d="M190 326h156.5q4 0 4 4v8q0 4 -4 4h-156.5z"/>
+<text x="357.5" y="338.5" font-size="12" fill="#191919" >20.6 s</text>
+<text x="178" y="381.5" font-size="13" fill="#191919" text-anchor="end">gpt-oss-20b</text>
+<path fill="#257de0" d="M190 360h118.0q4 0 4 4v8q0 4 -4 4h-118.0z"/>
+<text x="319.0" y="372.5" font-size="12" fill="#191919" font-weight="600">15.6 s</text>
+<path fill="#f47230" d="M190 378h174.7q4 0 4 4v8q0 4 -4 4h-174.7z"/>
+<text x="375.7" y="390.5" font-size="12" fill="#191919" >22.9 s</text>
+<text x="178" y="433.5" font-size="13" fill="#191919" text-anchor="end">Qwen3.8-27B</text>
+<path fill="#257de0" d="M190 412h365.0q4 0 4 4v8q0 4 -4 4h-365.0z"/>
+<text x="566.0" y="424.5" font-size="12" fill="#191919" font-weight="600">47.3 s</text>
+<path fill="#f47230" d="M190 430h536.0q4 0 4 4v8q0 4 -4 4h-536.0z"/>
+<text x="737.0" y="442.5" font-size="12" fill="#191919" >69.2 s</text>
+<path d="M189.5 94V452" stroke="#c2c2c2" fill="none"/>
+</svg>

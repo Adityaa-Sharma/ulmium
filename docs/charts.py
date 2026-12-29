@@ -1,4 +1,4 @@
-"""Draws the README's charts: python docs/charts.py
+"""Draws the charts of the README and docs/benchmarks.md: python docs/charts.py
 
 The numbers come from docs/benchmarks.md, with MLX in the fastest of its modes. Every chart
 is written twice, for light and dark pages.
@@ -34,6 +34,21 @@ WIDTH, LEFT, RIGHT = 800, 190, 70
 BAR, GAP, GROUP_GAP, TOP = 16, 2, 18, 100
 
 CHARTS = {
+    "sixteen-requests": {
+        "title": "Time to finish 16 requests at once",
+        "note": "Seconds, lower is better. 1,024 prompt and 128 new tokens per request, 4-bit models.",
+        "series": ["Ulmium", "mlx-lm"],
+        "format": "{:.1f} s",
+        "rows": {
+            "Qwen3-4B": [8.65, 12.38],
+            "Qwen3-30B-A3B": [11.97, 19.86],
+            "Qwen2.5-Coder-7B": [12.65, 16.91],
+            "Qwen3.6-35B-A3B": [13.18, 17.67],
+            "Gemma 4 26B-A4B": [13.96, 20.56],
+            "gpt-oss-20b": [15.63, 22.90],
+            "Qwen3.8-27B": [47.28, 69.19],
+        },
+    },
     "total-4b": {
         "title": "Time to finish all requests, Qwen3-4B",
         "note": "Seconds, lower is better. 1,024 prompt tokens and 128 new tokens per request.",

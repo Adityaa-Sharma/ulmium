@@ -1,0 +1,39 @@
+# Changelog
+
+## 0.2.0
+
+More models, and single answers of large Qwen models that are 2 to 3 times as fast with a second
+model that guesses.
+All speeds are from a Mac with an Apple M6 and 32 GB of memory.
+
+**New models**
+
+- gpt-oss-20b, with its experts in MXFP4
+- Qwen4-35B-A3B, text only. Its lookup tables of 11.5 GB stay on the SSD.
+- Qwen2 and Qwen2.5
+- Mistral 7B. Mistral Small 3 should work too, but was tested only with small random models.
+
+**Faster single answers**
+
+- `--draft` takes a small model that guesses the next tokens while the large one checks them. With
+  Qwen3-0.6B as the draft model, Qwen3-14B went from 18.5 to 40.0 tokens per second and Qwen3-32B
+  from 8.2 to 18.1.
+- `--draft` also takes a guesser that was trained for one model (DFlash 2). With
+  `incoai/Qwen3.8-27B-DFlash2`, Qwen3.8-27B went from 9.7 to 28.5 tokens per second.
+- In our tests, all 13 answers of each of these models were the same as without guesses.
+- `--guesses` sets how many tokens to guess at a time. With a small draft model, 6 or 7 can be
+  faster, but can change answers.
+- Guessing works for one request at a time, and pauses while several run.
+
+**Also new**
+
+- Plain answers of Qwen3.8-27B can differ from those of 0.1.0 where two words are nearly tied,
+  because small steps now round in another way.
+- The thinking of Qwen4 and gpt-oss stands between `<think>` and `</think>` in the text, as with
+  earlier Qwen models.
+- docs/benchmarks.md has speeds of gpt-oss, Mistral, Qwen2.5, Llama and Qwen4, and of answers with
+  guesses.
+
+## 0.1.0
+
+The first release on PyPI.

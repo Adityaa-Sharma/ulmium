@@ -1,89 +1,19 @@
 # Ulmium
 
+[![PyPI](https://img.shields.io/pypi/v/ulmium)](https://pypi.org/project/ulmium/)
+[![Tests](https://github.com/Ulmium/ulmium/actions/workflows/test.yml/badge.svg)](https://github.com/Ulmium/ulmium/actions/workflows/test.yml)
+
 **A fast inference engine for Apple silicon, with its own Metal kernels.**
 
 Ulmium runs language models on your Mac and serves many requests at once, as vLLM and SGLang
-do on servers. It has an OpenAI-compatible server and a Python API. Everything from the
-matrix kernels to the scheduler is written for Apple GPUs, without MLX, PyTorch or llama.cpp.
+do on servers. It has an OpenAI-compatible server and a Python API, and it also makes images and
+videos. Everything from the matrix kernels to the scheduler is written for Apple GPUs, without
+MLX, PyTorch or llama.cpp.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/total-4b-dark.svg">
-  <img alt="Seconds to finish 1, 8 and 16 requests with Qwen3-4B. Ulmium: 2.39, 5.33, 8.65. mlx-lm: 2.56, 7.13, 12.38. llama.cpp: 3.05, 9.16, 17.69." src="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/total-4b-light.svg">
-</picture>
+<img alt="A terminal in which ulmium generate runs Gemma 4 26B. The model writes a Python function that checks brackets, and explains it." src="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/terminal.svg">
 
-## Why Ulmium
-
-- **It finishes first.** On our test Mac, Ulmium had the lowest total time in all 12 text
-  generation tests against mlx-lm and llama.cpp, and in all 18 server tests against vLLM with its
-  Metal plugin.
-- **It reads prompts fast.** Prompts to Qwen3-4B are read 1.6 to 2 times as fast as with vLLM,
-  so the first token arrives sooner.
-- **It gets better with load.** Prompts and answers from different requests share each step
-  without padding, and requests that start with the same text share that work.
-- **It fits what you have.** It works with the OpenAI client and loads 4-bit and 8-bit MLX
-  checkpoints straight from Hugging Face.
-
-### Against vLLM, as a server
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/first-token-4b-dark.svg">
-  <img alt="Average seconds to the first token with 1, 8 and 16 requests to Qwen3-4B. Ulmium: 0.28, 1.39, 2.61. vLLM: 0.48, 3.20, 6.00." src="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/first-token-4b-light.svg">
-</picture>
-
-### Generating text
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/generation-4b-dark.svg">
-  <img alt="Tokens per second with 1, 8 and 16 requests to Qwen3-4B. Ulmium: 63.2, 455, 803. mlx-lm: 62.7, 385, 635. llama.cpp: 55.9, 321, 392." src="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/generation-4b-light.svg">
-</picture>
-
-### Larger models
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/larger-models-dark.svg">
-  <img alt="Seconds to finish 16 requests of 1,024 prompt tokens. Qwen3-30B-A3B: Ulmium 12.0, mlx-lm 19.9, llama.cpp 22.7. Qwen3.6-35B-A3B: 13.2, 17.7, 24.1. Gemma 4 26B-A4B: 14.0, 20.6, 25.4. Qwen3.8-27B: 47.3, 69.2, 99.4." src="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/larger-models-light.svg">
-</picture>
-
-### Images and videos
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/images-and-videos-dark.svg">
-  <img alt="Seconds to make an image of 1024 x 1024 or 4 seconds of video with sound. FLUX.2 klein 4B: Ulmium 6.6, MLX 10.7. Z-Image-Turbo: 22.5, 29.4. LTX-2.3: 51.1, 83.4." src="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/images-and-videos-light.svg">
-</picture>
-
-### How we measured
-
-All numbers come from one Mac with an Apple M6 (12 GPU cores) and 32 GB of memory, with 4-bit
-weights. mlx-lm is shown in the faster of its two modes, with or without 8-bit prompts. The vLLM
-runs were made separately on a warm chip, so don't compare them with the other charts. Other
-Macs can give a different order.
-
-For images and videos, MLX means mflux and ltx-2-mlx, with 8-bit weights and in the fastest mode
-we found. That needs a newer MLX than mflux installs.
-
-With the larger models, mlx-lm and llama.cpp ran once per row and Ulmium two or three times, so
-small gaps mean little there. With Qwen3.8-27B in this chart, mlx-lm ran out of memory at its
-default settings and used smaller prompt steps. The 4-bit formats of llama.cpp differ from the
-other two engines'.
-
-Ulmium is not ahead everywhere:
-
-- With images of 512 x 512, Z-Image-Turbo is only 8% faster than with MLX.
-- With a single request to Qwen3-4B, generation is a tie with mlx-lm and vLLM, and with a single
-  request to Qwen3.8-27B it is a tie with mlx-lm. All of them mostly wait for memory.
-- Qwen3.6-35B-A3B and Qwen3.8-27B take 21 to 24 GB of memory in Ulmium, which is close to the limit
-  of a Mac with 32 GB.
-- With a draft model, Ulmium is about 10% faster than mlx-lm at its best setting over all our
-  prompts, but slower for maths and, with Qwen3-32B, for changing given code.
-- With a trained guesser for Qwen3.8-27B, Ulmium is only about 3% faster than mlx-dspark over all
-  our prompts. Maths and changing given code are level, and lists and summaries 1 to 3% slower.
-- With several requests to gpt-oss-20b, mlx-lm reads prompts 17 to 20% faster. Ulmium still finishes
-  first, as it generates about twice as fast.
-- With a single request to Gemma 3 12B, mlx-lm needs less memory: 8.1 GB against 9.2.
-
-[docs/benchmarks.md](https://github.com/Ulmium/ulmium/blob/main/docs/benchmarks.md) has every
-table, version, setting and command, and a comparison of embedding speed with llama.cpp and
-text-embeddings-inference.
+This is Gemma 4 26B on a Mac with an M6 and 32 GB of memory, at the speed it ran. The model was
+already downloaded and had run just before. The wait after the command is the model loading.
 
 ## Install
 
@@ -94,21 +24,64 @@ python3 -m venv .venv && source .venv/bin/activate
 pip install ulmium
 ```
 
-The package has the engine ready to run, so you need no compiler. To install the newest code from
-GitHub instead, get the Xcode Command Line Tools (`xcode-select --install`) and run
-`pip install git+https://github.com/Ulmium/ulmium`.
-
-The fastest kernels use the neural accelerators in the GPU, which came with the M5, and need
-macOS 26.4 or later. Other Macs use a second set of kernels. We have tested those only on an M6
-with the accelerators switched off, so reports from older Macs are welcome.
-Images and videos need the accelerators.
-
-## Use
+Then ask a small model something. The first run downloads it, about 340 MB:
 
 ```sh
 ulmium generate mlx-community/Qwen3-0.6B-4bit "Why is the sky blue?"
+```
+
+Or start a server for any OpenAI client:
+
+```sh
 ulmium serve mlx-community/Qwen3-0.6B-4bit --port 8000
 ```
+
+The package has the engine ready to run, so you need no compiler. The fastest kernels use the
+neural accelerators in the GPU, which came with the M5, and need macOS 26.4 or later. Other Macs
+use a second set of kernels, which we have tested only on an M6 with the accelerators switched
+off. Images and videos need the accelerators.
+
+## Speed
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/sixteen-requests-dark.svg">
+  <img alt="Seconds to finish 16 requests of 1,024 prompt tokens, Ulmium and mlx-lm. Qwen3-4B: 8.7 and 12.4. Qwen3-30B-A3B: 12.0 and 19.9. Qwen2.5-Coder-7B: 12.7 and 16.9. Qwen3.6-35B-A3B: 13.2 and 17.7. Gemma 4 26B-A4B: 14.0 and 20.6. gpt-oss-20b: 15.6 and 22.9. Qwen3.8-27B: 47.3 and 69.2." src="https://raw.githubusercontent.com/Ulmium/ulmium/main/docs/charts/sixteen-requests-light.svg">
+</picture>
+
+- **Many requests.** With 16 requests as in the chart, Ulmium took 20 to 40% less time than mlx-lm
+  on all 12 models that we ran with both.
+- **One request.** The lead is smaller, 4 to 17% less time with the same prompts, and comes
+  mostly from reading the prompt faster. Generation is often a tie, as every engine waits for
+  memory. [A second model that guesses](#faster-single-answers) made single answers of three large
+  Qwen models 2.2 to 2.9 times as fast.
+- **Every total.** Without such guesses, Ulmium had the lowest total time in all 72 tests against
+  mlx-lm, in the 36 of them that llama.cpp ran too, and in all 18 server tests against vLLM with
+  its Metal plugin.
+- **Images and videos.** A picture of 1024 x 1024 with FLUX.2 klein 4B took 6.6 seconds against
+  10.7 with MLX, and 4 seconds of video with sound with LTX-2.3 took 51 against 83. That is MLX in
+  the fastest mode we found.
+
+All numbers come from one Mac with an Apple M6 (12 GPU cores) and 32 GB of memory. mlx-lm is shown
+in the faster of its two modes, with or without 8-bit prompts, and needed smaller prompt steps
+for Qwen3.8-27B to fit in memory. With some models it ran only once or twice per row, so
+small gaps mean little there. Other Macs can give a different order.
+
+Ulmium is not ahead everywhere. For example, mlx-lm reads prompts to gpt-oss-20b faster, and is
+faster with a draft model for maths.
+[The full list](https://github.com/Ulmium/ulmium/blob/main/docs/benchmarks.md#where-ulmium-is-not-ahead)
+is in docs/benchmarks.md, with every table, version, setting and command.
+
+### Tell us how fast your Mac is
+
+We have only an M6, so we don't know how Ulmium does on an M1 to M5, or on a Pro, Max or Ultra. If
+you have one, run this and [send us what it prints](https://github.com/Ulmium/ulmium/issues/new?template=speed-report.yml).
+It downloads about 340 MB and should take a few minutes at most. Slow results and errors help as much as fast ones.
+
+```sh
+ulmium bench mlx-community/Qwen3-0.6B-4bit
+```
+
+## Use
 
 The server speaks the OpenAI API at `/v1/chat/completions`, `/v1/completions` and
 `/v1/embeddings`, with streaming:
@@ -261,7 +234,7 @@ Read the licenses of the models before you use them: that of LTX-2.3 has conditi
 
 ## Not done yet
 
-Ulmium is at version 0.1 and changes quickly. These are missing:
+Ulmium is young and changes quickly. These are missing:
 
 - GGUF files. For those, use llama.cpp.
 - Prompts with images or sound
@@ -286,7 +259,11 @@ ulmium bench mlx-community/Qwen3-0.6B-4bit      # speed at batch 1, 8 and 16
 `csrc/` holds the kernels and the Objective-C++ core. `python/ulmium/` holds the scheduler, the
 block pool, the tokenizer and the server. Run the install again after changing anything in
 `csrc/`. The Metal tests compare logits with a plain NumPy version of the model.
-`python docs/charts.py` draws the charts again.
+`python docs/charts.py` draws the charts again, and `python docs/recording.py` records the
+terminal.
+
+To install the newest code from GitHub without a clone, run
+`pip install git+https://github.com/Ulmium/ulmium`.
 
 The name stands for Unified-memory Language Model Inference Using Metal.
 

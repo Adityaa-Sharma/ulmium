@@ -16,7 +16,32 @@ engine's turn. Ulmium's text numbers were measured last. The mlx-lm, llama.cpp a
 and Ulmium's embedding numbers (commit `9f6179e`) come from earlier sessions with the same
 settings and rests. **Bold** marks the best in a row.
 
+## Where Ulmium is not ahead
+
+- With images of 512 x 512, Z-Image-Turbo is only 8% faster than with MLX.
+- With a single request to Qwen3-4B, generation is a tie with mlx-lm and vLLM, and with a single
+  request to Qwen3.8-27B it is a tie with mlx-lm. All of them mostly wait for memory.
+- Qwen3.6-35B-A3B and Qwen3.8-27B take 21 to 24 GB of memory in Ulmium, which is close to the limit
+  of a Mac with 32 GB.
+- With a draft model, Ulmium is about 10% faster than mlx-lm at its best setting over all our
+  prompts, but slower for maths and, with Qwen3-32B, for changing given code.
+- With a trained guesser for Qwen3.8-27B, Ulmium is only about 3% faster than mlx-dspark over all
+  our prompts. Maths and changing given code are level, and lists and summaries 1 to 3% slower.
+- With several requests to gpt-oss-20b, mlx-lm reads prompts 17 to 20% faster. Ulmium still finishes
+  first, as it generates about twice as fast.
+- With a single request to Gemma 3 12B, mlx-lm needs less memory: 8.1 GB against 9.2.
+
 ## Text generation
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="charts/total-4b-dark.svg">
+  <img alt="Seconds to finish 1, 8 and 16 requests with Qwen3-4B. Ulmium: 2.39, 5.33, 8.65. mlx-lm: 2.56, 7.13, 12.38. llama.cpp: 3.05, 9.16, 17.69." src="charts/total-4b-light.svg">
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="charts/generation-4b-dark.svg">
+  <img alt="Tokens per second with 1, 8 and 16 requests to Qwen3-4B. Ulmium: 63.2, 455, 803. mlx-lm: 62.7, 385, 635. llama.cpp: 55.9, 321, 392." src="charts/generation-4b-light.svg">
+</picture>
 
 Qwen3 with 4-bit weights and 128 generated tokens per request. "Batch" is the number of
 requests running together, each with its own random prompt. Prefill and decode are tokens
@@ -46,6 +71,11 @@ Ulmium is ahead in every row. At batch 1 with the 4B model the decode speeds are
 a table of its own below.
 
 ## vLLM
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="charts/first-token-4b-dark.svg">
+  <img alt="Average seconds to the first token with 1, 8 and 16 requests to Qwen3-4B. Ulmium: 0.28, 1.39, 2.61. vLLM: 0.48, 3.20, 6.00." src="charts/first-token-4b-light.svg">
+</picture>
 
 `ulmium serve` against `vllm serve` with the vllm-metal plugin, both driven by vLLM's own
 client over HTTP. The model files and the 128 generated tokens per request are the same as
@@ -83,6 +113,11 @@ above. Each cell lists **Ulmium / vLLM**.
   server. The table above has rests, so don't compare the two tables with each other.
 
 ## Larger models
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="charts/larger-models-dark.svg">
+  <img alt="Seconds to finish 16 requests of 1,024 prompt tokens. Qwen3-30B-A3B: Ulmium 12.0, mlx-lm 19.9, llama.cpp 22.7. Qwen3.6-35B-A3B: 13.2, 17.7, 24.1. Gemma 4 26B-A4B: 14.0, 20.6, 25.4. Qwen3.8-27B: 47.3, 69.2, 99.4." src="charts/larger-models-light.svg">
+</picture>
 
 Total seconds for the whole batch, lower is better, with 4-bit weights and 128 generated tokens
 per request. Measured on 26 December 2026, with the chip rested before each run. Ulmium's numbers
@@ -377,6 +412,11 @@ mlx-dspark, both with the guesser. Without it, all texts run at about the same s
   mlx-lm 0.32.2.
 
 ## Images and videos
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="charts/images-and-videos-dark.svg">
+  <img alt="Seconds to make an image of 1024 x 1024 or 4 seconds of video with sound. FLUX.2 klein 4B: Ulmium 6.6, MLX 10.7. Z-Image-Turbo: 22.5, 29.4. LTX-2.3: 51.1, 83.4." src="charts/images-and-videos-light.svg">
+</picture>
 
 Seconds for one image or video, lower is better, measured on 27 December 2026 with Ulmium at
 commit `fe62b9b`. The MLX programs are mflux 0.25.0 for images and ltx-2-mlx 0.19.1 (`09df30a`) for
