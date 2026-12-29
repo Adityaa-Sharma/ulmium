@@ -160,6 +160,22 @@ curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/jso
 - Schemas with parts that [llguidance](https://github.com/guidance-ai/llguidance) does not know,
   such as `not` and `uniqueItems`, are refused with an error.
 
+### Tool calls
+
+The server takes `tools` in `/v1/chat/completions` and returns `tool_calls`, as OpenAI clients
+expect, also while streaming. A call is sent once it is complete.
+
+This works with the Qwen models, Gemma 4, gpt-oss, and Llama 3 and Mistral models whose chat
+template knows tools. The template of Gemma 3 does not, so a request with tools gets an error there.
+
+- `tool_choice` can be `auto`, `none`, `required` or the name of one function.
+- With `"strict": true` in a function, its arguments always follow its schema. With `required` or a
+  name, they do that anyway, if the schema has no parts that Ulmium does not support.
+- `parallel_tool_calls: false` allows one call per answer. gpt-oss makes only one anyway.
+- With `tools` or `response_format`, thinking is returned in `reasoning_content`.
+- In Llama 3, nothing marks where a call begins. So `strict` and `parallel_tool_calls: false` only
+  work there if `tool_choice` asks for a call. Without that, `strict` gets an error.
+
 ### Embeddings
 
 Embedding models that use the last token of a text, such as Qwen3-Embedding, work
@@ -270,7 +286,6 @@ Ulmium is young and changes quickly. These are missing:
 - Prompts with images or sound
 - Changing images, starting videos from an image, and LoRAs
 - Images and videos through the server
-- Tool call parsing
 - Reranking models, and embedding models that average their tokens
 - The smallest Gemma 4 models (E2B and E4B)
 

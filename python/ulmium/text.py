@@ -10,6 +10,8 @@ from jinja2.ext import Extension, loopcontrols
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
+from .tools import CLOSE, OPEN, QUOTE, with_objects
+
 
 def _raise(message):
     raise ValueError(message)
@@ -35,6 +37,10 @@ CHANNELS = ("<|start|>", "<|channel|>", "<|message|>", "<|end|>")
 
 # Gemma 4 writes "<|channel>thought\n...<channel|>", which gets the marks of other models too.
 THOUGHT = ("<|channel>", "<channel|>", "thought\n")
+
+# Special tokens in and around tool calls, which only those who look for calls want to see.
+CALL_MARKS = ("<|tool_call>", "<tool_call|>", QUOTE, "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]")
+CALL_MARKS += ("<|python_tag|>", "<|constrain|>")
 
 
 class Text:
@@ -74,6 +80,9 @@ class Text:
         if (path / "chat_template.jinja").exists():
             template = (path / "chat_template.jinja").read_text()
         self.template = None
+        self.calls = self._call_format(template or "")  # how it writes tool calls, if it can
+        found = {self.tokenizer.token_to_id(mark): mark for mark in CALL_MARKS}
+        self.call_marks = {i: mark for i, mark in found.items() if i is not None}
         if template:
             env = ImmutableSandboxedEnvironment(
                 trim_blocks=True, lstrip_blocks=True, extensions=[loopcontrols, Generation]
@@ -84,6 +93,22 @@ class Text:
             env.globals["raise_exception"] = _raise
             env.globals["strftime_now"] = lambda f: datetime.now().strftime(f)
             self.template = env.from_string(template)
+
+    def _call_format(self, template: str) -> str | None:
+        if "tools" not in template:
+            return None
+        if self.channels:
+            return "gpt-oss"
+        for sign, kind in [
+            ("<|tool_call>", "gemma"),
+            ("<function=", "xml"),
+            ("<tool_call>", "json"),
+            ("[TOOL_CALLS]", "mistral"),
+            ("ipython", "llama"),
+        ]:
+            if sign in template:
+                return kind
+        return None
 
     @staticmethod
     def _read(path: Path) -> dict:
@@ -100,6 +125,7 @@ class Text:
             raise ValueError("this model has no chat template")
         if self.channels or self.thought:
             messages = [self._without_thinking(m) for m in messages]
+        messages = [with_objects(m) for m in messages]
         try:
             text = self.template.render(
                 messages=messages, add_generation_prompt=True, **self.special, **kwargs
@@ -131,11 +157,16 @@ class Text:
 class Detokenizer:
     """Turns tokens into text as they arrive, holding back incomplete characters."""
 
-    def __init__(self, text: Text):
+    def __init__(self, text: Text, calls: bool = False):
+        """calls is whether to keep the marks of tool calls, see tools.py."""
         self._decode = text.tokenizer.decode
-        self._marks = text.marks
+        self._marks = text.marks | text.call_marks if calls else text.marks
         self._channels = text.channels
-        self._header: list[int] | None = None  # what a message is, while that is being read
+        self._calls = calls
+        # What a message is, while that is being read. The prompt has the start of the first one.
+        self._header: list[int] | None = [] if calls and self._channels else None
+        self._to = ""  # whom it is for, which stands before or after its channel
+        self._calling = False
         self._thinking = False
         self._thought = text.thought
         self._skip: list[int] = []  # tokens that say that this is thinking, not part of it
@@ -167,10 +198,18 @@ class Detokenizer:
         """Follows the parts of a message of gpt-oss, and returns the mark to show."""
         start, channel, message, _ = self._channels
         if token in (start, channel):
+            self._to = self._decode(self._header or []) if token == channel else ""
+            self._header = []
+        elif self._header is not None and self._marks.get(token) == "<|constrain|>":
+            self._to += f" {self._decode(self._header)}"  # the format of a call follows
             self._header = []
         elif token == message:
-            kind = self._decode(self._header or []).split()
-            self._header = None
+            header = self._decode(self._header or [])
+            kind, self._header = header.split(), None
+            name = re.search(r"to=functions\.([^\s<]+)", f"{self._to} {header}")
+            if self._calls and name:
+                self._calling = True
+                return f"{OPEN}{name[1]}\n"
             if kind[:1] == ["analysis"]:
                 self._thinking = True
                 return "<think>"
@@ -179,6 +218,9 @@ class Detokenizer:
         elif self._thinking:  # and this is the end
             self._thinking = False
             return "</think>\n\n"
+        elif self._calling:
+            self._calling = False
+            return CLOSE
         return ""
 
     def _new_text(self, final: bool) -> str:
