@@ -84,7 +84,7 @@ def _several(text: str, between: str) -> list[dict]:
     return calls
 
 
-def _types(schema) -> set[str]:
+def schema_types(schema) -> set[str]:
     """The types that a value may have, as far as that is easy to see."""
     if not isinstance(schema, dict):
         return set()
@@ -92,7 +92,7 @@ def _types(schema) -> set[str]:
     found = {kind} if isinstance(kind, str) else set(kind)
     for name in ("anyOf", "oneOf"):
         for part in schema.get(name) or []:
-            found |= _types(part)
+            found |= schema_types(part)
     if not found and all(isinstance(v, str) for v in schema.get("enum", [0])):
         found = {"string"}
     return found
@@ -100,7 +100,7 @@ def _types(schema) -> set[str]:
 
 def _value(text: str, schema):
     """Reads a parameter in the format of Qwen3.5, which writes strings without quotes."""
-    types = _types(schema)
+    types = schema_types(schema)
     if types == {"string"}:
         return text
     try:

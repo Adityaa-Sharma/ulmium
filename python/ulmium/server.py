@@ -7,6 +7,7 @@ import queue
 import threading
 import time
 import uuid
+from dataclasses import dataclass, field
 
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, StreamingResponse
@@ -142,21 +143,43 @@ def parse_format(body: dict) -> dict | None:
     return outer["schema"]
 
 
-def parse_tools(body: dict, text) -> list[dict]:
-    """Returns the tools that the model may call."""
-    if not body.get("tools"):
-        return []
-    tools = check_tools(body["tools"])
+@dataclass
+class Tools:
+    """What a request says about tools."""
+
+    shown: list[dict] = field(default_factory=list)  # those that the model knows of
+    allowed: list[dict] = field(default_factory=list)  # and may call
+    must: bool = False  # call one
+    many: bool = True  # calls in one answer
+
+    @property
+    def strict(self) -> bool:
+        """Whether something about the calls has to be enforced."""
+        return self.must or not self.many or any(t["function"].get("strict") for t in self.allowed)
+
+
+def parse_tools(body: dict, text) -> Tools:
     choice = body.get("tool_choice") or "auto"
+    if not body.get("tools"):
+        if choice not in ("auto", "none"):
+            raise ValueError("tool_choice needs tools")
+        return Tools()
+    tools = check_tools(body["tools"])
     if choice == "none":
-        return []
-    if choice != "auto":
-        raise ValueError("tool_choice must be auto or none, others are not supported yet")
+        return Tools()
     if not text.calls:
         raise ValueError("this model cannot call tools")
-    if parse_format(body):
-        raise ValueError("response_format and tools do not work together yet")
-    return tools
+    many = body.get("parallel_tool_calls") is not False
+    if text.calls == "llama" and choice == "auto":  # nothing marks where its calls begin
+        many = True
+    if choice in ("auto", "required"):
+        return Tools(tools, tools, choice == "required", many)
+    function = choice.get("function") if isinstance(choice, dict) else None
+    name = function.get("name") if isinstance(function, dict) else None
+    allowed = [t for t in tools if t["function"]["name"] == name]
+    if not allowed:
+        raise ValueError("tool_choice must be auto, none, required or name one of the tools")
+    return Tools(tools, allowed[:1], True, False)
 
 
 def parse_input(value, encode, vocab: int) -> list[list[int]]:
@@ -225,11 +248,11 @@ def create_app(scheduler, text, name: str) -> Starlette:
                     raise ValueError("messages must be a non-empty list")
                 extra = body.get("chat_template_kwargs") or {}
                 tools = parse_tools(body, text)
-                if tools:
-                    extra = {**extra, "tools": tools}
+                if tools.shown:
+                    extra = {**extra, "tools": tools.shown}
                 prompt = text.encode_chat(messages, **extra)
             else:
-                tools = []
+                tools = Tools()
                 prompt = body.get("prompt")
                 if isinstance(prompt, str):
                     prompt = text.encode(prompt)
@@ -243,13 +266,15 @@ def create_app(scheduler, text, name: str) -> Starlette:
                 raise ValueError("stop must be a string or a list of strings")
             request = parse_request(body, prompt, text.stop_ids, 2**31 - 1 if chat else 16)
             schema, split = parse_format(body), None
-            if schema is not None:
+            if schema is not None or tools.strict:
                 # A large schema takes a while, and others should not wait for it.
-                request.guide = await asyncio.to_thread(guides.make, schema, prompt)
+                request.guide = await asyncio.to_thread(
+                    guides.make, schema, prompt, tools.allowed, tools.must, tools.many
+                )
                 request.stop_ids = text.stop_ids
-            if chat and (tools or schema is not None):
+            if chat and (tools.shown or schema is not None):
                 split = Thinking(bool(text.is_thinking(prompt)))
-            find = Calls(text.calls, tools) if tools else None
+            find = Calls(text.calls, tools.shown) if tools.shown else None
         except (ValueError, TypeError) as error:
             return _error(str(error), 400)
 

@@ -19,14 +19,20 @@ VOCAB = 1000  # with tokens at the end that stand for nothing, as many models ha
 SPECIAL = {
     "plain": ["<eos>"],
     "qwen": ["<eos>", "<think>", "</think>", "<tool_call>", "</tool_call>"],
-    "gemma": ["<eos>", "<|channel>", "<channel|>"],
-    "gpt-oss": ["<eos>", "<|start|>", "<|channel|>", "<|message|>", "<|end|>", "<|return|>"],
+    "gemma": ["<eos>", "<|channel>", "<channel|>", "<|tool_call>", "<tool_call|>", '<|"|>'],
+    "mistral": ["<eos>", "[TOOL_CALLS]"],
+    "mistral-args": ["<eos>", "[TOOL_CALLS]", "[ARGS]"],
+    "gpt-oss": ["<eos>", "<|start|>", "<|channel|>", "<|message|>", "<|end|>", "<|return|>"]
+    + ["<|constrain|>", "<|call|>"],
 }
 WORDS = [
     "thought",
     "assistant",
     "analysis",
     "final",
+    "comment",
+    "\n</parameter>\n",
+    "ary",
     "name",
     "true",
     '{"',
@@ -90,6 +96,10 @@ def texts(tmp_path_factory):
             "model": {"type": "BPE", "vocab": vocab, "merges": merges},
         }
         (path / "tokenizer.json").write_text(json.dumps(tokenizer))
+        # gpt-oss ends its calls with a token of its own.
+        ends = ["<|return|>", "<|call|>"] if kind == "gpt-oss" else ["<eos>"]
+        ends = [len(vocab) + SPECIAL[kind].index(mark) for mark in ends]
+        (path / "generation_config.json").write_text(json.dumps({"eos_token_id": ends}))
         eos = "<|return|>" if kind == "gpt-oss" else "<eos>"
         template = "{{ messages[-1].content }}{{ tail or '' }}"
         config = {"eos_token": eos, "chat_template": template}

@@ -4,14 +4,17 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
+import jsonschema
+import numpy as np
 import pytest
 from starlette.testclient import TestClient
 
-from test_guide import texts  # noqa: F401 - a fixture
+from test_guide import Babbler, texts  # noqa: F401 - texts is a fixture
 from test_scheduler import FakeModel
-from ulmium.scheduler import Scheduler
+from ulmium.guide import GuideError, Guides
+from ulmium.scheduler import Request, Scheduler
 from ulmium.server import create_app
-from ulmium.text import Detokenizer, Text
+from ulmium.text import Detokenizer, Text, Thinking
 from ulmium.tools import Calls, check_tools, with_objects
 
 TOOL = {
@@ -178,6 +181,195 @@ def test_wrong_tools(tools):
         check_tools(tools)
 
 
+STRICT = {
+    "type": "object",
+    "properties": {
+        "city": {"type": "string"},
+        "days": {"type": "integer", "minimum": 0, "maximum": 99},
+        "kind": {"enum": ["a b", "c"]},
+        "exact": {"type": "boolean"},
+        "spots": {"type": "array", "items": {"$ref": "#/$defs/spot"}, "maxItems": 2},
+    },
+    "required": ["city", "days", "kind"],
+    "additionalProperties": False,
+    "$defs": {
+        "spot": {
+            "type": "object",
+            "properties": {"x": {"type": ["integer", "null"], "maximum": 9, "minimum": 0}},
+            "required": ["x"],
+            "additionalProperties": False,
+        }
+    },
+}
+TOOLS = [
+    {"type": "function", "function": {"name": "plan", "strict": True, "parameters": STRICT}},
+    {"type": "function", "function": {"name": "now"}},
+]
+FORM = {
+    "type": "object",
+    "properties": {"ok": {"type": "boolean"}},
+    "required": ["ok"],
+    "additionalProperties": False,
+}
+KINDS = [("json", "qwen"), ("xml", "qwen"), ("gemma", "gemma"), ("gpt-oss", "gpt-oss")]
+KINDS += [("mistral", "mistral"), ("mistral", "mistral-args"), ("llama", "plain")]
+
+
+def babble(text, prompts=12, liked='"}],:0truefalsn{ ', **more):
+    """What a model with random logits does when it is held to calls. Returns the thinking, the
+    text and the calls of the answers that ended."""
+    guides = Guides(text, 1000)
+    likes = text.encode(liked + "\n</parameter>\n") + [
+        *(text.thinking_marks or ()),
+        *text.call_marks,
+    ]
+    likes += [i for i in text.marks if i not in likes] + (text.channels or []) + [*text.stop_ids]
+    model = Babbler(likes)
+    requests = [Request([i, i], 300, stop_ids=text.stop_ids) for i in range(prompts)]
+    for r in requests:
+        r.guide = guides.make(prompt=r.prompt, **{"schema": None, "tools": TOOLS, **more})
+        r.temperature = 1.0
+        r.seed = r.prompt[0]
+    scheduler = Scheduler(model)
+    for r in requests:
+        scheduler.add(r)
+    while scheduler.busy:
+        scheduler.step()
+    answers = []
+    for r in requests:
+        assert r.finish_reason in ("stop", "length"), r.error
+        if r.finish_reason == "stop":
+            thinking, answer = Thinking().add(Detokenizer(text, True).add(r.output, True))
+            answers.append((thinking, *Calls(text.calls, TOOLS).add(answer, True)))
+    return answers
+
+
+def check_call(call):
+    name, arguments = call["function"]["name"], json.loads(call["function"]["arguments"])
+    assert name in ("plan", "now")
+    if name == "plan":
+        jsonschema.validate(arguments, STRICT)
+
+
+@pytest.mark.parametrize("many", [False, True])
+@pytest.mark.parametrize("kind, tokens", KINDS)
+def test_required_calls(texts, monkeypatch, kind, tokens, many):  # noqa: F811
+    text = texts(tokens)
+    monkeypatch.setattr(text, "calls", kind)
+    answers = babble(text, 30, must=True, many=many)
+    assert len(answers) >= 4
+    for _, rest, calls in answers:
+        assert calls and (many or len(calls) == 1)
+        assert many or not rest
+        for call in calls:
+            check_call(call)
+    names = {c["function"]["name"] for _, _, calls in answers for c in calls}
+    assert names == {"plan", "now"}
+
+
+@pytest.mark.parametrize("kind, tokens", KINDS)
+def test_calls_or_an_answer(texts, monkeypatch, kind, tokens):  # noqa: F811
+    text = texts(tokens)
+    monkeypatch.setattr(text, "calls", kind)
+    answers = babble(text, 30, schema=FORM)
+    assert len(answers) >= 8
+    ways = set()
+    for _, rest, calls in answers:
+        ways.add(bool(calls))
+        for call in calls:
+            check_call(call)
+        if not calls:
+            jsonschema.validate(json.loads(rest), FORM)
+    assert ways == {False, True}
+
+
+@pytest.mark.parametrize("kind, tokens", KINDS[:-1])
+def test_strict_calls_in_free_text(texts, monkeypatch, kind, tokens):  # noqa: F811
+    """Only the calls have to follow a grammar."""
+    text = texts(tokens)
+    monkeypatch.setattr(text, "calls", kind)
+    guide = Guides(text, 1000).make(None, [1, 2], TOOLS)
+    if kind == "gpt-oss":
+        words = "<|channel|>commentary to=functions.plan<|message|>"
+        wrong = "<|channel|>commentary to=functions.other"
+        free = "<|channel|>commentary<|message|>Hm {"
+        assert guide.count_allowed(text.encode(words)) == len(text.encode(words))
+        assert guide.count_allowed(text.encode(free)) == len(text.encode(free))
+        assert guide.count_allowed(text.encode(wrong)) < len(text.encode(wrong))
+        return
+    hello, stop = text.encode("Hm {]"), next(iter(text.stop_ids))
+    for token in hello:
+        assert guide.allows(token) and guide.allows(stop)
+        guide.take(token)
+    mark = text.tokenizer.token_to_id({"gemma": "<|tool_call>"}.get(kind, "<tool_call>"))
+    mark = text.tokenizer.token_to_id("[TOOL_CALLS]") if kind == "mistral" else mark
+    guide.take(mark)
+    assert not guide.allows(stop) and not guide.allows(text.encode("}")[0])
+    model = np.random.default_rng(0)
+    for _ in range(400):  # until a call is complete
+        if guide.state == "text":
+            break
+        guide.take(int(model.choice(np.flatnonzero(guide.mask()))))
+    assert guide.state in ("text", "call")
+
+
+def test_grammar_of_gemma(texts, monkeypatch):  # noqa: F811
+    """Its values are no JSON, so they need rules of their own."""
+    text = texts("gemma")
+    monkeypatch.setattr(text, "calls", "gemma")
+    q = '<|"|>'
+    schema = {
+        "type": "object",
+        "properties": {
+            "b": {"type": "string", "maxLength": 3, "description": "x"},
+            "A": {"type": "array", "items": {"type": "number"}, "minItems": 1, "maxItems": 2},
+            "c": {"anyOf": [{"type": "null"}, {"const": "x"}, {"enum": [1, True]}]},
+            "d": {"$ref": "#/$defs/tree"},
+            "e": {},
+        },
+        "required": ["b"],
+        "$defs": {
+            "tree": {"type": "object", "properties": {"next": {"$ref": "#/$defs/tree"}}},
+        },
+    }
+    tool = {"type": "function", "function": {"name": "f", "strict": True, "parameters": schema}}
+
+    def fits(arguments):
+        guide = Guides(text, 1000).make(None, [1], [tool], must=True, many=False)
+        tokens = text.encode(f"<|tool_call>call:f{{{arguments}}}<tool_call|>")
+        return guide.count_allowed(tokens) == len(tokens)
+
+    for right in (
+        f"b:{q}a{q}",
+        f"b:{q}{q}",
+        f"A:[1],b:{q}abc{q}",
+        f"A:[1,2.5],b:{q}a{q},c:{q}x{q}",
+        f"b:{q}a{q},c:true,d:{{next:{{next:{{}}}}}}",
+        f"b:{q}a{q},c:null,e:{{a:[1,{q}b{q},{{}}]}}",
+    ):
+        assert fits(right), right
+    for wrong in ("", f"b:{q}abcd{q}", "b:a", f"A:[],b:{q}a{q}", f"A:[1,2,3],b:{q}a{q}"):
+        assert not fits(wrong), wrong
+    for wrong in (f"b:{q}a{q},c:2", f"b:{q}a{q},", f"b:{q}a{q},x:1", f",b:{q}a{q}"):
+        assert not fits(wrong), wrong
+
+
+def test_schemas_that_tools_cannot_have(texts, monkeypatch):  # noqa: F811
+    """This matters only to strict functions."""
+    text = texts("qwen")
+    monkeypatch.setattr(text, "calls", "xml")
+    tool = json.loads(json.dumps(TOOLS[0]))
+    tool["function"]["parameters"]["properties"]["city"]["pattern"] = "a+"
+    with pytest.raises(GuideError, match="plan.*pattern"):
+        Guides(text, 1000).make(None, [1], [tool])
+    tool["function"]["strict"] = False
+    assert Guides(text, 1000).make(None, [1], [tool], must=True)
+    text = texts("plain")
+    monkeypatch.setattr(text, "calls", "llama")
+    with pytest.raises(GuideError, match="tool_choice"):
+        Guides(text, 1000).make(None, [1], TOOLS)
+
+
 class Scripted(FakeModel):
     """Says what it is told to, once the prompt ends."""
 
@@ -260,6 +452,25 @@ def test_server_without_calls(ask):
         choice = ask(ANSWER, **more).json()["choices"][0]
         assert choice["message"] == {"role": "assistant", "content": ANSWER}
     assert ask("a", tools=["x"]).status_code == 400
-    assert ask("a", tool_choice="required").status_code == 400
     assert ask("a", kind="none").status_code == 400
-    assert ask("a", response_format={"type": "json_object"}).status_code == 400
+    for choice in ("always", {"type": "function"}, {"function": {"name": "other"}}):
+        assert ask("a", tool_choice=choice).status_code == 400
+    assert ask("a", tools=[], tool_choice="required").status_code == 400
+
+
+def test_server_enforces_calls(ask):
+    """The model wants to say something else."""
+    named = {"type": "function", "function": {"name": "now"}}
+    for choice in ("required", named):
+        answer = ask("Hello there", TOOLS, tool_choice=choice, max_tokens=300)
+        choices = answer.json()["choices"][0]
+        if choice == named:
+            assert choices["finish_reason"] == "tool_calls"
+            [call] = choices["message"]["tool_calls"]
+            assert call["function"]["name"] == "now"
+    call = f"<tool_call>\n{XML.format('now', '')}\n</tool_call>"
+    message = ask(call * 2, TOOLS[1:]).json()["choices"][0]["message"]
+    assert len(message["tool_calls"]) == 2
+    more = {"parallel_tool_calls": False}
+    message = ask(call * 2, TOOLS[1:], **more).json()["choices"][0]["message"]
+    assert len(message["tool_calls"]) == 1

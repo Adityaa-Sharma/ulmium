@@ -40,7 +40,7 @@ THOUGHT = ("<|channel>", "<channel|>", "thought\n")
 
 # Special tokens in and around tool calls, which only those who look for calls want to see.
 CALL_MARKS = ("<|tool_call>", "<tool_call|>", QUOTE, "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]")
-CALL_MARKS += ("<|python_tag|>",)
+CALL_MARKS += ("<|python_tag|>", "<|constrain|>")
 
 
 class Text:
@@ -199,6 +199,9 @@ class Detokenizer:
         start, channel, message, _ = self._channels
         if token in (start, channel):
             self._to = self._decode(self._header or []) if token == channel else ""
+            self._header = []
+        elif self._header is not None and self._marks.get(token) == "<|constrain|>":
+            self._to += f" {self._decode(self._header)}"  # the format of a call follows
             self._header = []
         elif token == message:
             header = self._decode(self._header or [])
