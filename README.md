@@ -133,6 +133,33 @@ differently in these longer steps, so answers can differ. Most of ours were word
 A small model needs the same tokens as the large one, as those of the Qwen3 family have. Guessing
 pauses while several requests run. For Qwen3.6, Ulmium has no guesser yet.
 
+### Structured output
+
+With a JSON schema, an answer always has the shape you ask for, unless `max_tokens` cuts it off:
+
+```sh
+curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "messages": [{"role": "user", "content": "Who painted the Mona Lisa? Answer as JSON with name and year."}],
+  "response_format": {"type": "json_schema", "json_schema": {"name": "painter", "schema": {
+    "type": "object",
+    "properties": {"name": {"type": "string"}, "year": {"type": "integer"}},
+    "required": ["name", "year"],
+    "additionalProperties": false
+  }}}
+}'
+```
+
+`{"type": "json_object"}` asks for any JSON object. In Python, use
+`llm.generate(prompts, schema={...})`. This works with every language model and with draft models.
+
+- The shape is right, but the values can still be wrong.
+- Describe the format in the prompt too. The schema only blocks what does not fit, and the model does
+  not see it.
+- Models that think first still do. The server returns their thoughts in `reasoning_content`, so
+  that `content` is only the JSON.
+- Schemas with parts that [llguidance](https://github.com/guidance-ai/llguidance) does not know,
+  such as `not` and `uniqueItems`, are refused with an error.
+
 ### Embeddings
 
 Embedding models that use the last token of a text, such as Qwen3-Embedding, work
@@ -226,6 +253,9 @@ Read the licenses of the models before you use them: that of LTX-2.3 has conditi
   perplexity 0.1 to 0.2% worse. `--no-int8` turns it off.
 - **No waiting between steps.** The GPU passes each sampled token straight to the
   next step, which is already queued.
+- **Schemas without waiting.** The GPU samples freely, and the CPU checks each token against the
+  schema while the next step runs. Only when a token does not fit is that step repeated for this
+  request, with the best token that does.
 - **Mapped weights.** The GPU reads a safetensors file from mapped memory if its data
   starts at a multiple of 4 bytes. MLX does not align its files, so many have to be copied
   into memory instead.
@@ -240,7 +270,7 @@ Ulmium is young and changes quickly. These are missing:
 - Prompts with images or sound
 - Changing images, starting videos from an image, and LoRAs
 - Images and videos through the server
-- Structured output and tool call parsing
+- Tool call parsing
 - Reranking models, and embedding models that average their tokens
 - The smallest Gemma 4 models (E2B and E4B)
 

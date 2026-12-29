@@ -22,6 +22,7 @@ class FakeText:
         tokenizer.decoder = decoders.Fuse()
         self.tokenizer = tokenizer.compile()
         self.marks, self.channels = {}, None
+        self.thinking_marks, self.thought = None, []
 
     def encode(self, text):
         return [ord(c) for c in text]
@@ -159,7 +160,7 @@ def test_detokenizer_holds_back_partial_characters():
     pieces = {(1,): "\ufffd", (1, 2): "é", (1, 2, 3): "é!"}
 
     tokenizer = SimpleNamespace(decode=lambda ids: pieces.get(tuple(ids), ""))
-    d = Detokenizer(SimpleNamespace(tokenizer=tokenizer, marks={}, channels=None))
+    d = Detokenizer(SimpleNamespace(tokenizer=tokenizer, marks={}, channels=None, thought=[]))
     assert d.add([1]) == ""
     assert d.add([2]) == "é"
 
@@ -169,7 +170,7 @@ def test_marks_of_thinking_stay_in_the_text():
 
     words = {1: "Hm", 2: ".", 3: "Yes"}
     tokenizer = SimpleNamespace(decode=lambda ids: "".join(words[i] for i in ids))
-    text = SimpleNamespace(tokenizer=tokenizer, marks={9: "</think>"}, channels=None)
+    text = SimpleNamespace(tokenizer=tokenizer, marks={9: "</think>"}, channels=None, thought=[])
     d = Detokenizer(text)
     assert [d.add([1]), d.add([2, 9, 3]), d.add([2], True)] == ["Hm", ".</think>Yes", "."]
     assert Detokenizer(text).add([9, 9], True) == "</think></think>"
@@ -179,7 +180,7 @@ def test_channels_of_gpt_oss():
     """Its thinking comes out between the marks of other models, in pieces of any size."""
     words = ["analysis", "Hm", ".", "assistant", "final", "Yes", "commentary", " json", "{}"]
     tokenizer = SimpleNamespace(decode=lambda ids: "".join(words[i] for i in ids))
-    text = SimpleNamespace(tokenizer=tokenizer, marks={}, channels=[90, 91, 92, 93])
+    text = SimpleNamespace(tokenizer=tokenizer, marks={}, channels=[90, 91, 92, 93], thought=[])
     tokens = [91, 0, 92, 1, 2, 93, 90, 3, 91, 4, 92, 5, 2]
     for size in (1, 2, 5, 13):
         d = Detokenizer(text)

@@ -1491,6 +1491,48 @@ def test_scheduler_matches_single_step_runs(loaded):
     assert run(1) == run(2) == run(3)
 
 
+class Picky:
+    """Stands in for a guide. It refuses every third token, others each time."""
+
+    done = False
+
+    def __init__(self):
+        self.taken = 0
+
+    def allows(self, token):
+        return (token + self.taken) % 3 > 0
+
+    def mask(self):
+        return self.allows(np.arange(VOCAB))
+
+    def take(self, token):
+        assert self.allows(token)
+        self.taken += 1
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_refused_tokens_are_taken_back(loaded, temperature):
+    """What was already computed for them must leave no trace, next to a request without a guide."""
+    _, model = loaded
+    rng = np.random.default_rng(3)
+    prompts = [rng.integers(0, VOCAB, n).tolist() for n in (5, 60, 33)]
+
+    def run(in_flight):
+        scheduler = Scheduler(model, in_flight)
+        requests = [Request(p, 60, temperature=temperature, seed=7) for p in prompts]
+        for r in requests[:2]:
+            r.guide = Picky()
+        for r in requests:
+            scheduler.add(r)
+        while scheduler.busy:
+            scheduler.step()
+        return [r.output for r in requests]
+
+    want = run(1)
+    assert [len(w) for w in want] == [60] * 3
+    assert run(2) == want
+
+
 @pytest.mark.parametrize("temperature", [0.0, 1.0])
 def test_guesses_change_nothing(loaded, tmp_path, path, temperature):
     """The draft is the same model, so nearly all of its guesses are right. Those from the text

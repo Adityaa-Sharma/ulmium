@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- `response_format` in the server and `schema` in `LLM.generate` make answers follow a JSON schema.
+  With thinking models, this applies to the answer after the thinking.
+- What Gemma 4 thinks, if `enable_thinking` is on, now stands between `<think>` and `</think>` in
+  the text, as with other models.
+- llguidance is a new dependency.
+
 ## 0.2.0
 
 More models, and single answers of large Qwen models that are 2 to 3 times as fast with a second
