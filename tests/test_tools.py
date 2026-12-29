@@ -225,11 +225,12 @@ def babble(text, prompts=12, liked='"}],:0truefalsn{ ', **more):
     ]
     likes += [i for i in text.marks if i not in likes] + (text.channels or []) + [*text.stop_ids]
     model = Babbler(likes)
-    requests = [Request([i, i], 300, stop_ids=text.stop_ids) for i in range(prompts)]
+    requests = [
+        Request([i, i], 300, temperature=1.0, seed=i, stop_ids=text.stop_ids)
+        for i in range(prompts)
+    ]
     for r in requests:
         r.guide = guides.make(prompt=r.prompt, **{"schema": None, "tools": TOOLS, **more})
-        r.temperature = 1.0
-        r.seed = r.prompt[0]
     scheduler = Scheduler(model)
     for r in requests:
         scheduler.add(r)

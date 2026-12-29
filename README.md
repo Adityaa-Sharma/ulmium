@@ -6,7 +6,8 @@
 **A fast inference engine for Apple silicon, with its own Metal kernels.**
 
 Ulmium runs language models on your Mac and serves many requests at once, as vLLM and SGLang
-do on servers. It has an OpenAI-compatible server and a Python API, and it also makes images and
+do on servers. It has an OpenAI-compatible server with tool calls and
+[answers that follow a JSON schema](#structured-output), and a Python API. It also makes images and
 videos. Everything from the matrix kernels to the scheduler is written for Apple GPUs, without
 MLX, PyTorch or llama.cpp.
 
@@ -167,6 +168,7 @@ expect, also while streaming. A call is sent once it is complete.
 
 This works with the Qwen models, Gemma 4, gpt-oss, and Llama 3 and Mistral models whose chat
 template knows tools. The template of Gemma 3 does not, so a request with tools gets an error there.
+We have not tried tools with a real Mistral model yet, only the format of its calls.
 
 - `tool_choice` can be `auto`, `none`, `required` or the name of one function.
 - With `"strict": true` in a function, its arguments always follow its schema. With `required` or a

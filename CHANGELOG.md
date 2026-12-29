@@ -1,21 +1,10 @@
 # Changelog
 
-## Unreleased
-
-- `response_format` in the server and `schema` in `LLM.generate` make answers follow a JSON schema.
-  With thinking models, this applies to the answer after the thinking.
-- The server returns tool calls in the OpenAI format, for Qwen, Gemma 4, gpt-oss, Mistral and
-  Llama 3. `tool_choice`, `strict` and `parallel_tool_calls` are enforced. In Llama 3, the last
-  two need a `tool_choice` that asks for a call.
-- `tools` with a model whose chat template does not know them is now an error.
-- What Gemma 4 thinks, if `enable_thinking` is on, now stands between `<think>` and `</think>` in
-  the text, as with other models.
-- llguidance is a new dependency.
-
 ## 0.2.0
 
-More models, and single answers of large Qwen models that are 2 to 3 times as fast with a second
-model that guesses.
+More models, answers that follow a JSON schema, tool calls, and single answers of large Qwen models
+that are 2 to 3 times as fast with a second model that guesses.
+
 All speeds are from a Mac with an Apple M6 and 32 GB of memory.
 
 **New models**
@@ -24,6 +13,16 @@ All speeds are from a Mac with an Apple M6 and 32 GB of memory.
 - Qwen4-35B-A3B, text only. Its lookup tables of 11.5 GB stay on the SSD.
 - Qwen2 and Qwen2.5
 - Mistral 7B. Mistral Small 3 should work too, but was tested only with small random models.
+
+**Structured output and tool calls**
+
+- `response_format` in the server and `schema` in `LLM.generate` make answers follow a JSON schema.
+  With thinking models, this applies to the answer after the thinking.
+- The server returns tool calls in the OpenAI format, for Qwen, Gemma 4, gpt-oss, Mistral and
+  Llama 3. `tool_choice`, `strict` and `parallel_tool_calls` are enforced. In Llama 3, the last
+  two need a `tool_choice` that asks for a call. The Mistral format was tested without a real model.
+- `tools` with a model whose chat template does not know them is now an error.
+- llguidance is a new dependency.
 
 **Faster single answers**
 
@@ -41,8 +40,8 @@ All speeds are from a Mac with an Apple M6 and 32 GB of memory.
 
 - Plain answers of Qwen3.8-27B can differ from those of 0.1.0 where two words are nearly tied,
   because small steps now round in another way.
-- The thinking of Qwen4 and gpt-oss stands between `<think>` and `</think>` in the text, as with
-  earlier Qwen models.
+- The thinking of Qwen4, gpt-oss and Gemma 4 (with `enable_thinking` on) stands between `<think>`
+  and `</think>` in the text, as with earlier Qwen models.
 - docs/benchmarks.md has speeds of gpt-oss, Mistral, Qwen2.5, Llama and Qwen4, and of answers with
   guesses.
 
