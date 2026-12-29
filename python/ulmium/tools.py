@@ -64,16 +64,21 @@ def _call(name, arguments) -> dict:
 def _from_json(value) -> dict:
     if not isinstance(value, dict):
         raise NotACall("not an object")
+    if isinstance(value.get("function"), dict):  # Llama copies this from the tools it is given
+        value = value["function"]
     if "arguments" not in value and "parameters" not in value:
         raise NotACall("no arguments")
     return _call(value.get("name"), value.get("arguments", value.get("parameters")))
 
 
 def _several(text: str, between: str) -> list[dict]:
-    """JSON values one after the other."""
+    """JSON values one after the other.
+
+    The template of Qwen2.5 shows a call with two braces by mistake, which some models copy."""
     decoder, at, calls = json.JSONDecoder(), 0, []
-    while text[at:].strip(between):
-        at = len(text) - len(text[at:].lstrip(between))
+    while text[at:].strip(between + "}"):
+        at = len(text) - len(text[at:].lstrip(between if not calls else between + "}"))
+        at += text.startswith("{{", at)
         value, at = decoder.raw_decode(text, at)
         calls += [_from_json(v) for v in (value if isinstance(value, list) else [value])]
     return calls
