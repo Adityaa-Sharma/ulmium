@@ -117,16 +117,19 @@ class FakeModel:
             found = [self.kv[table[i // c.block_tokens], i % c.block_tokens] for i in range(p + 1)]
             assert -1 not in found
             assert not c.states or self.states[states[seq[row]][0]][: p + 1] == found
-            return next_token([int(t) for t in found])
+            return [int(t) for t in found]
 
-        out = [read(row) for row in rows]
-        self.kept[self.slot] = [read(row) for row in hidden_rows]
+        out = [self.sample(read(row), *how) for row, *how in zip(rows, temps, seeds)]
+        self.kept[self.slot] = [next_token(read(row)) for row in hidden_rows]
         self.steps.append(len(hidden_rows))
         self.sizes.append(len(tokens))
         self.previous = out
         self.flight.append((self.slot, out))
         self.slot += 1
         return self.slot - 1
+
+    def sample(self, tokens, temperature, seed):
+        return next_token(tokens)
 
     def wait(self, slot, n_out):
         expected_slot, out = self.flight.popleft()

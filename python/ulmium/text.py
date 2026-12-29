@@ -33,11 +33,15 @@ MARKS = ("<think>", "</think>", "<tool_call>", "</tool_call>")
 # <|message|>...". Its thinking is put between the marks of other models instead.
 CHANNELS = ("<|start|>", "<|channel|>", "<|message|>", "<|end|>")
 
+# Gemma 4 writes "<|channel>thought\n...<channel|>", which gets the marks of other models too.
+THOUGHT = ("<|channel>", "<channel|>", "thought\n")
+
 
 class Text:
     def __init__(self, path: str | Path):
         path = Path(path)
-        self.tokenizer = Tokenizer.from_file(str(path / "tokenizer.json")).compile()
+        self.file = str(path / "tokenizer.json")
+        self.tokenizer = Tokenizer.from_file(self.file).compile()
         cfg = self._read(path / "tokenizer_config.json")
         generation = self._read(path / "generation_config.json")
         eos = generation.get("eos_token_id") or self._read(path / "config.json").get("eos_token_id")
@@ -54,6 +58,15 @@ class Text:
         self.channels = [self.tokenizer.token_to_id(mark) for mark in CHANNELS]
         if None in self.channels:
             self.channels = None
+        # The tokens before and after what a model thinks, if it does.
+        self.thinking_marks, self.thought = None, []
+        first, last = (self.tokenizer.token_to_id(mark) for mark in THOUGHT[:2])
+        if None not in (first, last):
+            self.marks |= {first: "<think>", last: "</think>"}
+            self.thinking_marks = first, last
+            self.thought = self.tokenizer.encode(THOUGHT[2], add_special_tokens=False).ids
+        elif {"<think>", "</think>"} <= {*found.values()} - {found.get(None)}:
+            self.thinking_marks = tuple(self.tokenizer.token_to_id(mark) for mark in MARKS[:2])
 
         template = cfg.get("chat_template")
         if isinstance(template, list):
@@ -85,7 +98,7 @@ class Text:
     def encode_chat(self, messages: list[dict], **kwargs) -> list[int]:
         if self.template is None:
             raise ValueError("this model has no chat template")
-        if self.channels:
+        if self.channels or self.thought:
             messages = [self._without_thinking(m) for m in messages]
         try:
             text = self.template.render(
@@ -95,6 +108,16 @@ class Text:
             raise ValueError(f"the chat template rejected the messages: {error}") from error
         # The template already wrote the special tokens.
         return self.tokenizer.encode(text, add_special_tokens=False).ids
+
+    def is_thinking(self, prompt: list[int]) -> bool | None:
+        """Whether a prompt ends in the thinking of the model, or after it. None if it has not
+        begun to think."""
+        for token in reversed(prompt[-8:]):
+            if self.thinking_marks and token in self.thinking_marks:
+                return token == self.thinking_marks[0]
+            if self.tokenizer.decode([token]).strip():
+                break
+        return None
 
     @staticmethod
     def _without_thinking(message: dict) -> dict:
@@ -114,6 +137,8 @@ class Detokenizer:
         self._channels = text.channels
         self._header: list[int] | None = None  # what a message is, while that is being read
         self._thinking = False
+        self._thought = text.thought
+        self._skip: list[int] = []  # tokens that say that this is thinking, not part of it
         self._clear()
 
     def _clear(self):
@@ -130,7 +155,11 @@ class Detokenizer:
             elif token in self._marks:
                 out += self._new_text(True) + self._marks[token]
                 self._clear()
+                self._skip = list(self._thought) if self._marks[token] == "<think>" else []
+            elif self._skip and token == self._skip[0]:
+                self._skip.pop(0)
             else:
+                self._skip = []
                 self._ids.append(token)
         return out + self._new_text(final)
 
@@ -186,3 +215,43 @@ class StopStrings:
                         break
         self._held = text[len(text) - hold :]
         return text[: len(text) - hold]
+
+
+class Thinking:
+    """Separates what a model thinks from its answer, in text as it arrives.
+
+    The marks around the thinking must arrive whole, as Detokenizer returns them.
+    """
+
+    def __init__(self, begun: bool = False):
+        """begun is whether the prompt ends in the thinking."""
+        self._state = "thinking" if begun else "before"
+        self._started = False  # the thinking, with more than space
+        self._held = ""
+
+    def add(self, piece: str) -> tuple[str, str]:
+        """Returns the new parts of the thinking and of the answer, without space around them."""
+        thinking = ""
+        text, self._held = self._held + piece, ""
+        while text:
+            if self._state == "answer":
+                return thinking, text
+            if self._state == "before":
+                text = text.lstrip()
+                if text.startswith("<think>"):
+                    text = text.removeprefix("<think>")
+                    self._state, self._started = "thinking", False
+                elif text:
+                    self._state = "answer"
+                continue
+            part, mark, text = text.partition("</think>")
+            if not self._started:
+                part = part.lstrip()
+            shown = part.rstrip()
+            thinking += shown
+            self._started |= bool(shown)
+            if mark:
+                self._state = "before"
+            else:
+                self._held = part[len(shown) :]  # shown only if something follows it
+        return thinking, ""

@@ -5,6 +5,13 @@ of the token budget with prompt tokens. Steps are submitted before the previous
 one has finished: the GPU feeds sampled tokens to the next step by itself, so it
 does not idle while Python catches up.
 
+A request with a guide may only get tokens that go on with its schema, which is checked when
+a step has finished. Most samples are allowed. For the others, the best token that is allowed
+takes their place, and the next step of that request, which began with the wrong one, is
+taken back. A sample is the best of all tokens, with some noise added at higher temperatures.
+So where it is allowed, it is also the best of those that are, and nothing is lost by looking
+only afterwards.
+
 Models with linear attention also have a state per request, which only knows the position
 that it has reached. To start from what an earlier request has computed takes a copy of its
 state from there. So copies are kept at the end of each prompt, for the next turn of a chat,
@@ -20,6 +27,8 @@ import numpy as np
 
 from .blocks import BlockPool
 from .engine import FEW, EngineError
+from .guess import noise
+from .guide import Guide, GuideError
 
 STATE_GAP = 4  # keep a state if that can save a later request this many blocks of tokens
 
@@ -34,10 +43,12 @@ class Request:
     seed: int | None = None
     stop_ids: frozenset[int] = frozenset()
     embed: int = 0  # make a vector with this many dimensions instead of text
+    guide: Guide | None = None  # makes the answer follow a schema
 
     output: list[int] = field(default_factory=list, init=False)
     vector: np.ndarray | None = field(default=None, init=False)
     finish_reason: str | None = field(default=None, init=False)
+    error: str = field(default="", init=False)  # why the finish reason is "error"
     cached_tokens: int = field(default=0, init=False)
 
     # Scheduler state.
@@ -72,6 +83,8 @@ class Request:
 
 def sample_cpu(logits: np.ndarray, request: Request) -> int:
     logits = logits / request.temperature
+    if request.guide:
+        logits = np.where(request.guide.mask(), logits, -np.inf)
     k = request.top_k if 0 < request.top_k < len(logits) else len(logits)
     if k < len(logits):
         index = np.argpartition(logits, -k)[-k:]
@@ -86,10 +99,20 @@ def sample_cpu(logits: np.ndarray, request: Request) -> int:
     return int(request.numpy_rng.choice(index, p=p))
 
 
+def sample_allowed(logits: np.ndarray, request: Request, seed: int) -> int:
+    """What the GPU would have sampled if there were only the tokens that the guide allows."""
+    allowed = np.flatnonzero(request.guide.mask())
+    scores = logits[allowed]
+    if request.temperature > 0:
+        scores = scores / request.temperature + noise(seed, allowed)
+    return int(allowed[scores.argmax()])
+
+
 @dataclass
 class Step:
     slot: int
-    outputs: list[Request]
+    outputs: list[Request | None]  # None for a sample that no longer counts
+    seeds: list[int]
     embeds: list[Request]
     tokens: int
 
@@ -234,6 +257,8 @@ class Scheduler:
             return len(r.tokens) - r.pos
         # The next token is still on the GPU. Only the step right after the one
         # that sampled it can read it there.
+        if r.guide and r.pending > 1:  # a wrong token should not cost more than one step
+            return 0
         return int(r.pending > 0 and not r.on_cpu and r.source[0] == self.step_id - 1)
 
     def _blocks_for(self, tokens: int) -> int:
@@ -426,7 +451,7 @@ class Scheduler:
         slot = self.model.submit(
             tokens, pos, seq, tables, rows, temperatures, seeds, hidden_rows, states
         )
-        self.steps.append(Step(slot, outputs, embeds, total))
+        self.steps.append(Step(slot, outputs, seeds, embeds, total))
         self.step_id += 1
         for (r, _), (_, _, keep_at, kept) in zip(batch, states):
             self._publish(r, keep_at, kept)
@@ -456,6 +481,8 @@ class Scheduler:
         if ahead and not self._reserve(r, ahead, []):
             return []
         guesses = self.guesser.guess(r, r.next_seeds(most + 1), most)
+        if r.guide:
+            guesses = guesses[: r.guide.count_allowed(guesses)]
         n = len(guesses) + 1
         if not self._reserve(r, n, []):
             return []
@@ -475,13 +502,18 @@ class Scheduler:
         new, reason = [], None
         for row, token in enumerate(sampled):
             r.pos += 1
-            r.seeds.popleft()
-            if r.on_cpu:
-                token = sample_cpu(self.model.logits(slot, row), r)
+            try:
+                token, complete = self._choose(r, slot, row, token, r.seeds.popleft())
+            except GuideError as error:
+                r.error, reason = str(error), "error"
+                break
             if token in r.stop_ids:
                 reason = "stop"
                 break
             new.append(token)
+            if complete:
+                reason = "stop"
+                break
             if len(r.output) + len(new) >= r.max_tokens:
                 reason = "length"
                 break
@@ -498,26 +530,62 @@ class Scheduler:
 
     # ------------------------------------------------------------ collecting
 
+    def _choose(self, r: Request, slot: int, row: int, token: int, seed: int) -> tuple[int, bool]:
+        """Returns the next token of a request, and whether that completes its answer.
+
+        token is what the GPU sampled in this row of a finished step."""
+        if r.on_cpu:
+            token = sample_cpu(self.model.logits(slot, row), r)
+        elif r.guide and not r.guide.allows(token):
+            token = sample_allowed(self.model.logits(slot, row), r, seed)
+        if not r.guide or token in r.stop_ids:
+            return token, False
+        r.guide.take(token)
+        return token, r.guide.done
+
+    def _take_back(self, r: Request):
+        """Forgets the step in flight that began with a token that is not allowed."""
+        for step in self.steps:
+            for row, other in enumerate(step.outputs):
+                if other is r:
+                    step.outputs[row] = None
+                    r.seeds.appendleft(step.seeds[row])
+                    r.pending -= 1
+        if r in self.running:
+            r.pos = len(r.tokens)
+
     def _collect(self) -> list[tuple[Request, list[int]]]:
         step = self.steps.popleft()
         sampled, seconds = self.model.wait(step.slot, len(step.outputs))
         self.gpu_seconds += seconds
         changed = []
         for row, (r, token) in enumerate(zip(step.outputs, sampled)):
+            if r is None:
+                continue
             r.pending -= 1
             if r.finish_reason:  # submitted before the end was known
                 continue
-            if r.on_cpu:
-                token = sample_cpu(self.model.logits(step.slot, row), r)
+            sampled_token = token
+            try:
+                token, complete = self._choose(r, step.slot, row, token, step.seeds[row])
+            except GuideError as error:
+                r.error = str(error)
+                self._finish(r, "error")
+                changed.append((r, []))
+                continue
             if token in r.stop_ids:
                 self._finish(r, "stop")
                 changed.append((r, []))
                 continue
+            if token != sampled_token and r.pending:
+                self._take_back(r)
             r.tokens.append(token)
             r.output.append(token)
             if r in self.running:
                 self._publish(r)
-            if len(r.output) >= r.max_tokens:
+            if complete:
+                self._finish(r, "stop")
+            elif len(r.output) >= r.max_tokens:
                 self._finish(r, "length")
             changed.append((r, [token]))
         if step.embeds:

@@ -22,6 +22,7 @@ classifiers = [
 dependencies = [
   "numpy",
   "tokenizers>=1.0",
+  "llguidance>=1.11",
   "jinja2",
   "huggingface_hub",
   "starlette",
@@ -29,7 +30,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "httpx", "ruff"]
+dev = ["pytest", "httpx", "ruff", "jsonschema"]
 
 [project.urls]
 Repository = "https://github.com/Ulmium/ulmium"

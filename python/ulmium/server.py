@@ -12,8 +12,9 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
+from .guide import JSON, Guides
 from .scheduler import Request
-from .text import Detokenizer, StopStrings
+from .text import Detokenizer, StopStrings, Thinking
 
 
 class Worker:
@@ -45,7 +46,8 @@ class Worker:
                         except ValueError as error:
                             self._send(request, error)
                 for request, tokens in self.scheduler.step():
-                    self._send(request, tokens)
+                    failed = request.finish_reason == "error"
+                    self._send(request, RuntimeError(request.error) if failed else tokens)
         except Exception as error:  # noqa: BLE001 - the GPU state is unknown, so stop serving
             self.error = str(error)
             for request in list(self.sinks):
@@ -121,6 +123,24 @@ def parse_request(body: dict, prompt: list[int], stop_ids, default_max: int) -> 
     )
 
 
+def parse_format(body: dict) -> dict | None:
+    """Returns the JSON schema that the answer must follow, if there is one."""
+    form = body.get("response_format")
+    if form is None:
+        return None
+    kind = form.get("type") if isinstance(form, dict) else None
+    if kind == "text":
+        return None
+    if kind == "json_object":
+        return JSON
+    if kind != "json_schema":
+        raise ValueError("the type of response_format must be text, json_object or json_schema")
+    outer = form.get("json_schema")
+    if not isinstance(outer, dict) or not isinstance(outer.get("schema"), dict):
+        raise ValueError("response_format needs a JSON schema in json_schema.schema")
+    return outer["schema"]
+
+
 def parse_input(value, encode, vocab: int) -> list[list[int]]:
     """Reads one text or token list, or a list of them."""
 
@@ -147,19 +167,23 @@ def _error(message: str, status: int):
 
 def create_app(scheduler, text, name: str) -> Starlette:
     worker = Worker(scheduler)
+    guides = Guides(text, scheduler.model.config.vocab)
     started = int(time.time())
 
-    async def pieces(request: Request, stops: list[str]):
-        """Yields (text, finish reason)."""
+    async def pieces(request: Request, stops: list[str], split: Thinking | None):
+        """Yields (text, thinking, finish reason). Without split, thinking is part of the text."""
         detokenizer, stop = Detokenizer(text), StopStrings(stops)
         tokens = worker.stream(request)
         try:
             async for new, reason in tokens:
-                piece = stop.add(detokenizer.add(new, bool(reason)), bool(reason))
+                piece, thinking = detokenizer.add(new, bool(reason)), ""
+                if split:
+                    thinking, piece = split.add(piece)
+                piece = stop.add(piece, bool(reason))
                 if stop.hit:
                     reason = "stop"
-                if piece or reason:
-                    yield piece, reason
+                if piece or thinking or reason:
+                    yield piece, thinking, reason
                 if stop.hit:
                     return
         finally:
@@ -191,6 +215,12 @@ def create_app(scheduler, text, name: str) -> Starlette:
             if not isinstance(stops, list) or not all(isinstance(s, str) for s in stops):
                 raise ValueError("stop must be a string or a list of strings")
             request = parse_request(body, prompt, text.stop_ids, 2**31 - 1 if chat else 16)
+            schema, split = parse_format(body), None
+            if schema is not None:
+                # A large schema takes a while, and others should not wait for it.
+                request.guide = await asyncio.to_thread(guides.make, schema, prompt)
+                request.stop_ids = text.stop_ids
+                split = Thinking(bool(text.is_thinking(prompt))) if chat else None
         except (ValueError, TypeError) as error:
             return _error(str(error), 400)
 
@@ -208,7 +238,7 @@ def create_app(scheduler, text, name: str) -> Starlette:
                 "prompt_tokens_details": {"cached_tokens": request.cached_tokens},
             }
 
-        stream = pieces(request, stops)
+        stream = pieces(request, stops, split)
         # The first piece comes before the response so that errors get a status.
         try:
             first = await anext(stream)
@@ -223,16 +253,19 @@ def create_app(scheduler, text, name: str) -> Starlette:
                 yield item
 
         if not body.get("stream"):
-            parts, reason = [], None
+            parts, thoughts, reason = [], [], None
             try:
-                async for piece, reason in everything():
+                async for piece, thinking, reason in everything():
                     parts.append(piece)
+                    thoughts.append(thinking)
             except RuntimeError as error:
                 return _error(str(error), 500)
             content = "".join(parts)
             choice = {"index": 0, "finish_reason": reason, "logprobs": None}
             if chat:
                 choice["message"] = {"role": "assistant", "content": content}
+                if any(thoughts):
+                    choice["message"]["reasoning_content"] = "".join(thoughts)
             else:
                 choice["text"] = content
             kind = "chat.completion" if chat else "text_completion"
@@ -247,10 +280,12 @@ def create_app(scheduler, text, name: str) -> Starlette:
 
             opened = False
             try:
-                async for piece, reason in everything():
+                async for piece, thinking, reason in everything():
                     choice = {"index": 0, "finish_reason": reason}
                     if chat:
-                        choice["delta"] = {"content": piece}
+                        choice["delta"] = {"content": piece} if piece or not thinking else {}
+                        if thinking:
+                            choice["delta"]["reasoning_content"] = thinking
                         if not opened:
                             choice["delta"]["role"] = "assistant"
                     else:

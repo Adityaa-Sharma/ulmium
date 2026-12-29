@@ -7,6 +7,7 @@ import numpy as np
 
 from .engine import BLOCK_TOKENS, EngineError, Model, is_trained_guesser
 from .guess import ALWAYS, GUESSES, MOST_GUESSES, Draft, Guesser, Trained
+from .guide import Guides
 from .scheduler import Request, Scheduler
 from .text import Text
 
@@ -59,6 +60,7 @@ class LLM:
         if guesses is None:
             guesses = MOST_GUESSES if guesser and self.model.config.exact else GUESSES
         self.scheduler = Scheduler(self.model, guesser=Guesser(helper, guesses) if helper else None)
+        self.guides = Guides(self.text, self.model.config.vocab)
 
     def _load_draft(self, draft: str, options: dict) -> Model:
         if options.get("max_seqs", ALWAYS + 1) <= ALWAYS:
@@ -77,12 +79,19 @@ class LLM:
             self.scheduler.add(request)
         while self.scheduler.busy:
             self.scheduler.step()
+        for request in requests:
+            if request.finish_reason == "error":
+                raise EngineError(request.error)
         return requests
 
-    def generate(self, prompts: list[str], **sampling) -> list[str]:
+    def generate(self, prompts: list[str], schema: dict | None = None, **sampling) -> list[str]:
+        """With a JSON schema, every answer follows it, unless max_tokens cuts the answer off."""
         requests = [
             Request(self.text.encode(p), stop_ids=self.text.stop_ids, **sampling) for p in prompts
         ]
+        if schema is not None:
+            for request in requests:
+                request.guide = self.guides.make(schema, request.prompt)
         return [self.text.decode(r.output) for r in self.run(requests)]
 
     def embed(self, texts: list[str | list[int]], dimensions: int | None = None) -> np.ndarray:
