@@ -25,6 +25,8 @@
 //            the size of their rows, and how far apart the tokens of its convolution are
 //   INDEX_HEADS, INDEX_MOST  query heads that choose what attention reads, or 0, and how many
 //            groups of tokens they choose
+//   GPT_OSS  whether it is gpt-oss: with biases everywhere, attention sinks and a clamped SwiGLU
+//   MXFP4    whether this library is for its experts, whose weights are tiny floats
 //   BLOCK    tokens per KV block
 //   MAX_BLOCKS  entries per sequence in the block table
 //   TENSOR   whether to build the kernels that use the GPU's neural accelerators
@@ -125,6 +127,16 @@ struct Separate {  // scales and biases as in the checkpoint
     return float2(scales[o * (IN / GROUP) + g], biases[o * (IN / GROUP) + g]);
   }
 };
+#if MXFP4
+// Weights of 4 bits: a sign, two bits of exponent and one of mantissa, which make 0, 0.5, 1, 1.5,
+// 2, 3, 4 and 6. At the top of a half, the same bits are 2^14 times smaller. Each group has a
+// power of two as its scale, and no bias.
+inline float4 tiny_floats(ushort4 codes) {
+  return float4(as_type<half4>(ushort4((codes & 7) << 9 | (codes & 8) << 12)));
+}
+inline float tiny_scale(uchar exponent) { return as_type<float>((uint(exponent) + 14) << 23); }
+#endif
+
 // Adds one lane's share to acc. w starts at the first of the outputs. Without safe math, the
 // compiler would add in another order for other numbers of tokens and outputs, and what a token
 // gives would depend on the size of its step.
@@ -151,7 +163,9 @@ inline void add_products(device const uchar* w, Scales scales, Inputs inputs, ui
       }
 #pragma clang loop unroll(full)
       for (int o = 0; o < OUTS; o++) {
-#if BITS == 4
+#if MXFP4
+        const float4 q = tiny_floats(ushort4(packed[o][i]) >> ushort4(0, 4, 8, 12));
+#elif BITS == 4
         const float4 q = float4(half4((ushort4(packed[o][i]) >> ushort4(0, 4, 8, 12)) & 15));
 #else
         const ushort2 two = i == 0 ? packed[o].xy : packed[o].zw;
@@ -165,7 +179,12 @@ inline void add_products(device const uchar* w, Scales scales, Inputs inputs, ui
     for (int o = 0; o < OUTS; o++) {
       const float2 scale = scales.group(o, j / GROUP);  // and the bias
 #pragma clang loop unroll(full)
-      for (int t = 0; t < TOKENS; t++) acc[t][o] += scale.x * part[t][o] + scale.y * sum[t];
+      for (int t = 0; t < TOKENS; t++)
+#if MXFP4
+        acc[t][o] += scale.x * part[t][o];
+#else
+        acc[t][o] += scale.x * part[t][o] + scale.y * sum[t];
+#endif
     }
   }
 }
@@ -1037,6 +1056,9 @@ kernel void add_norm(device T* h [[buffer(0)]],
                      device const T* d [[buffer(1)]],
                      device const T* weight [[buffer(2)]],
                      device T* out [[buffer(3)]],
+#if GPT_OSS
+                     device const T* bias [[buffer(4)]],  // of the product that made d
+#endif
                      uint tok [[threadgroup_position_in_grid]],
                      uint tid [[thread_index_in_threadgroup]],
                      uint sg [[simdgroup_index_in_threadgroup]],
@@ -1049,6 +1071,9 @@ kernel void add_norm(device T* h [[buffer(0)]],
     float v = h[i];
     if (ADD) {
       v += float(d[i]);
+#if GPT_OSS
+      v += float(bias[i]);
+#endif
       h[i] = T(v);
       v = float(T(v));
     }
@@ -1465,6 +1490,8 @@ kernel void route(device const T* scores [[buffer(0)]],
                   constant uint4& step [[buffer(5)]],  // tokens, ROWS, threadgroups per tile
 #if GEMMA
                   device const T* expert_scales [[buffer(6)]],
+#elif GPT_OSS
+                  device const T* bias [[buffer(6)]],  // of the scores
 #endif
                   uint tid [[thread_index_in_threadgroup]],
                   uint threads [[threads_per_threadgroup]],
@@ -1483,6 +1510,10 @@ kernel void route(device const T* scores [[buffer(0)]],
     float left[PER];
     for (uint i = 0; i < PER; i++)
       left[i] = i * 32 + lane < EXPERTS ? float(scores[t * EXPERTS + i * 32 + lane]) : LOWEST;
+#if GPT_OSS
+    for (uint i = 0; i < PER; i++)
+      if (i * 32 + lane < EXPERTS) left[i] += float(bias[i * 32 + lane]);
+#endif
     // Lane k keeps the k-th best.
     float mine = LOWEST;
     uint expert = 0;
@@ -1546,6 +1577,9 @@ struct Stacked {
   ulong out0;
   float2 group(int o, int g) const {
     const ulong out = out0 + o;
+#if MXFP4
+    return float2(tiny_scale(((device const uchar*)scales)[out * (IN / GROUP) + g]), 0);
+#endif
     if (!TABLES) return float2(scales[out * (IN / GROUP) + g], biases[out * (IN / GROUP) + g]);
     uint col = out % 64;
     if (INNER) col = (col & ~7u) | ((col >> 1) & 3) | ((col & 1) << 2);  // undoes even_first
@@ -1560,6 +1594,16 @@ struct AnyTokens {
   device const T* x[ROWS];
   device const T* row(int t) const { return x[t]; }
 };
+
+#if MXFP4
+// The gate and up products of gpt-oss have a bias per output, which comes where other models
+// have a bias per group. Its SwiGLU is clamped.
+inline float swiglu_clamped(float gate, float up) {
+  constexpr float LIMIT = 7, ALPHA = 1.702;
+  gate = min(gate, LIMIT);
+  return (clamp(up, -LIMIT, LIMIT) + 1) * gate * sigmoid(gate * ALPHA);
+}
+#endif
 
 // With several requests, most tiles are not full: few tokens choose the same expert. So the
 // kernels only calculate the rows a tile has. Tiles have up to MOST rows, of which `rows.run`
@@ -1595,7 +1639,12 @@ struct InnerRows {
 #pragma clang loop unroll(full)
       for (int o = 0; o < OUTS; o++) {
         const float a = simd_sum(g[r][o]), b = simd_sum(u[r][o]);
+#if MXFP4
+        inner[r * OUT + o] = T(swiglu_clamped(a + float(gate_scales.biases[gate_scales.out0 + o]),
+                                              b + float(up_scales.biases[up_scales.out0 + o])));
+#else
         inner[r * OUT + o] = T(activate(a) * b);
+#endif
       }
   }
 };
@@ -1644,7 +1693,13 @@ struct OuterRows {
 #pragma clang loop unroll(full)
     for (int r = 0; r < ROWS; r++)
 #pragma clang loop unroll(full)
-      for (int o = 0; o < OUTS; o++) y[pairs[r] * OUT + o] = T(simd_sum(acc[r][o]));
+      for (int o = 0; o < OUTS; o++) {
+        float v = simd_sum(acc[r][o]);
+#if MXFP4
+        v += float(scales.biases[scales.out0 + o]);
+#endif
+        y[pairs[r] * OUT + o] = T(v);
+      }
   }
 };
 template <int MOST, int OUTS>
@@ -1684,6 +1739,181 @@ kernel void expert_sum(device const packed_vec<T, 4>* y [[buffer(0)]],
   }
   d[p.y * (DIM / 4) + p.x] = packed_vec<T, 4>(vec<T, 4>(sum));
 }
+
+#if TENSOR && MXFP4
+// The same on the neural accelerators, in tiles of 64 pairs. A simdgroup multiplies 16 or 32
+// of them by 32 outputs. The weights go into registers with their scales, which 16-bit floats
+// can hold exactly.
+template <int ROWS>
+using TinyProduct = mpp::tensor_ops::matmul2d<
+    mpp::tensor_ops::matmul2d_descriptor(ROWS, 32, 16, false, true, false, ADD_UP),
+    execution_simdgroup>;
+
+// Where a lane has output i of a product. 32 rows are twice 16 rows.
+inline uint tiny_row(uint lane, int i) { return lane_row(lane) + i / 4 % 2 * 8 + i / 16 * 16; }
+inline uint tiny_column(uint lane, int i) { return lane_col(lane) * 4 + i % 4 + i / 8 % 2 * 16; }
+
+template <int ROWS>
+inline bool tiny_fits(uint lane) {
+  TinyProduct<ROWS> product;
+  auto x = product.template get_left_input_cooperative_tensor<T, T, float>();
+  auto w = product.template get_right_input_cooperative_tensor<T, T, float>();
+  auto y = product.template get_destination_cooperative_tensor<decltype(x), decltype(w), float>();
+  bool ok = in_order(x, ROWS, 16, lane) && in_order(w, 32, 16, lane) && y.get_capacity() == ROWS;
+  for (ushort i = 0; ok && i < ROWS; i++) {
+    const auto at = y.get_multidimensional_index(i);
+    ok = uint(at[0]) == tiny_column(lane, i) && uint(at[1]) == tiny_row(lane, i);
+  }
+  return ok;
+}
+kernel void tiny_check(device uint* wrong [[buffer(0)]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+  wrong[lane] = !(tiny_fits<16>(lane) && tiny_fits<32>(lane));
+}
+
+// w and scales start at the first output. A lane adds up 8 outputs of every eighth row
+// in sums, whose places are those of tiny_column and tiny_row.
+template <int ROWS>
+inline void tiny_product(device const uchar* w,
+                         device const uchar* scales,
+                         device const T* const (&x)[ROWS / 8],
+                         uint lane,
+                         thread float (&sums)[ROWS]) {
+  const int groups = IN / GROUP, row = lane_row(lane), col = lane_col(lane);
+  TinyProduct<ROWS> product;
+  auto inputs = product.template get_left_input_cooperative_tensor<T, T, float>();
+  auto weights = product.template get_right_input_cooperative_tensor<T, T, float>();
+  auto acc = product.template get_destination_cooperative_tensor<decltype(inputs),
+                                                                 decltype(weights), float>();
+#pragma clang loop unroll(full)
+  for (int i = 0; i < ROWS; i++) acc[i] = 0;
+  // A lane reads 8 neighbouring weights of every group, and uses four at a time. The order
+  // inside a group is free, as long as x has the same.
+  w += ulong(row) * (IN / 2) + col * 4;
+  scales += ulong(row) * groups;
+  for (int g = 0; g < groups; g++) {
+    uint packed[4];
+    float scale[4];
+#pragma clang loop unroll(full)
+    for (int o = 0; o < 4; o++) {
+      packed[o] = *(device const uint*)(w + ulong(o * 8) * (IN / 2) + g * (GROUP / 2));
+      scale[o] = tiny_scale(scales[o * 8 * groups + g]);
+    }
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 2; i++) {
+#pragma clang loop unroll(full)
+      for (int r = 0; r < ROWS / 8; r++) {
+        const vec<T, 4> v = *(device const vec<T, 4>*)(x[r] + g * GROUP + col * 8 + i * 4);
+#pragma clang loop unroll(full)
+        for (int c = 0; c < 4; c++) inputs[r * 4 + c] = v[c];
+      }
+#pragma clang loop unroll(full)
+      for (int o = 0; o < 4; o++) {
+        const ushort4 codes = ushort4(ushort(packed[o] >> (i * 16))) >> ushort4(0, 4, 8, 12);
+        const float4 v = tiny_floats(codes) * scale[o];
+#pragma clang loop unroll(full)
+        for (int c = 0; c < 4; c++) weights[o * 4 + c] = T(v[c]);
+      }
+      product.run(inputs, weights, acc);
+    }
+  }
+#pragma clang loop unroll(full)
+  for (int i = 0; i < ROWS; i++) sums[i] = acc[i];
+}
+struct TinyInner {
+  device const uchar *gate, *gate_scales;
+  device const T* gate_bias;
+  device const uchar *up, *up_scales;
+  device const T *up_bias, *x;
+  device T* inner;
+  device const uint* pairs;
+  uint count, lane;
+  template <int ROWS>
+  void run() const {
+    device const T* inputs[ROWS / 8];
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < ROWS / 8; r++) {
+      const uint row = lane_row(lane) + r * 8;
+      inputs[r] = x + pairs[row < count ? row : 0] / CHOSEN * IN;
+    }
+    float a[ROWS], b[ROWS];
+    tiny_product<ROWS>(gate, gate_scales, inputs, lane, a);
+    tiny_product<ROWS>(up, up_scales, inputs, lane, b);
+#pragma clang loop unroll(full)
+    for (int i = 0; i < ROWS; i++) {
+      const uint col = tiny_column(lane, i);
+      inner[tiny_row(lane, i) * OUT + col] =
+          T(swiglu_clamped(a[i] + float(gate_bias[col]), b[i] + float(up_bias[col])));
+    }
+  }
+};
+
+struct TinyOuter {
+  device const uchar *w, *scales;
+  device const T *bias, *inner;
+  device T* y;
+  device const uint* pairs;
+  uint count, lane;
+  template <int ROWS>
+  void run() const {
+    device const T* inputs[ROWS / 8];
+#pragma clang loop unroll(full)
+    for (uint r = 0; r < ROWS / 8; r++) inputs[r] = inner + (lane_row(lane) + r * 8) * IN;
+    float sums[ROWS];
+    tiny_product<ROWS>(w, scales, inputs, lane, sums);
+#pragma clang loop unroll(full)
+    for (int i = 0; i < ROWS; i++) {
+      const uint row = tiny_row(lane, i), col = tiny_column(lane, i);
+      if (row < count) y[pairs[row] * OUT + col] = T(sums[i] + float(bias[col]));
+    }
+  }
+};
+
+// A threadgroup is 4 simdgroups: twice 32 pairs by twice 32 outputs.
+kernel void expert_in_tiny(device const uchar* gate [[buffer(0)]],
+                           device const uchar* gate_scales [[buffer(1)]],
+                           device const T* gate_bias [[buffer(2)]],
+                           device const uchar* up [[buffer(3)]],
+                           device const uchar* up_scales [[buffer(4)]],
+                           device const T* up_bias [[buffer(5)]],
+                           device const T* x [[buffer(6)]],
+                           device T* inner [[buffer(7)]],
+                           device const uint* pairs [[buffer(8)]],
+                           device const Tile* tiles [[buffer(9)]],
+                           uint2 tg [[threadgroup_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+  const Tile tile = tiles[tg.y];
+  const uint before = sg / 2 * 32, first = tg.y * 64 + before, col = tg.x * 64 + sg % 2 * 32;
+  if (before >= tile.count) return;
+  const ulong out0 = ulong(tile.expert) * OUT + col, w = out0 * (IN / 2), s = out0 * (IN / GROUP);
+  const TinyInner rows{gate + w, gate_scales + s, gate_bias + out0, up + w,
+                       up_scales + s, up_bias + out0, x, inner + first * OUT + col,
+                       pairs + first, tile.count - before, lane};
+  if (rows.count > 16) rows.run<32>();
+  else rows.run<16>();
+}
+
+kernel void expert_out_tiny(device const uchar* w [[buffer(0)]],
+                            device const uchar* scales [[buffer(1)]],
+                            device const T* bias [[buffer(2)]],
+                            device const T* inner [[buffer(3)]],
+                            device T* y [[buffer(4)]],
+                            device const uint* pairs [[buffer(5)]],
+                            device const Tile* tiles [[buffer(6)]],
+                            uint2 tg [[threadgroup_position_in_grid]],
+                            uint sg [[simdgroup_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]]) {
+  const Tile tile = tiles[tg.y];
+  const uint before = sg / 2 * 32, first = tg.y * 64 + before, col = tg.x * 64 + sg % 2 * 32;
+  if (before >= tile.count) return;
+  const ulong out0 = ulong(tile.expert) * OUT + col;
+  const TinyOuter rows{w + out0 * (IN / 2), scales + out0 * (IN / GROUP), bias + out0,
+                       inner + first * IN, y + col, pairs + first, tile.count - before, lane};
+  if (rows.count > 16) rows.run<32>();
+  else rows.run<16>();
+}
+#endif
 
 #if TENSOR && BITS == 4 && GROUP == 64
 // The same with 8-bit products, in tiles of 64 pairs. The tokens of a tile come from
@@ -2518,6 +2748,9 @@ kernel void attention(device const T* q [[buffer(0)]],
                       device const T* gated [[buffer(8)]],
 #endif
                       device const uchar* chosen [[buffer(9), function_constant(CHOOSE)]],
+#if GPT_OSS
+                      device const T* sinks [[buffer(10)]],
+#endif
                       uint2 tg [[threadgroup_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]],
                       uint sg [[simdgroup_index_in_threadgroup]],
@@ -2539,6 +2772,13 @@ kernel void attention(device const T* q [[buffer(0)]],
       qv[r][i] = q[src + r * HEAD_DIM + lane * PER + i];
       run.acc[r][i] = 0;
     }
+#if GPT_OSS
+    // Every head has a sink: a score that takes its share of the softmax, for a value of zero.
+    if (sg == 0) {
+      run.best[r] = sinks[tg.x * SHARE + r];
+      run.total[r] = 1;
+    }
+#endif
   }
   // With many query heads per KV head, a simdgroup waits less for memory if it reads two
   // keys at a time. With few, that costs more than it saves.
@@ -2641,6 +2881,9 @@ kernel void prompt_attention(device const T* q [[buffer(0)]],
                              device const T* gated [[buffer(8)]],
 #endif
                              device const uchar* chosen [[buffer(9), function_constant(CHOOSE)]],
+#if GPT_OSS
+                             device const T* sinks [[buffer(10)]],
+#endif
 #if SPLIT > 1
                              threadgroup float* sums [[threadgroup(0)]],
 #endif
@@ -2691,6 +2934,10 @@ kernel void prompt_attention(device const T* q [[buffer(0)]],
   // A row may see nothing of the first block. What it then adds up is wiped by the next
   // block, whose scores are all far above LOWEST.
   float2 ref = LOWEST, total = 0;
+#if GPT_OSS
+  ref = float(sinks[head]);  // see attention
+  total = 0.25f;  // four lanes have the same rows, and their totals are added up
+#endif
 
   // Queries are padded, so rows past the run are safe to read. They are not stored.
   q += (tok + row) * STRIDE + head * HEAD_DIM + part_at + col;

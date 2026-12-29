@@ -67,6 +67,7 @@ typedef struct {
   int32_t expert_hidden; // hidden is the size of the plain MLP, or 0 if there are only experts
   int32_t router_bits;   // weight bits of the matrix that picks the experts
   int32_t gemma;         // which generation of Gemma this is, 3 or 4, or 0 for other models
+  int32_t gpt_oss;       // biases everywhere, attention sinks, and experts in MXFP4
   int32_t gated;         // queries come with a gate for what attention makes of them
   int32_t delta_keys;    // query and key heads of linear attention, or 0
   int32_t delta_values;  // its value heads

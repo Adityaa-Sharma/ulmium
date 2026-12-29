@@ -61,7 +61,7 @@ class Config(C.Structure):
             for name in (
                 "kinds vocab dim hidden layers heads bits group qk_norm bfloat bias block_tokens "
                 "blocks max_blocks max_tokens max_outputs tensor int8 experts chosen "
-                "expert_hidden router_bits gemma gated delta_keys delta_values delta_sigmoid states "
+                "expert_hidden router_bits gemma gpt_oss gated delta_keys delta_values delta_sigmoid states "
                 "dense_router streams squeezed index_heads index_most"
             ).split()
         ]
@@ -218,12 +218,62 @@ def inverse_frequencies(cfg: dict, head_dim: int, layer_type: str = "") -> np.nd
         freq = (1 - blend) * freq / rope["factor"] + blend * freq
     elif kind == "linear":
         freq = freq / rope["factor"]
+    elif kind == "yarn":  # slow elements turn even slower, fast ones do not, and some are between
+        old = rope["original_max_position_embeddings"]
+        turns = [rope.get("beta_fast") or 32, rope.get("beta_slow") or 1]  # in the old context
+        low, high = (
+            head_dim * math.log(old / (t * 2 * math.pi)) / (2 * math.log(theta)) for t in turns
+        )
+        if rope.get("truncate", True):
+            low, high = math.floor(low), math.ceil(high)
+        low, high = max(low, 0), min(high, head_dim - 1)
+        blend = np.clip((np.arange(head_dim // 2) - low) / max(high - low, 0.001), 0, 1)
+        freq = (1 - blend) * freq + blend * freq / rope["factor"]
     elif kind == "proportional":  # only the first elements of a head are rotated
         freq = freq / rope.get("factor", 1.0)
         freq[int(rope.get("partial_rotary_factor", 1.0) * head_dim) // 2 :] = 0
     elif kind != "default":
         raise EngineError(f"unsupported rope scaling: {kind}")
     return freq.astype(np.float32)
+
+
+def yarn_scale(cfg: dict) -> float:
+    """YaRN makes queries and keys larger when it rotates them. This is by how much."""
+    rope, _ = rope_settings(cfg)
+    if rope_type(rope) != "yarn":
+        return 1.0
+    if rope.get("mscale") or rope.get("mscale_all_dim"):
+        raise EngineError("YaRN with an mscale is not supported yet")
+    return rope.get("attention_factor") or 0.1 * math.log(max(rope["factor"], 1)) + 1
+
+
+def gpt_oss_config(cfg: dict) -> tuple[dict, dict]:
+    """Checks what the kernels take for granted in gpt-oss. Returns its config in the names of
+    other models, and how all but the experts are quantized."""
+    quant = cfg.get("quantization") or cfg.get("quantization_config") or {}
+    others = [{"mode": "affine"} | v for v in quant.values() if isinstance(v, dict)]
+    known = [
+        ("quantization", (quant.get("mode"), quant.get("bits")) == ("mxfp4", 4)),
+        ("quantization group", quant.get("group_size") == 32),
+        ("attention_bias", cfg.get("attention_bias", True)),
+        ("swiglu_limit", cfg.get("swiglu_limit", 7.0) == 7.0),
+        ("hidden_act", cfg.get("hidden_act", "silu") == "silu"),
+    ]
+    for name, fits in known:
+        if not fits:
+            raise EngineError(
+                f"gpt-oss with this {name} is not supported yet, but for example "
+                "mlx-community/gpt-oss-20b-MXFP4-Q8 is"
+            )
+    if not others or any(v != others[0] for v in others):
+        raise EngineError("all matrices of gpt-oss besides the experts need the same quantization")
+    names = {
+        "num_experts": cfg["num_local_experts"],
+        "moe_intermediate_size": cfg["intermediate_size"],
+        "norm_topk_prob": True,
+        "attention_bias": False,  # the kernels know about it
+    }
+    return cfg | names, others[0]
 
 
 def guesser_config(path: Path, model: Config) -> tuple[GuesserConfig, dict]:
@@ -260,6 +310,7 @@ def guesser_config(path: Path, model: Config) -> tuple[GuesserConfig, dict]:
         ("output_multiplier", own.get("output_multiplier", 1) == 1),
         ("quantization group", model.group == 64 and not model.gemma),
         ("kind of model", model.qk_norm and model.streams == 1),
+        ("rope scaling", yarn_scale(cfg) == 1),
         ("sizes", cfg["intermediate_size"] % 64 == 0 and own["selector_rank"] % 64 == 0),
     ]
     for name, fits in known:
@@ -474,21 +525,25 @@ class Model:
         shares = qwen4 or kind == "qwen3_5_moe_text"  # one more expert, which all tokens go through
         hybrid = shares or kind == "qwen3_5_text"  # linear attention in most layers
         gemma = {"gemma3_text": 3, "gemma4_text": 4}.get(kind, 0)
-        plain = kind in ("llama", "mistral", "qwen2")  # no norms for queries and keys
+        gpt_oss = kind == "gpt_oss"
+        plain = gpt_oss or kind in ("llama", "mistral", "qwen2")  # no norms for queries and keys
         if not hybrid and not gemma and not plain and kind not in ("qwen3", "qwen3_moe"):
             raise EngineError(
                 f"unsupported model type {kind!r}: this version runs llama, mistral, qwen2, "
-                "qwen3, qwen3_moe, qwen3_5, qwen3_5_moe, qwen4_moe, gemma3 and gemma4"
+                "qwen3, qwen3_moe, qwen3_5, qwen3_5_moe, qwen4_moe, gemma3, gemma4 and gpt_oss"
             )
         if kind == "mistral" and cfg.get("sliding_window"):  # in every layer
             cfg.setdefault("layer_types", ["sliding_attention"] * cfg["num_hidden_layers"])
         if gemma == 3:
             cfg = gemma3_config(cfg)
+        quant = cfg.get("quantization") or cfg.get("quantization_config") or {}
+        if gpt_oss:
+            cfg, quant = gpt_oss_config(cfg)
+            int8 = False  # its experts have no kernels for that yet
         if cfg.get("attention_bias") or cfg.get("mlp_bias"):
             raise EngineError("models with bias terms are not supported yet")
         if cfg.get("use_sliding_window"):
             raise EngineError("sliding window attention is not supported yet")
-        quant = cfg.get("quantization") or cfg.get("quantization_config") or {}
         bits, group = quant.get("bits"), quant.get("group_size")
         if bits not in (4, 8) or group not in (32, 64) or quant.get("mode", "affine") != "affine":
             raise EngineError(
@@ -514,7 +569,7 @@ class Model:
         if shares:
             hidden = cfg["shared_expert_intermediate_size"]
             experts, chosen = cfg["num_experts"], cfg["num_experts_per_tok"]
-        elif kind != "qwen3_moe":
+        elif kind != "qwen3_moe" and not gpt_oss:
             hidden = cfg["intermediate_size"]
         else:
             hidden = 0
@@ -562,11 +617,17 @@ class Model:
         types = {
             v["dtype"]
             for k, v in tensors.items()
-            if "scal" in k or "norm" in k or k.endswith("_proj.bias")
+            if ("scal" in k and ".mlp.experts." not in k) or "norm" in k or k.endswith("_proj.bias")
         }
         if types not in ({"BF16"}, {"F16"}):
             raise EngineError(f"unsupported scale types {sorted(types)}")
         attention = [kinds[i] for i in layer_kinds if i >= 0]
+
+        score_scale = float(gemma == 4)  # 0 is what most models have
+        if gemma == 3:
+            score_scale = cfg["query_pre_attn_scalar"] ** -0.5
+        elif yarn_scale(cfg) != 1:
+            score_scale = yarn_scale(cfg) ** 2 * kinds[0].head_dim ** -0.5
 
         lib = self._lib = _library()
         self.max_context = min(max_context, cfg.get("max_position_embeddings") or max_context)
@@ -584,7 +645,7 @@ class Model:
             group=group,
             qk_norm=not plain,
             bfloat=self.bfloat,
-            bias=kind == "qwen2",  # its config does not say so
+            bias=kind == "qwen2" or gpt_oss,  # the config of qwen2 does not say so
             block_tokens=BLOCK_TOKENS,
             max_blocks=math.ceil(self.max_context / BLOCK_TOKENS),
             max_tokens=max_tokens,
@@ -596,13 +657,14 @@ class Model:
             expert_hidden=expert_hidden,
             router_bits=router_bits(quant),
             gemma=gemma,
+            gpt_oss=gpt_oss,
             gated=hybrid,
             delta_sigmoid=hybrid and delta_gate(cfg),
             delta_keys=delta_keys,
             delta_values=delta_values,
             eps=cfg["rms_norm_eps"],
             softcap=(gemma and cfg.get("final_logit_softcapping")) or 0,
-            score_scale=cfg["query_pre_attn_scalar"] ** -0.5 if gemma == 3 else gemma == 4,
+            score_scale=score_scale,
             **(qwen4_parts(cfg) if qwen4 else {"streams": 1}),
         )
         if qwen4:

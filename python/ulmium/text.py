@@ -1,6 +1,7 @@
 """Tokenizer, chat template and incremental detokenization."""
 
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -28,6 +29,10 @@ class Generation(Extension):
 # can tell where the answer starts.
 MARKS = ("<think>", "</think>", "<tool_call>", "</tool_call>")
 
+# gpt-oss writes "<|channel|>analysis<|message|>...<|end|><|start|>assistant<|channel|>final
+# <|message|>...". Its thinking is put between the marks of other models instead.
+CHANNELS = ("<|start|>", "<|channel|>", "<|message|>", "<|end|>")
+
 
 class Text:
     def __init__(self, path: str | Path):
@@ -46,6 +51,9 @@ class Text:
         self.stop_ids = frozenset(ids - {None})
         found = {self.tokenizer.token_to_id(mark): mark for mark in MARKS}
         self.marks = {i: mark for i, mark in found.items() if i is not None}
+        self.channels = [self.tokenizer.token_to_id(mark) for mark in CHANNELS]
+        if None in self.channels:
+            self.channels = None
 
         template = cfg.get("chat_template")
         if isinstance(template, list):
@@ -77,6 +85,8 @@ class Text:
     def encode_chat(self, messages: list[dict], **kwargs) -> list[int]:
         if self.template is None:
             raise ValueError("this model has no chat template")
+        if self.channels:
+            messages = [self._without_thinking(m) for m in messages]
         try:
             text = self.template.render(
                 messages=messages, add_generation_prompt=True, **self.special, **kwargs
@@ -86,6 +96,14 @@ class Text:
         # The template already wrote the special tokens.
         return self.tokenizer.encode(text, add_special_tokens=False).ids
 
+    @staticmethod
+    def _without_thinking(message: dict) -> dict:
+        """Clients send back what they got. Other models' templates remove the thinking."""
+        if message.get("role") != "assistant" or not isinstance(message.get("content"), str):
+            return message
+        answer = re.sub(r"^\s*<think>.*?</think>\s*", "", message["content"], flags=re.DOTALL)
+        return message | {"content": answer}
+
 
 class Detokenizer:
     """Turns tokens into text as they arrive, holding back incomplete characters."""
@@ -93,6 +111,9 @@ class Detokenizer:
     def __init__(self, text: Text):
         self._decode = text.tokenizer.decode
         self._marks = text.marks
+        self._channels = text.channels
+        self._header: list[int] | None = None  # what a message is, while that is being read
+        self._thinking = False
         self._clear()
 
     def _clear(self):
@@ -103,12 +124,33 @@ class Detokenizer:
     def add(self, tokens: list[int], final: bool = False) -> str:
         out = ""
         for token in tokens:
-            if token in self._marks:
+            if self._channels and (token in self._channels or self._header is not None):
+                out += self._new_text(True) + self._channel(token)
+                self._clear()
+            elif token in self._marks:
                 out += self._new_text(True) + self._marks[token]
                 self._clear()
             else:
                 self._ids.append(token)
         return out + self._new_text(final)
+
+    def _channel(self, token: int) -> str:
+        """Follows the parts of a message of gpt-oss, and returns the mark to show."""
+        start, channel, message, _ = self._channels
+        if token in (start, channel):
+            self._header = []
+        elif token == message:
+            kind = self._decode(self._header or []).split()
+            self._header = None
+            if kind[:1] == ["analysis"]:
+                self._thinking = True
+                return "<think>"
+        elif self._header is not None:
+            self._header.append(token)
+        elif self._thinking:  # and this is the end
+            self._thinking = False
+            return "</think>\n\n"
+        return ""
 
     def _new_text(self, final: bool) -> str:
         before = self._decode(self._ids[self._start : self._sent])

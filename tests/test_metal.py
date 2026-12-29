@@ -51,6 +51,14 @@ def sigmoid(x):
 class Checkpoint:
     """Writes a random checkpoint and keeps the dequantized weights."""
 
+    stretch = 1.0  # how much longer YaRN makes queries and keys
+    swap = False  # whether experts that are a close call go the other way
+
+    def swapped(self, tokens, what="forward"):
+        """What comes out if every close call between experts goes the other way, or None if that
+        makes little difference. Attention passes that difference on to later tokens."""
+        return
+
     def __init__(
         self,
         path,
@@ -336,17 +344,20 @@ class Checkpoint:
             q, k = norm(q, w[p + "q_norm"]), norm(k, w[p + "k_norm"])
         q, k = rope(q), rope(k)
         k, v = (np.repeat(a, heads // kv_heads, axis=1) for a in (k, v))
-        scale = {0: head_dim, 3: GEMMA3_SCALAR, 4: 1}[self.gemma] ** -0.5
+        scale = {0: head_dim, 3: GEMMA3_SCALAR, 4: 1}[self.gemma] ** -0.5 * self.stretch**2
         score = np.einsum("ihd,jhd->hij", q, k) * scale
         behind = np.arange(n)[:, None] - np.arange(n)
         hidden = (behind < 0) | (behind >= (window or n)) | self.unseen(x, layer, linear)
         score[:, hidden] = -np.inf
-        score = np.exp(score - score.max(-1, keepdims=True))
-        score /= score.sum(-1, keepdims=True)
+        # In gpt-oss, a head's sink has a share of the softmax too, but no value.
+        sink = w[p + "sinks"][:, None, None] if p + "sinks" in w else np.full((1, 1, 1), -np.inf)
+        top = np.maximum(score.max(-1, keepdims=True), sink)
+        score = np.exp(score - top)
+        score /= score.sum(-1, keepdims=True) + np.exp(sink - top)
         a = np.einsum("hij,jhd->ihd", score, v)
         if gate.size:
             a = a * sigmoid(gate)
-        return linear(a.reshape(n, -1), p + "o_proj")
+        return linear(a.reshape(n, -1), p + "o_proj") + w.get(p + "o_proj.bias", 0)
 
     def unseen(self, x, layer, linear):
         return False
@@ -392,12 +403,16 @@ class Checkpoint:
     def route(self, x, layer):
         """The best experts of every token and how much each counts. Never in 8 bits."""
         _, score = self.small(x @ self.w[layer + self.router].T)  # the engine stores 16 bits
+        score = score + self.w.get(layer + self.router + ".bias", 0)
         order = np.argsort(-score, axis=1, kind="stable")
         best = order[:, : self.chosen]
         # With the last one chosen and the next this close, rounding may swap them.
         last, following = np.take_along_axis(score, order[:, self.chosen - 1 :][:, :2], 1).T
         step = 2.0 ** (-7 if self.kind == "BF16" else -10) * np.abs(last)
         self.tied = last - following < 2 * step
+        if self.swap:
+            best = best.copy()
+            best[self.tied, -1] = order[self.tied, self.chosen]
         shares = np.exp(np.take_along_axis(score, best, 1) - score.max(1, keepdims=True))
         shares /= shares.sum(1, keepdims=True)
         if self.gemma:
@@ -540,6 +555,116 @@ class Hybrid(Checkpoint):
             share = sigmoid(x @ self.w[layer + "mlp.shared_expert_gate"].T)
             out = out + share * self.mlp(x, layer, linear)
         return out
+
+
+class GptOss(Checkpoint):
+    """Experts of tiny floats, biases everywhere, attention sinks, YaRN and a clamped SwiGLU."""
+
+    # The values of the 16 codes of a weight.
+    TINY = np.array([0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6], np.float32)
+
+    def __init__(self, path, bits=8, kind="BF16", heads=8, window=33, sink=1.0, large=1.0):
+        """large is how far the experts go beyond the limits of their SwiGLU."""
+        self.rng = np.random.default_rng(12)
+        self.qk_norm, self.bits, self.group, self.kind = False, bits, 64, kind
+        self.heads, self.rotary, self.gemma = heads, 1.0, 0
+        self.experts, self.chosen = 32, 4
+        self.plain, self.router, self.stack = "mlp.", "mlp.router", "mlp.experts."
+        self.attention = [(2, 64, 0 if i % 2 else window, False) for i in range(LAYERS)]
+        self.stretch = 0.1 * np.log(32) + 1
+        self.w, self.raw, self.middle = {}, {}, {}
+        self.linear("model.embed_tokens", VOCAB, DIM, 1.0)
+        self.linear("lm_head", VOCAB, DIM, 1.0)
+        self.vector("model.norm", DIM)
+        for i in range(LAYERS):
+            p = f"model.layers.{i}."
+            self.vector(p + "input_layernorm", DIM)
+            self.vector(p + "post_attention_layernorm", DIM)
+            for name, out in [("q", heads * 64), ("k", 128), ("v", 128), ("o", DIM)]:
+                width = heads * 64 if name == "o" else DIM
+                name = p + f"self_attn.{name}_proj"
+                # YaRN makes the scores larger. If attention is too sharp, it blows up rounding.
+                self.linear(name, out, width, (0.8 if name[-6] in "qk" else 2) / np.sqrt(width))
+                self.bias(name, out, 0.2)
+            self.bias(p + "self_attn", heads, sink, ".sinks")
+            self.linear(p + "mlp.router", 32, DIM, 6 / np.sqrt(DIM))
+            self.bias(p + "mlp.router", 32, 1.0)
+            for name, out, width, gain in [
+                ("gate", 192, DIM, large),
+                ("up", 192, DIM, large),
+                ("down", DIM, 192, 0.25),
+            ]:
+                name = p + f"mlp.experts.{name}_proj"
+                self.tiny(name, out, width, gain)
+                self.bias(name, (32, out), 0.1 if out == DIM else 0.3)
+        self.cfg = {
+            "model_type": "gpt_oss",
+            "hidden_size": DIM,
+            "intermediate_size": 192,
+            "num_hidden_layers": LAYERS,
+            "layer_types": [
+                "full_attention" if i % 2 else "sliding_attention" for i in range(LAYERS)
+            ],
+            "sliding_window": window,
+            "num_attention_heads": heads,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "num_local_experts": 32,
+            "num_experts_per_tok": 4,
+            "attention_bias": True,
+            "swiglu_limit": 7.0,
+            "rope_theta": 150000,
+            "rope_scaling": {
+                "rope_type": "yarn",
+                "factor": 32.0,
+                "beta_fast": 32.0,
+                "beta_slow": 1.0,
+                "original_max_position_embeddings": 4096,
+                "truncate": False,
+            },
+            "vocab_size": VOCAB,
+            "rms_norm_eps": 1e-6,
+            "max_position_embeddings": 131072,
+            "tie_word_embeddings": False,
+        }
+        others = [name.removesuffix(".biases") for name in self.raw if name.endswith(".biases")]
+        self.cfg["quantization"] = {"group_size": 32, "bits": 4, "mode": "mxfp4"} | {
+            name: {"group_size": 64, "bits": bits, "mode": "affine"} for name in others
+        }
+        (path / "config.json").write_text(json.dumps(self.cfg))
+        self.save(path / "model.safetensors")
+
+    def bias(self, name, size, gain, suffix=".bias"):
+        values = gain * self.rng.normal(size=size)
+        stored, self.w[name + suffix] = self.small(values.astype(np.float32))
+        self.raw[name + suffix] = (self.kind, stored)
+
+    def tiny(self, name, out, width, large):
+        """A matrix per expert, with a power of two for every 32 weights."""
+        codes = self.rng.integers(0, 16, (32, out, width), dtype=np.uint8)
+        middle = round(np.log2(large / 3 / np.sqrt(width)))
+        power = self.rng.integers(middle - 1, middle + 2, (32, out, width // 32))
+        packed = codes[..., ::2] | (codes[..., 1::2] << 4)
+        self.raw[name + ".weight"] = ("U32", packed.copy().view(np.uint32))
+        self.raw[name + ".scales"] = ("U8", (power + 127).astype(np.uint8))
+        self.w[name] = self.TINY[codes] * np.repeat(2.0**power, 32, axis=-1).astype(np.float32)
+
+    def swapped(self, tokens, what="forward"):
+        """The last expert of a token often counts for a lot here."""
+        self.swap = True
+        out = getattr(self, what)(tokens)
+        self.swap = False
+        return out
+
+    def gated(self, x, rows, prefix, linear, expert=...):
+        g, u = (
+            linear(x[rows], prefix + name, rows, expert) + self.w[prefix + name + ".bias"][expert]
+            for name in ("gate_proj", "up_proj")
+        )
+        g = np.minimum(g, 7)
+        _, inner = self.small((np.clip(u, -7, 7) + 1) * g * sigmoid(np.maximum(1.702 * g, -80)))
+        name = prefix + "down_proj"
+        return linear(inner, name, rows, expert) + self.w[name + ".bias"][expert]
 
 
 class Qwen4(Hybrid):
@@ -790,6 +915,9 @@ CASES |= {
     "gemma-128-experts": two_kinds(
         [(1, 512, 0, True), (2, 256, 40, False)], 4, 4, 0.1, "F16", (64, 128, 8)
     ),
+    "gpt-oss": GptOss,
+    "gpt-oss-f16": lambda path: GptOss(path, 4, "F16", heads=4, window=20, sink=4.0),
+    "gpt-oss-clamped": lambda path: GptOss(path, kind="F16", window=300, large=8.0),
     "gemma3-window-20": two_kinds([(2, 256, 20, False), (2, 256, 0, False)], 3, kind="F16"),
     "gemma3-window-33": two_kinds([(4, 256, 33, False), (4, 256, 0, False)], 3),
     "gemma3-window-300": two_kinds([(1, 256, 300, False), (1, 256, 0, False)], 3, 8, 3.0, "F16"),
@@ -816,6 +944,8 @@ def make(path, case):
         return Qwen4(path, **HYBRIDS[case])
     if case in HYBRIDS:
         return Hybrid(path, **HYBRIDS[case])
+    if callable(CASES[case]):
+        return CASES[case](path)
     return Checkpoint(path, *CASES[case])
 
 
@@ -839,7 +969,7 @@ def loaded(request, tmp_path, path):
         model.close()
         pytest.skip("this GPU or macOS version has no neural accelerators")
     assert model.uses_tensor == path["tensor"], "the neural accelerator kernels did not build"
-    fits = checkpoint.bits == 4 and checkpoint.group == 64
+    fits = checkpoint.bits == 4 and checkpoint.group == 64 and not isinstance(checkpoint, GptOss)
     assert model.uses_int8 == (path["int8"] and fits), "the 8-bit kernels are off"
     yield checkpoint, model
     model.close()
@@ -850,7 +980,8 @@ def distance(got, want):
 
 
 def close(got, want, near=None):
-    """near is the reference with 8-bit activations. Values halfway between two integers
+    """near is the reference with 8-bit activations, or with other experts where rounding may
+    pick those (see Checkpoint.swapped). With 8 bits, values halfway between two integers
     may round either way, so it cannot be matched closely. But the engine must not be much
     further from the exact reference than it is. test_multiply compares the rounding itself.
     """
@@ -949,7 +1080,9 @@ def test_logits(loaded, chunk):
     tokens = np.random.default_rng(1).integers(0, VOCAB, 100)
     want = checkpoint.forward(tokens)
     masks = [rounded(model, len(tokens[i : i + chunk])) for i in range(0, 100, chunk)]
-    near = None if masks[0] is None else checkpoint.forward(tokens, np.concatenate(masks))
+    near = checkpoint.swapped(tokens)
+    if masks[0] is not None:
+        near = checkpoint.forward(tokens, np.concatenate(masks))
     blocks = table(model, 5, 2, 9, 0)  # out of order on purpose
     for start in range(0, 100, chunk):
         part = tokens[start : start + chunk]
@@ -982,8 +1115,14 @@ def test_sequences_do_not_mix(loaded, lengths):
     mask = rounded(model, ends[-1])
     for i, prompt in enumerate(prompts):
         part = slice(ends[i] - len(prompt), ends[i])
-        near = None if mask is None else checkpoint.forward(prompt, mask[part])[-1]
-        close(model.logits(slot, i), checkpoint.forward(prompt)[-1], near)
+        near = checkpoint.swapped(prompt)
+        if mask is not None:
+            near = checkpoint.forward(prompt, mask[part])
+        close(
+            model.logits(slot, i),
+            checkpoint.forward(prompt)[-1],
+            None if near is None else near[-1],
+        )
 
 
 def test_sequences_come_and_go(loaded):
@@ -1027,7 +1166,9 @@ def test_sequences_come_and_go(loaded):
                 places[place] = None
     for prompt, mask, logits in zip(prompts, masks, got):
         want = checkpoint.forward(prompt)
-        near = checkpoint.forward(prompt, np.array(mask)) if any(mask) else None
+        near = checkpoint.swapped(prompt)
+        if any(mask):
+            near = checkpoint.forward(prompt, np.array(mask))
         for i, row in logits.items():
             close(row, want[i], None if near is None else near[i])
 
@@ -1242,6 +1383,8 @@ def test_hidden_states(loaded, n):
             llm.hidden_states(tokens.tolist())
         return
     got, near = llm.hidden_states(tokens.tolist()), [None] * (LAYERS + 1)
+    if checkpoint.swapped(tokens, "hidden") is not None:
+        near = checkpoint.trace
     if model.uses_int8:
         checkpoint.hidden(tokens, np.arange(n) // 128 * 128 + 32 < n)  # steps of 33 or more
         near = checkpoint.trace
@@ -1271,7 +1414,9 @@ def test_embeddings(loaded, monkeypatch):
     while scheduler.busy:
         scheduler.step()
     for r in requests:
-        prompt, near = np.array(r.prompt), None
+        prompt = np.array(r.prompt)
+        near = checkpoint.swapped(prompt, "hidden")
+        near = None if near is None else unit(near[-1])
         if model.uses_int8:
             near = unit(checkpoint.hidden(prompt, seen[tuple(r.prompt)])[-1])
         close(r.vector, unit(checkpoint.hidden(prompt)[-1]), near)
@@ -1292,6 +1437,23 @@ def test_embeddings(loaded, monkeypatch):
     else:
         assert chat.output == alone.output
     assert scheduler.pool.free == model.config.blocks
+
+
+def test_width_of_gpt_oss(tmp_path, path, monkeypatch):
+    """gpt-oss-20b has 45 groups of weights in a row, and so many heads. Few widths are odd."""
+    monkeypatch.setitem(globals(), "DIM", 2880)
+    checkpoint = GptOss(tmp_path, kind="F16", heads=64)
+    model = Model(tmp_path, max_context=64, max_seqs=8, max_tokens=64, kv_gb=0.05, **path)
+    tokens = np.random.default_rng(3).integers(0, VOCAB, 50)
+    want, near = checkpoint.forward(tokens), checkpoint.swapped(tokens)
+    blocks, start = table(model, 0, 1), 0
+    for n in (40, 1, 5, 4):  # every kind of step
+        pos = np.arange(start, start + n)
+        slot = model.submit(tokens[pos], pos, np.zeros(n), blocks, [n - 1], [0], [0])
+        model.wait(slot, 1)
+        start += n
+        close(model.logits(slot, 0), want[start - 1], near[start - 1])
+    model.close()
 
 
 def test_odd_vocabulary_can_only_embed(tmp_path, path):
@@ -1367,7 +1529,7 @@ def test_guesses_change_nothing(loaded, tmp_path, path, temperature):
     [
         *("qwen3-4bit", "qwen3-8bit", "llama-4bit-f16", "qwen3-wide", "hybrid", "hybrid-24-heads"),
         *("mixture-4bit", "mixture-128-experts", "mixture-8bit", "hybrid-mixture", "gemma-mixture"),
-        *("qwen4", "qwen4-chooses"),
+        *("qwen4", "qwen4-chooses", "gpt-oss"),
     ],
 )
 def test_small_steps_round_the_same(tmp_path, path, case):
