@@ -272,7 +272,7 @@ def create_app(scheduler, text, name: str) -> Starlette:
                     guides.make, schema, prompt, tools.allowed, tools.must, tools.many
                 )
                 request.stop_ids = text.stop_ids
-            if chat and (tools.shown or schema is not None):
+            if chat and (body.get("tools") or schema is not None):
                 split = Thinking(bool(text.is_thinking(prompt)))
             find = Calls(text.calls, tools.shown) if tools.shown else None
         except (ValueError, TypeError) as error:

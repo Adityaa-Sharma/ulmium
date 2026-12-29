@@ -447,10 +447,12 @@ def test_server_streams_calls(ask):
 
 
 def test_server_without_calls(ask):
-    """Without tools, the text stays as it is."""
-    for more in ({"tools": []}, {"tool_choice": "none"}):
-        choice = ask(ANSWER, **more).json()["choices"][0]
-        assert choice["message"] == {"role": "assistant", "content": ANSWER}
+    """Without tools, the text stays as it is. With "none", only the thinking is taken out."""
+    message = ask(ANSWER, tools=[]).json()["choices"][0]["message"]
+    assert message == {"role": "assistant", "content": ANSWER}
+    message = ask(ANSWER, tool_choice="none").json()["choices"][0]["message"]
+    assert message["reasoning_content"] == "Hm." and "tool_calls" not in message
+    assert message["content"] == ANSWER[ANSWER.index("I look.") :]
     assert ask("a", tools=["x"]).status_code == 400
     assert ask("a", kind="none").status_code == 400
     for choice in ("always", {"type": "function"}, {"function": {"name": "other"}}):
