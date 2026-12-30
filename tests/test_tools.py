@@ -1,7 +1,6 @@
 """Tool calls in the formats of all model families, on text and through the server."""
 
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import jsonschema
@@ -396,7 +395,7 @@ def ask(texts, tmp_path):  # noqa: F811
         plain = texts("qwen")
         folder = tmp_path / str(len(apps))
         folder.mkdir()
-        (folder / "tokenizer.json").write_text(Path(plain.file).read_text())
+        (folder / "tokenizer.json").write_text(plain.json)
         shape = "<function=" if kind == "xml" else ""
         template = f"{shape}{{{{ messages[-1].content }}}}{{% if tools %}}T{{% endif %}}"
         config = {"eos_token": "<eos>", "chat_template": template}

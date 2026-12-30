@@ -139,7 +139,11 @@ def main():
     def command(name, run, help):
         p = commands.add_parser(name, help=help)
         p.set_defaults(run=run)
-        p.add_argument("model", help="checkpoint folder or Hugging Face id")
+        p.add_argument(
+            "model",
+            help="checkpoint folder, GGUF file or Hugging Face id. With GGUF, a file can be picked "
+            "after a colon, as in unsloth/Qwen3-14B-GGUF:Q4_0",
+        )
         p.add_argument("--max-context", type=int, default=8192, help="tokens per request")
         p.add_argument("--max-seqs", type=int, default=32, help="requests generating at once")
         p.add_argument(

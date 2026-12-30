@@ -65,7 +65,7 @@ typedef struct {
   int32_t experts;       // experts per layer, or 0
   int32_t chosen;        // experts that each token goes through
   int32_t expert_hidden; // hidden is the size of the plain MLP, or 0 if there are only experts
-  int32_t router_bits;   // weight bits of the matrix that picks the experts
+  int32_t other_bits;    // weight bits of the matrices that do not have `bits`, or the same
   int32_t gemma;         // which generation of Gemma this is, 3 or 4, or 0 for other models
   int32_t gpt_oss;       // biases everywhere, attention sinks, and experts in MXFP4
   int32_t gated;         // queries come with a gate for what attention makes of them
@@ -116,6 +116,15 @@ int ulm_add_file(ulm_engine* e, const char* path, uint64_t data_start);
 // Names a tensor of size bytes at an offset from data_start. Those of the guesser start with
 // "guesser.". Its matrices are not quantized yet, but bfloat. Tables for lookups stay in the file.
 int ulm_set_tensor(ulm_engine* e, const char* name, int file, uint64_t offset, uint64_t size);
+// Names a tensor whose size bytes are at data, which are copied.
+int ulm_set_data(ulm_engine* e, const char* name, const void* data, uint64_t size);
+// Makes the matrix name of [rows][in] with bits per weight from one in a GGUF file, which is at
+// offset from data_start. type is its ggml_type. Row i was from_row[i] in the file, and the 32
+// columns from i * 32 on were those from from_columns[i] * 32 on. Null is for the same order.
+// symmetric is for types whose code in the middle is always 0. The matrix gets no biases then.
+int ulm_set_ggml(ulm_engine* e, const char* name, int file, uint64_t offset, int type, int in,
+                 int rows, const int32_t* from_row, const int32_t* from_columns, int bits,
+                 int symmetric);
 // Loads the tensors, checks that every weight is present and compiles the pipelines.
 int ulm_finalize(ulm_engine* e);
 

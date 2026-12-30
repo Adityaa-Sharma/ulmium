@@ -8,6 +8,8 @@ from pathlib import Path
 
 import numpy as np
 
+from . import gguf
+from .errors import EngineError
 from .ngrams import Ngrams
 
 HERE = Path(__file__).parent
@@ -61,7 +63,7 @@ class Config(C.Structure):
             for name in (
                 "kinds vocab dim hidden layers heads bits group qk_norm bfloat bias block_tokens "
                 "blocks max_blocks max_tokens max_outputs tensor int8 experts chosen "
-                "expert_hidden router_bits gemma gpt_oss gated delta_keys delta_values delta_sigmoid states "
+                "expert_hidden other_bits gemma gpt_oss gated delta_keys delta_values delta_sigmoid states "
                 "dense_router streams squeezed index_heads index_most"
             ).split()
         ]
@@ -73,10 +75,6 @@ class Config(C.Structure):
     def exact(self) -> bool:
         """Whether steps of up to 8 tokens of a sequence round like single ones, not only of 6."""
         return self.bits == 4 and self.group == 64 and not self.experts and self.states > 0
-
-
-class EngineError(RuntimeError):
-    pass
 
 
 def _library():
@@ -91,6 +89,8 @@ def _library():
         ("ulm_destroy", None, [p]),
         ("ulm_add_file", i, [p, s, C.c_uint64]),
         ("ulm_set_tensor", i, [p, s, i, C.c_uint64, C.c_uint64]),
+        ("ulm_set_data", i, [p, s, p, C.c_uint64]),
+        ("ulm_set_ggml", i, [p, s, i, C.c_uint64, i, i, i, p, p, i, i]),
         ("ulm_finalize", i, [p]),
         ("ulm_grow", i, [p, i]),
         ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p, i, p, p]),
@@ -232,6 +232,8 @@ def inverse_frequencies(cfg: dict, head_dim: int, layer_type: str = "") -> np.nd
     elif kind == "proportional":  # only the first elements of a head are rotated
         freq = freq / rope.get("factor", 1.0)
         freq[int(rope.get("partial_rotary_factor", 1.0) * head_dim) // 2 :] = 0
+    elif kind == "divided":  # what GGUF files have instead of any of these
+        freq = freq / np.array(rope["by"])
     elif kind != "default":
         raise EngineError(f"unsupported rope scaling: {kind}")
     return freq.astype(np.float32)
@@ -492,11 +494,12 @@ def read_header(path: Path) -> tuple[dict, int]:
 
 
 class Model:
-    """A quantized Llama, Mistral, Qwen or Gemma checkpoint in the MLX safetensors format."""
+    """A quantized Llama, Mistral, Qwen or Gemma checkpoint, in the MLX safetensors format or in
+    GGUF."""
 
     def __init__(
         self,
-        path: str | Path,
+        path: str | Path | gguf.File,
         max_context: int = 8192,
         max_seqs: int = 32,
         max_tokens: int = 1024,
@@ -514,8 +517,14 @@ class Model:
         trained to guess what this one says, see guess.py.
         """
         self._handle = None
-        path = Path(path)
-        cfg = json.loads((path / "config.json").read_text())
+        source = weights = None
+        if isinstance(path, gguf.File) or str(path).endswith(".gguf"):
+            source = path if isinstance(path, gguf.File) else gguf.File(path)
+            weights = source.weights()
+            cfg = source.config() | {"quantization": weights.quantization}
+        else:
+            path = Path(path)
+            cfg = json.loads((path / "config.json").read_text())
         # Models that also read images describe their text part separately, and name its
         # tensors like this, unless only that part was converted.
         prefix = "language_model." if "text_config" in cfg else ""
@@ -598,29 +607,13 @@ class Model:
         # Some embedding models have a vocabulary our output kernels cannot handle.
         # They have no use for the output layer, so they load without it.
         self.can_generate = vocab % 8 == 0
-        pooling = path / "1_Pooling" / "config.json"  # from sentence-transformers
-        self.can_embed = not pooling.exists() or bool(
-            json.loads(pooling.read_text()).get("pooling_mode_lasttoken")
-        )
-
-        files = sorted(path.glob("model*.safetensors"))
-        if not files:
-            raise EngineError(f"no safetensors files in {path}")
-        headers = [read_header(f) for f in files]
-        if not any(k.startswith(prefix) for h, _ in headers for k in h):
-            prefix = ""
-        headers = [
-            ({k.removeprefix(prefix): v for k, v in h.items() if k.startswith(prefix)}, start)
-            for h, start in headers
-        ]
-        tensors = {k: v for h, _ in headers for k, v in h.items()}
-        types = {
-            v["dtype"]
-            for k, v in tensors.items()
-            if ("scal" in k and ".mlp.experts." not in k) or "norm" in k or k.endswith("_proj.bias")
-        }
-        if types not in ({"BF16"}, {"F16"}):
-            raise EngineError(f"unsupported scale types {sorted(types)}")
+        if source:
+            self.can_embed, files, headers, tensors = source.can_embed, [], [], {}
+            types = {"BF16"}
+        else:
+            files, headers = self._open(path, prefix)
+            tensors = {k: v for h, _ in headers for k, v in h.items()}
+            types = self._types(tensors)
         attention = [kinds[i] for i in layer_kinds if i >= 0]
 
         score_scale = float(gemma == 4)  # 0 is what most models have
@@ -655,7 +648,7 @@ class Model:
             experts=experts,
             chosen=chosen,
             expert_hidden=expert_hidden,
-            router_bits=router_bits(quant),
+            other_bits=quant.get("other_bits") or router_bits(quant),
             gemma=gemma,
             gpt_oss=gpt_oss,
             gated=hybrid,
@@ -671,11 +664,13 @@ class Model:
             if kinds[0].rotary > INDEX_DIM:
                 raise EngineError("selective attention cannot rotate that much of a head")
             block_bytes += 2 * (BLOCK_TOKENS + BLOCK_TOKENS // POOL) * INDEX_DIM * len(attention)
-        weights = sum(
+        size = sum(
             v["data_offsets"][1] - v["data_offsets"][0]
             for k, v in tensors.items()
             if ".ngram_embedding." not in k  # they stay in the file
         )
+        if source:
+            size = weights.bytes
         extra, frequencies, self.books = [], [], None
         if guesser:
             guesser = Path(guesser)
@@ -698,13 +693,17 @@ class Model:
                     ]
                 extra.append((file, {f"guesser.{k}": v for k, v in header.items()}, start))
                 sizes = [math.prod(v["shape"]) for v in header.values()]
-                weights += sum(sizes) * bits // 8 + sum(sizes) * 4 // group
+                size += sum(sizes) * bits // 8 + sum(sizes) * 4 // group
             if not self.books:
                 raise EngineError(f"no guesser in {guesser}")
             a = self.config.guesser.attention
             block_bytes += 4 * BLOCK_TOKENS * self.config.guesser.layers * a.kv_heads * a.head_dim
         tables = 0
-        if tensor and int8 and bits == 4 and group == 64:
+        if source:
+            tables = weights.table_bytes if tensor and int8 else 0
+            if tables < 0:
+                tables, self.config.int8 = 0, False
+        elif tensor and int8 and bits == 4 and group in (32, 64):
             # Those of the experts take the place of their scales and biases.
             tables = 4 * sum(
                 math.prod(v["shape"])
@@ -713,15 +712,15 @@ class Model:
                 and k.endswith(("_proj.scales", ".in_proj_qkv.scales", ".in_proj_z.scales"))
                 and ".switch_" not in k
             )
-        self._plan(weights, tables, block_bytes, max_seqs, kv_gb, layer_kinds.count(-1), reserved)
-        source = (HERE / "kernels.metal").read_bytes()
+        self._plan(size, tables, block_bytes, max_seqs, kv_gb, layer_kinds.count(-1), reserved)
+        kernels = (HERE / "kernels.metal").read_bytes()
         freq = np.concatenate(
             [inverse_frequencies(cfg, a.head_dim, name) for name, a in zip(names, kinds)]
             + frequencies
         )
         self._handle = lib.ulm_create(
             C.byref(self.config),
-            source,
+            kernels,
             (C.c_int32 * len(layer_kinds))(*layer_kinds),
             freq.ctypes.data,
         )
@@ -734,11 +733,70 @@ class Model:
                 self._check(
                     lib.ulm_set_tensor(self._handle, name.encode(), index, first, last - first)
                 )
+        if source:
+            self._add_gguf(source, weights)
         self._check(lib.ulm_finalize(self._handle))
         self.device = lib.ulm_device_name(self._handle).decode()
         self.uses_tensor = bool(lib.ulm_uses_tensor(self._handle))
         self.uses_int8 = bool(lib.ulm_uses_int8(self._handle))
         self.has_accelerators = bool(lib.ulm_has_accelerators(self._handle))
+
+    def _open(self, path: Path, prefix: str) -> tuple[list[Path], list[tuple[dict, int]]]:
+        """Finds the safetensors files, and reads which tensors they have. Leaves out the prefix of
+        their names, and tensors without it."""
+        pooling = path / "1_Pooling" / "config.json"  # from sentence-transformers
+        self.can_embed = not pooling.exists() or bool(
+            json.loads(pooling.read_text()).get("pooling_mode_lasttoken")
+        )
+        files = sorted(path.glob("model*.safetensors"))
+        if not files:
+            raise EngineError(f"no safetensors files in {path}")
+        headers = [read_header(f) for f in files]
+        if not any(k.startswith(prefix) for h, _ in headers for k in h):
+            prefix = ""
+        return files, [
+            ({k.removeprefix(prefix): v for k, v in h.items() if k.startswith(prefix)}, start)
+            for h, start in headers
+        ]
+
+    @staticmethod
+    def _types(tensors: dict) -> set[str]:
+        """The type of the scales and norms, which is also that of the activations."""
+        types = {
+            v["dtype"]
+            for k, v in tensors.items()
+            if ("scal" in k and ".mlp.experts." not in k) or "norm" in k or k.endswith("_proj.bias")
+        }
+        if types not in ({"BF16"}, {"F16"}):
+            raise EngineError(f"unsupported scale types {sorted(types)}")
+        return types
+
+    def _add_gguf(self, source: gguf.File, weights: gguf.Weights):
+        lib = self._lib
+        files = [
+            self._check(lib.ulm_add_file(self._handle, str(f).encode(), 0)) for f in source.paths
+        ]
+        for name, vector in weights.vectors.items():
+            self._check(
+                lib.ulm_set_data(self._handle, name.encode(), vector.ctypes.data, vector.nbytes)
+            )
+        for name, m in weights.matrices.items():
+            t, (rows, columns) = m.tensor, m.shape
+            moved = [None if a is None else a.ctypes.data for a in (m.rows, m.columns)]
+            self._check(
+                lib.ulm_set_ggml(
+                    self._handle,
+                    name.encode(),
+                    files[t.file],
+                    t.offset,
+                    t.type,
+                    columns,
+                    rows,
+                    *moved,
+                    m.bits,
+                    m.symmetric,
+                )
+            )
 
     def _plan(self, weights, tables, block_bytes, max_seqs, kv_gb, linear_layers, reserved):
         """Sizes the KV cache, and says what had to give if the model is large."""

@@ -45,6 +45,16 @@ constant int OUT [[function_constant(1)]];
 
 inline float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 
+// Whether the code in the middle always stands for 0, so that a matrix has no biases.
+constant bool SYMMETRIC [[function_constant(8)]];
+// The bias of a group of weights.
+constant constexpr float MIDDLE = 1 << (BITS - 1);
+constant int PER_SCALE = SYMMETRIC ? 1 : 2;  // numbers for a group in int8_table
+template <typename At>
+inline float bias_at(device const T* scales, device const T* biases, At i) {
+  return SYMMETRIC ? -MIDDLE * float(scales[i]) : float(biases[i]);
+}
+
 // What a norm multiplies by. Gemma 3 stores how far that is from 1.
 inline float gain(T weight) { return GEMMA == 3 ? 1.0f + float(weight) : float(weight); }
 
@@ -93,7 +103,7 @@ kernel void embed(device const uchar* w [[buffer(0)]],
   if (id < 0) id = previous[-1 - id];
   ulong g = ulong(id) * (DIM / GROUP) + p.x / GROUP;
   device const uchar* row = w + ulong(id) * (DIM * BITS / 8);
-  float v = float(scales[g]) * float(unpack(row, p.x)) + float(biases[g]);
+  float v = float(scales[g]) * float(unpack(row, p.x)) + bias_at(scales, biases, g);
 #if GEMMA
   v *= float(T(sqrt(float(DIM))));  // rounded like this in training too
 #endif
@@ -124,7 +134,8 @@ struct InOrder {  // the tokens' inputs follow each other
 struct Separate {  // scales and biases as in the checkpoint
   device const T *scales, *biases;
   float2 group(int o, int g) const {
-    return float2(scales[o * (IN / GROUP) + g], biases[o * (IN / GROUP) + g]);
+    const int i = o * (IN / GROUP) + g;
+    return float2(scales[i], bias_at(scales, biases, i));
   }
 };
 #if MXFP4
@@ -375,7 +386,7 @@ kernel void qmm(device const uchar* w [[buffer(0)]],
   for (int k = 0; k < IN; k += 32) {
     for (int i = 0; i < 8; i++) xd[i] = live ? float(xr[k + i]) : 0.0f;
     const int g = (k + c) / GROUP;
-    const float s = sr[g], b = br[g];
+    const float s = sr[g], b = bias_at(sr, br, g);
     device const uchar* p = wr + k * BITS / 8;
 #if BITS == 4
     for (int i = 0; i < 4; i++) {
@@ -445,7 +456,7 @@ constant int PARTS [[function_constant(5)]];
 constant bool STRIPS = SG_ROWS > 1;
 template <int ROWS>
 kernel void qmm_tensor(device uchar* w [[buffer(0)]],
-                       device const T* scales [[buffer(1)]],
+                       device T* scales [[buffer(1)]],
                        device T* biases [[buffer(2)]],
                        device T* x [[buffer(3)]],
                        device T* y [[buffer(4)]],
@@ -480,7 +491,8 @@ kernel void qmm_tensor(device uchar* w [[buffer(0)]],
         matmul2d_descriptor(ROWS, COLS, static_cast<int>(dynamic_extent), false, true);
     matmul2d<bias_shape, execution_simdgroup> bias_product;
     tensor s(sums, dextents<int, 2>(groups, ROWS), array<int, 2>{1, groups});
-    tensor b(biases, dextents<int, 2>(groups, COLS), array<int, 2>{1, groups});
+    tensor b(SYMMETRIC ? scales : biases, dextents<int, 2>(groups, COLS),
+             array<int, 2>{1, groups});
     bias_product.run(s, b, start);
     simdgroup_barrier(mem_flags::mem_threadgroup);
   }
@@ -492,6 +504,9 @@ kernel void qmm_tensor(device uchar* w [[buffer(0)]],
   auto acc = product.template get_destination_cooperative_tensor<X, W, float>();
   if (part == 0) {
     acc.load(start);
+    if (SYMMETRIC)
+#pragma clang loop unroll(full)
+      for (ushort i = 0; i < acc.get_capacity(); i++) acc[i] *= -MIDDLE;
   } else {
 #pragma clang loop unroll(full)
     for (ushort i = 0; i < acc.get_capacity(); i++) acc[i] = 0;
@@ -621,7 +636,7 @@ template [[host_name("qmm_direct8")]] kernel decltype(qmm_direct<8>) qmm_direct<
 template [[host_name("qmm_direct16")]] kernel decltype(qmm_direct<16>) qmm_direct<16>;
 #endif
 
-#if BITS == 4 && GROUP == 64
+#if BITS == 4 && (GROUP == 64 || GROUP == 32)
 // The accelerators multiply two 8-bit integers about twice as fast as two 16-bit
 // floats. So large steps round x to 8 bits, with one scale a per token and group:
 //   x = a * c,  and with e = q - 8, which is a signed integer:
@@ -630,7 +645,8 @@ template [[host_name("qmm_direct16")]] kernel decltype(qmm_direct<16>) qmm_direc
 //
 // A simdgroup multiplies 16 tokens by 64 outputs. Everything it reads is stored in the
 // order its lanes hold it, so that each lane loads one piece of memory. In both x and y,
-// a lane holds rows r and r + 8 of columns j, j + 16, j + 32 and j + 48, four each.
+// a lane holds rows r and r + 8 of columns j, j + 16, j + 32 and j + 48, four each. With groups
+// of 32 weights, x only has the first two of these.
 inline uint lane_of(uint row, uint col) {
   return (col & 1) | ((row & 3) << 1) | ((col & 2) << 2) | ((row & 4) << 2);
 }
@@ -646,14 +662,15 @@ kernel void slot_check(device uint* wrong [[buffer(0)]],
   Int8Product product;
   auto x = product.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
   auto y = product.template get_destination_cooperative_tensor<Int8X, Int8W, int>();
-  wrong[lane] = !(in_order(x, 16, 64, lane) && in_order(y, 16, 64, lane));
+  wrong[lane] = !(in_order(x, 16, GROUP, lane) && in_order(y, 16, 64, lane));
 }
 
 // Of every 8 rounded values the even ones are stored first, as the low and high halves of
 // the packed weights are split the same way. Returns the value stored at i.
 inline uint even_first(uint i) { return (i & ~7u) | ((i & 3) << 1) | ((i >> 2) & 1); }
 
-// Once at load: scale and shifted bias side by side, in the order the product reads them.
+// Once at load: scale and shifted bias side by side, in the order the product reads them. The
+// shifted bias of symmetric weights is 0, so there are only scales.
 // The outputs of mlp_int8 are the next input, so they are made in the order above.
 kernel void int8_table(device const T* scales [[buffer(0)]],
                        device const T* biases [[buffer(1)]],
@@ -662,10 +679,10 @@ kernel void int8_table(device const T* scales [[buffer(0)]],
                        uint2 p [[thread_position_in_grid]]) {
   const uint col = p.y % 64, out = p.y - col + (mlp ? even_first(col) : col);
   const ulong i = ulong(out) * (IN / GROUP) + p.x;
-  table += (ulong(p.y / 64) * (IN / GROUP) + p.x) * 128;
-  table += (col / 4 % 4) * 32 + (col / 16) * 8 + col % 4;
+  table += (ulong(p.y / 64) * (IN / GROUP) + p.x) * 64 * PER_SCALE;
+  table += ((col / 4 % 4) * 16 + (col / 16) * 4) * PER_SCALE + col % 4;
   table[0] = scales[i];
-  table[4] = T(fma(8.0f, float(scales[i]), float(biases[i])));
+  if (!SYMMETRIC) table[4] = T(fma(8.0f, float(scales[i]), float(biases[i])));
 }
 
 // Rounds x, one thread per token and group. BY_TOKEN keeps the values of a token together,
@@ -700,8 +717,8 @@ kernel void round_input(device const T* x [[buffer(0)]],
     const float4 a = values[i & ~1u], b = values[i | 1];
     const float4 f = i & 1 ? float4(a.yw, b.yw) : float4(a.xz, b.xz);
     // Without the clamp, a product just above 127 could wrap around.
-    *(device char4*)(codes + (BY_TOKEN ? i % 4 * 16 + i / 4 * 4
-                                       : lane_of(row, i % 4) * 32 + i / 4 * 8)) =
+    *(device char4*)(codes + (BY_TOKEN ? i % 4 * (GROUP / 4) + i / 4 * 4
+                                       : lane_of(row, i % 4) * (GROUP / 2) + i / 4 * 8)) =
         finite ? char4(clamp(rint(f * up), -127.0f, 127.0f)) : char4(1);
   }
 }
@@ -713,20 +730,25 @@ template [[host_name("round_tokens")]] kernel decltype(round_input<true>) round_
 // While one is multiplied, the weights for the other are already on their way.
 constant constexpr int TILE_STRIDE = 80;  // faster than rows without a gap
 
-// Turns 32 packed weights into signed bytes.
-inline void unpack(uint4 packed, threadgroup int8_t* to) {
+// Turns packed weights into signed bytes, half a group at a time.
+using Packed32 = vec<uint, GROUP / 16>;
+inline Packed32 half_group(device const uchar* w) {
+  return *(device const packed_vec<uint, GROUP / 16>*)w;
+}
+inline void unpack(Packed32 packed, threadgroup int8_t* to) {
   // Subtracts 8 from every byte. The top bits keep the bytes from borrowing.
-  const uint4 top = 0x80808080u, low = 0x0f0f0f0fu;
-  const uint4 even = (((packed & low) | top) - 0x08080808u) ^ top;
-  const uint4 odd = ((((packed >> 4) & low) | top) - 0x08080808u) ^ top;
+  constexpr uint top = 0x80808080u, low = 0x0f0f0f0fu;
+  const Packed32 even = (((packed & low) | top) - 0x08080808u) ^ top;
+  const Packed32 odd = ((((packed >> 4) & low) | top) - 0x08080808u) ^ top;
   threadgroup uint* o = (threadgroup uint*)to;
 #pragma clang loop unroll(full)
-  for (int k = 0; k < 4; k++) {
+  for (int k = 0; k < GROUP / 16; k++) {
     o[2 * k] = even[k];
     o[2 * k + 1] = odd[k];
   }
 }
 
+#if GROUP == 64
 // The product of qmv for up to 8 tokens, on the accelerators. They multiply our packed weights
 // only by unsigned bytes, so k + OFFSET = 256 * high + low, and the 16 rows of a tile are the high
 // parts of 8 tokens and then the low ones. A lane holds the row of a token and that 8 further
@@ -846,7 +868,9 @@ kernel void qmm_exact(device uchar* w [[buffer(0)]],
       packed_vec<T, 4>(vec<T, 4>(total));
 }
 
-// Where a lane finds its two rows of rounded inputs, r and r + 8. load() gives 16 bytes of
+#endif
+
+// Where a lane finds its two rows of rounded inputs, r and r + 8. load() gives GROUP / 4 bytes of
 // each, four in turn, and step() their scales a, a and sums.
 struct Neighbours {  // rows of the step, stored side by side
   device const char* codes;
@@ -854,7 +878,7 @@ struct Neighbours {  // rows of the step, stored side by side
   void load(int g, thread uint4 (&c)[2]) const {
     device const packed_uint4* from = (device const packed_uint4*)(codes + g * 16 * GROUP);
     c[0] = from[0];
-    c[1] = from[1];
+    if (GROUP == 64) c[1] = from[1];
   }
   float4 step(int g) const { return *(device const packed_float4*)(steps + g * 32); }
 };
@@ -862,10 +886,12 @@ struct Picked {  // any two tokens, from round_tokens
   device const char* codes[2];
   device const float* steps[2];
   void load(int g, thread uint4 (&c)[2]) const {
-    const uint4 a = *(device const packed_uint4*)(codes[0] + g * GROUP);
-    const uint4 b = *(device const packed_uint4*)(codes[1] + g * GROUP);
-    c[0] = uint4(a.x, b.x, a.y, b.y);
-    c[1] = uint4(a.z, b.z, a.w, b.w);
+#pragma clang loop unroll(full)
+    for (int i = 0; i < GROUP / 32; i++) {
+      const uint2 a = ((device const packed_uint2*)(codes[0] + g * GROUP))[i];
+      const uint2 b = ((device const packed_uint2*)(codes[1] + g * GROUP))[i];
+      c[i] = uint4(a.x, b.x, a.y, b.y);
+    }
   }
   float4 step(int g) const {
     const float2 a = *(device const packed_float2*)(steps[0] + g * 2);
@@ -875,7 +901,7 @@ struct Picked {  // any two tokens, from round_tokens
 };
 
 // Multiplies 16 tokens by 64 outputs and adds up the groups in acc, which holds the 32
-// results of a lane. w points to the 32 weights this thread unpacks in every group. A
+// results of a lane. w points to the half this thread unpacks of every group. A
 // simdgroup without tokens is not busy and only unpacks weights for the others.
 template <typename Inputs>
 inline void int8_product(device const uchar* w,
@@ -886,18 +912,19 @@ inline void int8_product(device const uchar* w,
                          uint tid,
                          thread float4 (&acc)[8]) {
   const int groups = IN / GROUP;
-  threadgroup int8_t* mine = tiles + tid / 2 * TILE_STRIDE + tid % 2 * 32;
-  unpack(*(device const packed_uint4*)w, mine);
+  threadgroup int8_t* mine = tiles + tid / 2 * TILE_STRIDE + tid % 2 * (GROUP / 2);
+  unpack(half_group(w), mine);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   Int8Product product;
   auto x = product.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
   for (int g = 0; g < groups; g++) {
     const bool more = g + 1 < groups;
-    uint4 c[2], packed;
+    uint4 c[2];
+    Packed32 packed;
     inputs.load(g, c);
-    if (more) packed = *(device const packed_uint4*)(w + (g + 1) * (GROUP / 2));
+    if (more) packed = half_group(w + (g + 1) * (GROUP / 2));
 #pragma clang loop unroll(full)
-    for (int k = 0; k < 32; k++) x[k] = as_type<char4>(c[k / 16][k / 4 % 4])[k % 4];
+    for (int k = 0; k < GROUP / 2; k++) x[k] = as_type<char4>(c[k / 16][k / 4 % 4])[k % 4];
     Int8W weights(tiles + (g & 1) * 64 * TILE_STRIDE, extents<int, GROUP, 64>(),
                   array<int, 2>{1, TILE_STRIDE});
     auto part = product.template get_destination_cooperative_tensor<Int8X, Int8W, int>();
@@ -908,10 +935,10 @@ inline void int8_product(device const uchar* w,
     const float4 step = inputs.step(g);
 #pragma clang loop unroll(full)
     for (int k = 0; k < 8; k++) {
-      const float4 scale = float4(table[g * 32 + k / 2 * 2]);
-      const float4 bias = float4(table[g * 32 + k / 2 * 2 + 1]);
+      const float4 scale = float4(table[(g * 16 + k / 2) * PER_SCALE]);
       const float4 dot(part[4 * k], part[4 * k + 1], part[4 * k + 2], part[4 * k + 3]);
-      acc[k] += dot * (scale * step[k % 2]) + step[2 + k % 2] * bias;
+      acc[k] += dot * (scale * step[k % 2]);
+      if (!SYMMETRIC) acc[k] += step[2 + k % 2] * float4(table[(g * 16 + k / 2) * PER_SCALE + 1]);
     }
   }
 }
@@ -932,9 +959,9 @@ kernel void qmm_int8(device const uchar* w [[buffer(0)]],
   const ulong out0 = (before * strip.x + i % strip.x) * 64;
   const ulong tok0 = (i / strip.x) * 64 + sg * 16;
   float4 acc[8] = {};
-  int8_product(w + (out0 + tid / 2) * (IN / 2) + tid % 2 * 16,
-               table + out0 / 64 * groups * 32 + lane_col(lane) * 8,
-               Neighbours{codes + tok0 * IN + lane * 32,
+  int8_product(w + (out0 + tid / 2) * (IN / 2) + tid % 2 * (GROUP / 4),
+               table + (out0 / 64 * groups * 16 + lane_col(lane) * 4) * PER_SCALE,
+               Neighbours{codes + tok0 * IN + lane * (GROUP / 2),
                           steps + tok0 * groups * 2 + lane_row(lane) * 4},
                true, tiles, tid, acc);
   y += tok0 * OUT + out0 + lane_row(lane) * OUT + lane_col(lane) * 4;
@@ -944,8 +971,9 @@ kernel void qmm_int8(device const uchar* w [[buffer(0)]],
 }
 
 // The gate and up products, SwiGLU, and rounding for the down product, all at once. The
-// values in between never reach memory. 64 outputs are one group of the next input, and a
+// values in between never reach memory. 64 outputs are NEXT groups of the next input, and a
 // lane holds them where that product wants them. out0 counts the outputs of all experts.
+constant constexpr int NEXT = 64 / GROUP;
 template <typename Inputs>
 inline void make_inner(device const uchar* gate,
                        device const vec<T, 4>* gate_table,
@@ -959,8 +987,8 @@ inline void make_inner(device const uchar* gate,
                        threadgroup int8_t* tiles,
                        uint tid,
                        uint lane) {
-  const ulong w = (out0 + even_first(tid / 2)) * (IN / 2) + tid % 2 * 16;
-  const ulong t = out0 / 64 * (IN / GROUP) * 32 + lane_col(lane) * 8;
+  const ulong w = (out0 + even_first(tid / 2)) * (IN / 2) + tid % 2 * (GROUP / 4);
+  const ulong t = (out0 / 64 * (IN / GROUP) * 16 + lane_col(lane) * 4) * PER_SCALE;
   // One after the other: both at once need more registers than there are.
   float4 g[8] = {}, u[8] = {};
   int8_product(gate + w, gate_table + t, inputs, busy, tiles, tid, g);
@@ -968,38 +996,49 @@ inline void make_inner(device const uchar* gate,
   if (!busy) return;
 
   const uint exponent = as_type<ushort>(T(INFINITY));
-  float2 largest = 127 * FLT_MIN, sum = 0;
-  bool2 bad = false;
+  float2 largest[NEXT], sum[NEXT] = {};
+  bool2 bad[NEXT] = {};
+#pragma clang loop unroll(full)
+  for (int i = 0; i < NEXT; i++) largest[i] = 127 * FLT_MIN;
 #pragma clang loop unroll(full)
   for (int k = 0; k < 8; k++) {
     const vec<T, 4> v = vec<T, 4>(activate(g[k]) * u[k]);
     const float4 f = u[k] = float4(v), m = abs(f);
-    bad[k % 2] = bad[k % 2] || any((uint4(as_type<ushort4>(v)) & exponent) == exponent);
-    largest[k % 2] = max(largest[k % 2], max(max(m.x, m.y), max(m.z, m.w)));
-    sum[k % 2] += f.x + f.y + f.z + f.w;
+    const int i = k * NEXT / 8, r = k % 2;
+    bad[i][r] = bad[i][r] || any((uint4(as_type<ushort4>(v)) & exponent) == exponent);
+    largest[i][r] = max(largest[i][r], max(max(m.x, m.y), max(m.z, m.w)));
+    sum[i][r] += f.x + f.y + f.z + f.w;
   }
-  // Four lanes share a row: those whose numbers differ in bits 0 and 3.
-  uint2 wrong = uint2(bad);
 #pragma clang loop unroll(full)
-  for (ushort other = 1; other <= 8; other += 7) {
-    wrong |= simd_shuffle_xor(wrong, other);
-    largest = max(largest, simd_shuffle_xor(largest, other));
-    sum += simd_shuffle_xor(sum, other);
-  }
-  if (lane_col(lane) == 0) {
-    const float2 a = precise::divide(largest, 127.0f);
-    *(device packed_float4*)(next_steps + lane_row(lane) * 4) =
-        float4(select(a, float2(as_type<float>(0x7fc00000u)), wrong != 0), sum);
-  }
-  const float2 scale = precise::divide(127.0f, largest);
-  uint4 rounded[2];
+  for (int i = 0; i < NEXT; i++) {
+    // Four lanes share a row: those whose numbers differ in bits 0 and 3.
+    uint2 wrong = uint2(bad[i]);
 #pragma clang loop unroll(full)
-  for (int k = 0; k < 8; k++)
-    rounded[k / 4][k % 4] = as_type<uint>(
-        wrong[k % 2] ? char4(1) : char4(clamp(rint(u[k] * scale[k % 2]), -127.0f, 127.0f)));
-  device packed_uint4* to = (device packed_uint4*)(next_codes + lane * 32);
-  to[0] = rounded[0];
-  to[1] = rounded[1];
+    for (ushort other = 1; other <= 8; other += 7) {
+      wrong |= simd_shuffle_xor(wrong, other);
+      largest[i] = max(largest[i], simd_shuffle_xor(largest[i], other));
+      sum[i] += simd_shuffle_xor(sum[i], other);
+    }
+    if (lane_col(lane) == 0) {
+      const float2 a = precise::divide(largest[i], 127.0f);
+      *(device packed_float4*)(next_steps + i * 32 + lane_row(lane) * 4) =
+          float4(select(a, float2(as_type<float>(0x7fc00000u)), wrong != 0), sum[i]);
+    }
+    const float2 scale = precise::divide(127.0f, largest[i]);
+    constexpr int QUADS = 8 / NEXT;  // of a lane in this group
+    device packed_uint4* to =
+        (device packed_uint4*)(next_codes + i * 16 * GROUP + lane * (GROUP / 2));
+#pragma clang loop unroll(full)
+    for (int q = 0; q < QUADS; q += 4) {
+      uint4 rounded;
+#pragma clang loop unroll(full)
+      for (int k = 0; k < 4; k++)
+        rounded[k] = as_type<uint>(
+            wrong[k % 2] ? char4(1)
+                         : char4(clamp(rint(u[i * QUADS + q + k] * scale[k % 2]), -127.0f, 127.0f)));
+      to[q / 4] = rounded;
+    }
+  }
 }
 
 kernel void mlp_int8(device const uchar* gate [[buffer(0)]],
@@ -1019,9 +1058,9 @@ kernel void mlp_int8(device const uchar* gate [[buffer(0)]],
   const uint before = tg / (strip.x * strip.y), i = tg % (strip.x * strip.y);
   const ulong out0 = (before * strip.x + i % strip.x) * 64;
   const ulong tok0 = (i / strip.x) * 64 + sg * 16;
-  const ulong block = tok0 * (OUT / GROUP) + out0 / 64 * 16;  // 16 tokens of one group
+  const ulong block = tok0 * (OUT / GROUP) + out0 / GROUP * 16;  // 16 tokens of one group
   make_inner(gate, gate_table, up, up_table, out0,
-             Neighbours{codes + tok0 * IN + lane * 32,
+             Neighbours{codes + tok0 * IN + lane * (GROUP / 2),
                         steps + tok0 * (IN / GROUP) * 2 + lane_row(lane) * 4},
              true, next_codes + block * GROUP, next_steps + block * 2, tiles, tid, lane);
 }
@@ -1580,12 +1619,13 @@ struct Stacked {
 #if MXFP4
     return float2(tiny_scale(((device const uchar*)scales)[out * (IN / GROUP) + g]), 0);
 #endif
-    if (!TABLES) return float2(scales[out * (IN / GROUP) + g], biases[out * (IN / GROUP) + g]);
+    const ulong i = out * (IN / GROUP) + g;
+    if (!TABLES) return float2(scales[i], bias_at(scales, biases, i));
     uint col = out % 64;
     if (INNER) col = (col & ~7u) | ((col >> 1) & 3) | ((col & 1) << 2);  // undoes even_first
-    device const T* at = scales + (out / 64 * (IN / GROUP) + g) * 128 + col / 4 % 4 * 32 +
-                         col / 16 * 8 + col % 4;
-    return float2(at[0], fma(-8.0f, float(at[0]), float(at[4])));
+    device const T* at = scales + (out / 64 * (IN / GROUP) + g) * 64 * PER_SCALE +
+                         (col / 4 % 4 * 16 + col / 16 * 4) * PER_SCALE + col % 4;
+    return float2(at[0], fma(-8.0f, float(at[0]), SYMMETRIC ? 0.0f : float(at[4])));
   }
 };
 
@@ -1915,7 +1955,7 @@ kernel void expert_out_tiny(device const uchar* w [[buffer(0)]],
 }
 #endif
 
-#if TENSOR && BITS == 4 && GROUP == 64
+#if TENSOR && BITS == 4 && (GROUP == 64 || GROUP == 32)
 // The same with 8-bit products, in tiles of 64 pairs. The tokens of a tile come from
 // anywhere in the step. Its rows of inner are complete tiles again.
 kernel void expert_in_int8(device const uchar* gate [[buffer(0)]],
@@ -1940,10 +1980,10 @@ kernel void expert_in_int8(device const uchar* gate [[buffer(0)]],
   for (uint i = 0; i < 2; i++) {
     const uint r = row + i * 8;
     const uint token = pairs[tg.y * 64 + (r < tile.count ? r : 0)] / CHOSEN;
-    inputs.codes[i] = codes + token * IN + lane_col(lane) * 16;
+    inputs.codes[i] = codes + token * IN + lane_col(lane) * (GROUP / 4);
     inputs.steps[i] = steps + token * (IN / GROUP) * 2;
   }
-  const uint block = (tg.y * 64 + first) * (OUT / GROUP) + tg.x * 16;  // 16 rows of a group
+  const uint block = (tg.y * 64 + first) * (OUT / GROUP) + tg.x * NEXT * 16;  // 16 rows of a group
   make_inner(gate, gate_table, up, up_table, ulong(tile.expert) * OUT + tg.x * 64, inputs,
              first < tile.count, next_codes + block * GROUP, next_steps + block * 2, weights,
              tid, lane);
@@ -1966,9 +2006,9 @@ kernel void expert_out_int8(device const uchar* w [[buffer(0)]],
   const ulong out0 = ulong(tile.expert) * OUT + tg.x * 64;
   const uint first = tg.y * 64 + sg * 16;
   float4 acc[8] = {};
-  int8_product(w + (out0 + tid / 2) * (IN / 2) + tid % 2 * 16,
-               table + out0 / 64 * groups * 32 + lane_col(lane) * 8,
-               Neighbours{codes + first * IN + lane * 32,
+  int8_product(w + (out0 + tid / 2) * (IN / 2) + tid % 2 * (GROUP / 4),
+               table + (out0 / 64 * groups * 16 + lane_col(lane) * 4) * PER_SCALE,
+               Neighbours{codes + first * IN + lane * (GROUP / 2),
                           steps + first * groups * 2 + lane_row(lane) * 4},
                sg * 16 < tile.count, weights, tid, acc);
 #pragma clang loop unroll(full)
