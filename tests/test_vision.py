@@ -181,7 +181,10 @@ class Small:
                 angle = place[:, None, None] * 100.0 ** (-np.arange(quarter) / quarter)
                 part = x[..., axis * half : (axis + 1) * half]
                 a, b = part[..., :quarter], part[..., quarter:]
-                turned = a * np.cos(angle) - b * np.sin(angle), a * np.sin(angle) + b * np.cos(angle)
+                turned = (
+                    a * np.cos(angle) - b * np.sin(angle),
+                    a * np.sin(angle) + b * np.cos(angle),
+                )
                 out[..., axis * half : (axis + 1) * half] = np.concatenate(turned, -1)
             return out
 

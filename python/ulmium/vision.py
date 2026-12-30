@@ -153,7 +153,9 @@ class Tower:
             self.library = self.gpu.compile(f"{head}#define TENSOR 1\n#line 1\n{source}")
             wrong = self.gpu.memory(32 * 4)
             p = Program()
-            p.add(self.gpu.pipeline(self.library, "layout_check", 0, 0, 0, 0), [wrong], [], (1,), 32)
+            p.add(
+                self.gpu.pipeline(self.library, "layout_check", 0, 0, 0, 0), [wrong], [], (1,), 32
+            )
             self.gpu.run(p)
             self.tensor = not wrong.array(np.uint32).any()
         if not self.tensor:

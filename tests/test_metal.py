@@ -53,6 +53,7 @@ class Checkpoint:
 
     stretch = 1.0  # how much longer YaRN makes queries and keys
     swap = False  # whether experts that are a close call go the other way
+    images = ()  # the first token and the vectors of every image
 
     def swapped(self, tokens, what="forward"):
         """What comes out if every close call between experts goes the other way, or None if that
@@ -204,6 +205,7 @@ class Checkpoint:
         del text["rope_theta"]
         text |= {
             "model_type": "gemma4_text",
+            "use_bidirectional_attention": "vision",
             "final_logit_softcapping": SOFTCAP,
             "rope_parameters": {
                 "sliding_attention": {"rope_type": "default", "rope_theta": 1e4},
@@ -294,6 +296,8 @@ class Checkpoint:
             return x @ w[name][expert].T
 
         h = w["model.embed_tokens"][tokens] * (np.sqrt(DIM) if self.gemma else 1)
+        for start, vectors in self.images:
+            h[start : start + len(vectors)] = vectors
         self.trace = [h]  # what went into every layer, and what came out of the last
         self.settled = [np.ones(len(h), bool)]  # tokens whose experts so far were no close call
         for i in range(len(self.attention)):
@@ -347,7 +351,12 @@ class Checkpoint:
         scale = {0: head_dim, 3: GEMMA3_SCALAR, 4: 1}[self.gemma] ** -0.5 * self.stretch**2
         score = np.einsum("ihd,jhd->hij", q, k) * scale
         behind = np.arange(n)[:, None] - np.arange(n)
-        hidden = (behind < 0) | (behind >= (window or n)) | self.unseen(x, layer, linear)
+        ahead = behind < 0
+        # The tokens of an image see all of it, but only in layers with a window. transformers
+        # says so in create_masks_for_vision_model, while mlx-vlm lets them in all layers.
+        for start, vectors in self.images if window else ():
+            ahead[(part := slice(start, start + len(vectors))), part] = False
+        hidden = ahead | (behind >= (window or n)) | self.unseen(x, layer, linear)
         score[:, hidden] = -np.inf
         # In gpt-oss, a head's sink has a share of the softmax too, but no value.
         sink = w[p + "sinks"][:, None, None] if p + "sinks" in w else np.full((1, 1, 1), -np.inf)
@@ -1092,6 +1101,74 @@ def test_logits(loaded, chunk):
         got = model.logits(slot, 0)
         close(got, want[pos[-1]], None if near is None else near[pos[-1]])
         assert out[0] == got.argmax()
+
+
+GEMMA4 = [case for case in CASES if case.startswith("gemma-")]
+
+
+@pytest.mark.parametrize("cuts", [(), (10, 47), (3, 60, 61, 70), (47, 90), (9, 48, 53, 80)])
+@pytest.mark.parametrize("case", GEMMA4)
+def test_images(tmp_path, path, case, cuts):
+    """Vectors take the place of tokens, which then also see what follows in their image."""
+    checkpoint = make(tmp_path, case)
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05, **path)
+    assert model.uses_tensor or not path["tensor"] or not model.has_accelerators
+    rng = np.random.default_rng(3)
+    tokens = rng.integers(0, VOCAB, 100)
+    size = np.sqrt((checkpoint.w["model.embed_tokens"] ** 2).mean() * DIM)
+    checkpoint.images = [(a, rng.normal(0, size, (n, DIM))) for a, n in [(10, 37), (61, 9)]]
+    seen, vectors = np.arange(100), np.zeros((100, DIM))
+    for start, image in checkpoint.images:
+        seen[start : start + len(image)] = start + len(image) - 1
+        vectors[start : start + len(image)] = image
+    given = np.array([i for a, image in checkpoint.images for i in range(a, a + len(image))])
+    # What the token of an image is called must not matter.
+    tokens[given] = 0
+    spans = list(zip((0, *cuts), (*cuts, 100)))
+    want = checkpoint.forward(tokens)
+    masks = [rounded(model, end - start) for start, end in spans]
+    near = None if masks[0] is None else checkpoint.forward(tokens, np.concatenate(masks))
+    for start, end in spans:
+        pos = np.arange(start, end)
+        rows = given[(given >= start) & (given < end)]
+        images = rows - start, model.stored(vectors[rows]), seen[pos]
+        # Another sequence in the same step, which has no images
+        n = min(5, 128 - len(pos))
+        slot = model.submit(
+            [*tokens[pos], *tokens[:n]], [*pos, *range(n)], [0] * len(pos) + [1] * n,
+            np.concatenate([table(model, 5, 2, 9, 0), table(model, 7)]), [len(pos) - 1], [0], [0],
+            given=(images[0], images[1], [*images[2], *range(n)]),
+        )  # fmt: skip
+        model.wait(slot, 1)
+        close(model.logits(slot, 0), want[end - 1], None if near is None else near[end - 1])
+    # Text steps after that are what they always were.
+    text = rng.integers(0, VOCAB, 40)
+    slot = model.submit(text, range(40), [0] * 40, table(model, 3, 4), [39], [0], [0])
+    model.wait(slot, 1)
+    checkpoint.images = ()
+    near = None if masks[0] is None else checkpoint.forward(text, rounded(model, 40))[-1]
+    close(model.logits(slot, 0), checkpoint.forward(text)[-1], near)
+    model.close()
+
+
+def test_bad_images_are_refused(tmp_path):
+    make(tmp_path, "gemma-window-20")
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05)
+    vectors = model.stored(np.zeros((1, DIM)))
+
+    def step(rows, ends, seq=(0, 0, 0)):
+        tables = np.concatenate([table(model, 0), table(model, 1)])
+        given = rows, vectors[[0] * len(rows)], ends
+        return model.submit([0] * 3, [0, 1, 2], seq, tables, [2], [0], [0], given=given)
+
+    for rows, ends in [([3], [0, 1, 2]), ([-1], [0, 1, 2]), ([0], [0, 0, 2]), ([0], [0, 3, 3]),
+                       ([0], [0, 1, 3]), ([0], [2, 1, 2])]:  # fmt: skip
+        with pytest.raises(RuntimeError):
+            step(rows, ends)
+    with pytest.raises(RuntimeError):
+        step([0], [1, 1, 2], seq=[0, 1, 1])
+    model.wait(step([0], [2, 2, 2]), 1)
+    model.close()
 
 
 @pytest.mark.parametrize("lengths", [(3, 40, 17), (3, 99, 26)], ids=["short", "full"])

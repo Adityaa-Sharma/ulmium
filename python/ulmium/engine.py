@@ -93,7 +93,7 @@ def _library():
         ("ulm_set_tensor", i, [p, s, i, C.c_uint64, C.c_uint64]),
         ("ulm_finalize", i, [p]),
         ("ulm_grow", i, [p, i]),
-        ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p, i, p, p]),
+        ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p, i, p, p, i, p, p, p]),
         ("ulm_wait", i, [p, i, p, C.POINTER(C.c_double)]),
         ("ulm_guess", i, [p, i, i, p, i, i, p, p, p, C.POINTER(C.c_double)]),
         ("ulm_logits", p, [p, i]),
@@ -482,6 +482,12 @@ def from_bfloat(raw: np.ndarray) -> np.ndarray:
     return (np.asarray(raw).astype(np.uint32) << 16).view(np.float32)
 
 
+def to_bfloat(a: np.ndarray) -> np.ndarray:
+    """Rounds to the nearest one, or the even one of two."""
+    bits = np.ascontiguousarray(a, np.float32).view(np.uint32)
+    return ((bits + 0x7FFF + (bits >> 16 & 1)) >> 16).astype(np.uint16)
+
+
 def read_header(path: Path) -> tuple[dict, int]:
     """Returns a safetensors header and the offset of its tensor data."""
     with open(path, "rb") as f:
@@ -633,6 +639,8 @@ class Model:
         self.max_context = min(max_context, cfg.get("max_position_embeddings") or max_context)
         block_bytes = 4 * BLOCK_TOKENS * sum(a.kv_heads * a.head_dim for a in attention)
         self.bfloat = types == {"BF16"}
+        # Tokens of an image then see all of it, but only in the layers with a window.
+        self.sees_ahead = gemma == 4 and cfg.get("use_bidirectional_attention") == "vision"
         self.config = Config(
             attention=(Attention * 2)(*kinds),
             kinds=len(kinds),
@@ -806,12 +814,15 @@ class Model:
         self.config.blocks = blocks
 
     def submit(
-        self, tokens, pos, seq, tables, out_rows, temperatures, seeds, hidden_rows=(), states=None
-    ) -> int:
+        self, tokens, pos, seq, tables, out_rows, temperatures, seeds, hidden_rows=(), states=None,
+        given=None,
+    ) -> int:  # fmt: skip
         """Submits a step and returns its slot. See ulm_submit for the arguments.
 
         states has a tuple like ulm_state for every sequence. Without it, each uses the
-        state with its own number.
+        state with its own number. given has the rows of tokens that are parts of images, their
+        vectors from stored(), and for all tokens the last position that they see. The last is
+        only used if images of this model are read in both directions.
         """
         arrays = [np.ascontiguousarray(a, dtype=np.int32) for a in (tokens, pos, seq, tables)]
         rows = np.asarray(out_rows, dtype=np.int32)
@@ -827,6 +838,17 @@ class Model:
             or len(states) != len(tables)
         ):
             raise ValueError("step arrays do not match")
+        given_rows, vectors, ends = given or ((), np.empty((0, self.config.dim), np.uint16), None)
+        given_rows = np.asarray(given_rows, dtype=np.int32)
+        vectors = np.ascontiguousarray(vectors)
+        if vectors.dtype != np.uint16 or vectors.shape != (len(given_rows), self.config.dim):
+            raise ValueError("the given vectors do not match")
+        if ends is not None and self.sees_ahead:
+            ends = np.ascontiguousarray(ends, dtype=np.int32)
+            if ends.shape != tokens.shape:
+                raise ValueError("step arrays do not match")
+        else:
+            ends = None
         return self._check(
             self._lib.ulm_submit(
                 self._handle,
@@ -842,8 +864,18 @@ class Model:
                 len(hidden),
                 hidden.ctypes.data,
                 states.ctypes.data,
+                len(given_rows),
+                given_rows.ctypes.data,
+                vectors.ctypes.data,
+                None if ends is None else ends.ctypes.data,
             )
         )
+
+    def stored(self, vectors: np.ndarray) -> np.ndarray:
+        """Vectors in the type that submit() takes."""
+        if self.bfloat:
+            return to_bfloat(vectors)
+        return np.asarray(vectors, np.float16).view(np.uint16)
 
     def guess(self, token: int, pos: int, table, size: int, count: int):
         """Lets the guesser work on the token at pos and the size - 1 after it, see ulm_guess.
