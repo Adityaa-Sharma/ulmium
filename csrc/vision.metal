@@ -6,6 +6,7 @@
 //   TENSOR       whether to use the GPU's neural accelerators
 //   DIM, HEADS, HEAD, EPS
 //   BIASES       1 for towers with LayerNorm and biases, 0 for those of Gemma 4 with RMSNorm
+//   CLIPS        1 if what products read and make stays within ranges from the checkpoint
 //
 // How things lie in memory:
 //   stream   [patches][DIM], in 32 bits
@@ -21,6 +22,16 @@ constant int IN [[function_constant(0)]];
 constant int OUT [[function_constant(1)]];
 constant int ADDS [[function_constant(2)]];    // first adds what a layer made
 constant int VALUES [[function_constant(3)]];  // these are neither scaled nor rotated
+
+// Keeps numbers in a range, whose ends are the bits of floats.
+template <typename V>
+inline V clip(V v, constant int* range) {
+#if CLIPS
+  return clamp(v, V(as_type<float>(range[0])), V(as_type<float>(range[1])));
+#else
+  return v;
+#endif
+}
 
 // ---------------------------------------------------------------- products
 
@@ -112,10 +123,11 @@ kernel void gate(device const vec<T, 4>* made [[buffer(0)]],
 kernel void gate(device const vec<T, 4>* gates [[buffer(0)]],
                  device const vec<T, 4>* ups [[buffer(1)]],
                  device vec<T, 4>* to [[buffer(2)]],
-                 constant int& count [[buffer(3)]],
+                 constant int* c [[buffer(3)]],  // count, and the ranges of all three
                  uint i [[thread_position_in_grid]]) {
-  if (int(i) >= count) return;
-  to[i] = vec<T, 4>(gelu(float4(gates[i])) * float4(ups[i]));
+  if (int(i) >= c[0]) return;
+  const float4 gate = clip(float4(gates[i]), c + 1), up = clip(float4(ups[i]), c + 3);
+  to[i] = vec<T, 4>(clip(gelu(gate) * up, c + 5));
 }
 #endif
 
@@ -157,6 +169,7 @@ kernel void prepare(device float4* stream [[buffer(0)]],
                     device const float4* after [[buffer(2)]],
                     device const float4* before [[buffer(3)]],
                     device vec<T, 4>* x [[buffer(4)]],
+                    constant int* ranges [[buffer(5)]],  // of made and x
                     uint tok [[threadgroup_position_in_grid]],
                     uint tid [[thread_index_in_threadgroup]],
                     uint sg [[simdgroup_index_in_threadgroup]],
@@ -165,11 +178,12 @@ kernel void prepare(device float4* stream [[buffer(0)]],
   const ulong at = ulong(tok) * (DIM / 4) + tid;
   float4 h = stream[at];
   if (ADDS) {
-    const float4 v = float4(made[at]);
+    const float4 v = clip(float4(made[at]), ranges);
     h += v * rsqrt(together(dot(v, v), sg, sgs, shared) / DIM + EPS) * after[tid];
     stream[at] = h;
   }
-  x[at] = vec<T, 4>(h * rsqrt(together(dot(h, h), sg, sgs, shared) / DIM + EPS) * before[tid]);
+  h = h * rsqrt(together(dot(h, h), sg, sgs, shared) / DIM + EPS) * before[tid];
+  x[at] = vec<T, 4>(clip(h, ranges + 2));
 }
 #endif
 
@@ -211,27 +225,31 @@ kernel void rotate(device const T* made [[buffer(0)]],        // [patch][HEADS][
                    device const float* norm [[buffer(1)]],
                    device const float2* turns [[buffer(2)]],  // [patch][HEAD / 2], cos and sin
                    device half* heads [[buffer(3)]],
-                   constant int& room [[buffer(4)]],          // for patches per head
+                   constant int* c [[buffer(4)]],  // room for patches per head, and made's range
                    uint2 tg [[threadgroup_position_in_grid]],
                    uint lane [[thread_index_in_simdgroup]]) {
   constexpr int QUARTER = HEAD / 4;
   const int width = VALUES ? WIDE : SPAN;
   made += (ulong(tg.x) * HEADS + tg.y) * HEAD;
-  heads += (ulong(tg.y) * room + tg.x) * width;
+  heads += (ulong(tg.y) * c[0] + tg.x) * width;
   turns += tg.x * (HEAD / 2);
   float square = 0;
-  for (int e = lane; e < HEAD; e += 32) square += float(made[e]) * float(made[e]);
+  for (int e = lane; e < HEAD; e += 32) {
+    const float v = clip(float(made[e]), c + 1);
+    square += v * v;
+  }
   const float inv = rsqrt(simd_sum(square) / HEAD + EPS);
   for (int e = lane; e < width; e += 32) {
     if (VALUES || e >= HEAD) {
-      heads[e] = e < HEAD ? half(float(made[e]) * inv) : 0.0h;
+      heads[e] = e < HEAD ? half(clip(float(made[e]), c + 1) * inv) : 0.0h;
       continue;
     }
     const int axis = e / (2 * QUARTER), i = e % (2 * QUARTER);
     const bool low = i < QUARTER;
     const int other = low ? e + QUARTER : e - QUARTER;
     const float2 turn = turns[axis * QUARTER + i % QUARTER];
-    const float a = float(made[e]) * inv * norm[e], b = float(made[other]) * inv * norm[other];
+    const float a = clip(float(made[e]), c + 1) * inv * norm[e];
+    const float b = clip(float(made[other]), c + 1) * inv * norm[other];
     heads[e] = half(low ? a * turn.x - b * turn.y : a * turn.x + b * turn.y);
   }
 }
@@ -282,7 +300,7 @@ kernel void attention(device half* q [[buffer(0)]],
                       device half* k [[buffer(1)]],
                       device half* v [[buffer(2)]],
                       device T* out [[buffer(3)]],     // [patch][HEADS][HEAD]
-                      constant int* c [[buffer(4)]],  // patches, and room for them in a head
+                      constant int* c [[buffer(4)]],  // patches, room for them, and out's range
                       uint2 tg [[threadgroup_position_in_grid]],
                       uint lane [[thread_index_in_simdgroup]]) {
   const int n = c[0], first_row = tg.x * ROWS, head = tg.y;
@@ -346,8 +364,8 @@ kernel void attention(device half* q [[buffer(0)]],
     const int r = i / 4 % 2, e = col + i % 4 + i / 8 * 16;
     if (!used[r]) continue;
     device T* to = out + (ulong(row + r * 8) * HEADS + head) * HEAD;
-    if (e < HEAD) to[e] = T(a[i] / total[r]);
-    if (e + 64 < HEAD) to[e + 64] = T(b[i] / total[r]);
+    if (e < HEAD) to[e] = T(clip(a[i] / total[r], c + 2));
+    if (e + 64 < HEAD) to[e + 64] = T(clip(b[i] / total[r], c + 2));
   }
 }
 #else
@@ -427,7 +445,7 @@ kernel void attention(device const half* q [[buffer(0)]],
   }
   for (int r = sg; r < ROWS && first_row + r < n; r += sgs) {
     device T* to = out + (ulong(first_row + r) * HEADS + head) * HEAD;
-    for (int e = lane; e < HEAD; e += 32) to[e] = T(acc[r * HEAD + e] / total[r]);
+    for (int e = lane; e < HEAD; e += 32) to[e] = T(clip(acc[r * HEAD + e] / total[r], c + 2));
   }
 }
 #endif

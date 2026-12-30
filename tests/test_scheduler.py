@@ -108,6 +108,7 @@ class FakeModel:
         tokens = [self.previous[-1 - t] if t < 0 else int(t) for t in tokens]
         if given:
             places = {(s, p) for s, p in zip(seq, pos)}
+            assert not np.asarray(tokens)[given[0]].any()  # E2B looks up inputs for these too
             for row, vector in zip(given[0], given[1], strict=True):
                 tokens[row] = int(vector[0])
             for row, (s, p, end) in enumerate(zip(seq, pos, given[2], strict=True)):
