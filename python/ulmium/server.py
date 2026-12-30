@@ -17,7 +17,7 @@ from .guide import JSON, Guides
 from .scheduler import Request
 from .text import Detokenizer, StopStrings, Thinking
 from .tools import Calls, check_tools
-from .vision import take_images
+from .vision import take_media
 
 
 class Worker:
@@ -202,13 +202,22 @@ def parse_input(value, encode, vocab: int) -> list[list[int]]:
     return prompts
 
 
+def parse_documents(value) -> list[str]:
+    """Reads the documents to rank: texts, or objects with a text."""
+    items = value if isinstance(value, list) else [value]
+    texts = [d.get("text") if isinstance(d, dict) else d for d in items]
+    if not texts or not all(isinstance(t, str) for t in texts):
+        raise ValueError("documents must be a list of strings, or of objects with a text")
+    return texts
+
+
 def _error(message: str, status: int):
     kind = "invalid_request_error" if status < 500 else "server_error"
     return JSONResponse({"error": {"message": message, "type": kind}}, status_code=status)
 
 
-def create_app(scheduler, text, name: str, eyes=None) -> Starlette:
-    """eyes is what reads images, see vision.py."""
+def create_app(scheduler, text, name: str, senses=None) -> Starlette:
+    """senses is what reads images and sounds, see vision.py."""
     worker = Worker(scheduler)
     guides = Guides(text, scheduler.model.config.vocab)
     started = int(time.time())
@@ -240,7 +249,11 @@ def create_app(scheduler, text, name: str, eyes=None) -> Starlette:
             await tokens.aclose()
 
     async def complete(http, chat: bool):
-        images = []
+        model = scheduler.model
+        if not model.can_generate:
+            does = "ranks documents" if model.can_rank else "makes embeddings"
+            return _error(f"this model only {does}", 400)
+        inserts = []
         try:
             body = await http.json()
             if not isinstance(body, dict):
@@ -253,14 +266,14 @@ def create_app(scheduler, text, name: str, eyes=None) -> Starlette:
                 tools = parse_tools(body, text)
                 if tools.shown:
                     extra = {**extra, "tools": tools.shown}
-                messages, sources = take_images(messages)
-                if not sources:
+                messages, media = take_media(messages)
+                if not media:
                     prompt = text.encode_chat(messages, **extra)
-                elif eyes is None:
-                    raise ValueError("this model cannot see images")
+                elif senses is None:
+                    raise ValueError("this model only reads text")
                 else:  # which takes a while, and others should not wait for it
-                    prompt, images = await asyncio.to_thread(
-                        eyes.read, text, messages, sources, **extra
+                    prompt, inserts = await asyncio.to_thread(
+                        senses.read, text, messages, media, **extra
                     )
             else:
                 tools = Tools()
@@ -276,7 +289,7 @@ def create_app(scheduler, text, name: str, eyes=None) -> Starlette:
             if not isinstance(stops, list) or not all(isinstance(s, str) for s in stops):
                 raise ValueError("stop must be a string or a list of strings")
             request = parse_request(body, prompt, text.stop_ids, 2**31 - 1 if chat else 16)
-            request.images = images
+            request.inserts = inserts
             schema, split = parse_format(body), None
             if schema is not None or tools.strict:
                 # A large schema takes a while, and others should not wait for it.
@@ -416,6 +429,44 @@ def create_app(scheduler, text, name: str, eyes=None) -> Starlette:
         usage = {"prompt_tokens": count, "total_tokens": count}
         return JSONResponse({"object": "list", "data": data, "model": name, "usage": usage})
 
+    async def rerank(http):
+        """In the format that Jina and vLLM share, and Cohere for the most part."""
+        try:
+            body = await http.json()
+            if not isinstance(body, dict):
+                raise ValueError("the body must be a JSON object")
+            if not scheduler.model.can_rank:
+                raise ValueError("this model cannot rank documents")
+            query, instruction = body.get("query"), body.get("instruction")
+            if not isinstance(query, str) or not query:
+                raise ValueError("query must be a non-empty string")
+            if not isinstance(instruction, str | None):
+                raise ValueError("instruction must be a string")
+            documents = parse_documents(body.get("documents"))
+            top = _number(body, "top_n", 0, 0, 2**31 - 1, int) or len(documents)
+            pairs = [text.encode_pair(query, d, instruction) for d in documents]
+            requests = [Request(ids, rank=True, types=types) for ids, types in pairs]
+            async for _ in worker.stream(*requests):
+                pass
+        except (ValueError, TypeError) as error:
+            return _error(str(error), 400)
+        except RuntimeError as error:
+            return _error(str(error), 500)
+        results = [{"index": i, "relevance_score": r.score} for i, r in enumerate(requests)]
+        if body.get("return_documents") is not False:
+            for result, document in zip(results, documents):
+                result["document"] = {"text": document}
+        results.sort(key=lambda r: -r["relevance_score"])
+        count = sum(len(ids) for ids, _ in pairs)
+        return JSONResponse(
+            {
+                "id": f"rerank-{uuid.uuid4().hex}",
+                "model": name,
+                "usage": {"prompt_tokens": count, "total_tokens": count},
+                "results": results[:top],
+            }
+        )
+
     async def models(http):
         entry = {"id": name, "object": "model", "created": started, "owned_by": "ulmium"}
         return JSONResponse({"object": "list", "data": [entry]})
@@ -430,6 +481,9 @@ def create_app(scheduler, text, name: str, eyes=None) -> Starlette:
             Route("/v1/chat/completions", chat_completions, methods=["POST"]),
             Route("/v1/completions", completions, methods=["POST"]),
             Route("/v1/embeddings", embeddings, methods=["POST"]),
+            Route("/v1/rerank", rerank, methods=["POST"]),
+            Route("/v2/rerank", rerank, methods=["POST"]),
+            Route("/rerank", rerank, methods=["POST"]),
             Route("/v1/models", models),
             Route("/health", health),
         ]
