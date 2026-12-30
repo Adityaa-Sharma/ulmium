@@ -15,7 +15,7 @@ PACKAGE = ROOT / "python" / "ulmium"
 
 class Build(build_py):
     def run(self):
-        for name in ("kernels.metal", "diffusion.metal"):
+        for name in ("kernels.metal", "diffusion.metal", "vision.metal"):
             shutil.copy(ROOT / "csrc" / name, PACKAGE / name)
         if sys.platform == "darwin":  # elsewhere only the pure Python parts work
             subprocess.check_call(
