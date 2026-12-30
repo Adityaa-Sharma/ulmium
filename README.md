@@ -131,6 +131,8 @@ Sound works the same way, with `{"type": "input_audio", "input_audio": {"data": 
   first picture.
 - The server does not fetch addresses or open files that a request names.
 - Sound must be a WAV file of up to 30 seconds. Its channels are mixed into one.
+- Google recommends to put images before the text, and sound after it. Its [model
+  card](https://ai.google.dev/gemma/docs/core/model_card_4) also has a prompt for transcripts.
 - An image takes up to 280 tokens, and a second of sound takes 25. Another question about the same
   image does not read it again.
 - What the 26B needs for images takes 1.3 GB, and is loaded with the first one. If there is no room
