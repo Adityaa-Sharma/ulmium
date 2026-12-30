@@ -530,7 +530,7 @@ class Model:
         qwen4 = kind == "qwen4_moe_text"
         shares = qwen4 or kind == "qwen3_5_moe_text"  # one more expert, which all tokens go through
         hybrid = shares or kind == "qwen3_5_text"  # linear attention in most layers
-        gemma = {"gemma3_text": 3, "gemma4_text": 4}.get(kind, 0)
+        gemma = {"gemma3_text": 3, "gemma4_text": 4, "gemma4_unified_text": 4}.get(kind, 0)
         gpt_oss = kind == "gpt_oss"
         plain = gpt_oss or kind in ("llama", "mistral", "qwen2")  # no norms for queries and keys
         if not hybrid and not gemma and not plain and kind not in ("qwen3", "qwen3_moe"):
@@ -723,7 +723,7 @@ class Model:
             )
         from .vision import tower_bytes  # which needs this module
 
-        # What images take, or 0 if this model cannot see any.
+        # What images and sound take, or 0 if this model can use neither.
         self.tower_bytes = tower_bytes(path)
         self._plan(weights, tables, block_bytes, max_seqs, kv_gb, layer_kinds.count(-1), reserved)
         source = (HERE / "kernels.metal").read_bytes()

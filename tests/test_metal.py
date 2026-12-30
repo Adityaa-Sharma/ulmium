@@ -901,6 +901,14 @@ def two_kinds(attention, gemma=0, heads=4, sharpness=1.0, kind="BF16", mlp=(HIDD
     return (4, True, kind, True, 64, heads, 2, sharpness, VOCAB, *mlp, attention, gemma)
 
 
+def rename(path, checkpoint, kind):
+    """Gives a model another type."""
+    text = checkpoint.cfg["text_config"] | {"model_type": kind + "_text"}
+    checkpoint.cfg |= {"model_type": kind, "text_config": text}
+    (path / "config.json").write_text(json.dumps(checkpoint.cfg))
+    return checkpoint
+
+
 # Windows shorter than a KV block of 32, of one more, and longer than every prompt, next to
 # layers without one. Then Gemma 4, whose heads of 256 and 512 elements take several
 # simdgroups. Its scores are not scaled down, so its queries are smaller here. Most are in
@@ -923,6 +931,9 @@ CASES |= {
     ),
     "gemma-128-experts": two_kinds(
         [(1, 512, 0, True), (2, 256, 40, False)], 4, 4, 0.1, "F16", (64, 128, 8)
+    ),
+    "gemma-unified": lambda path: rename(
+        path, Checkpoint(path, *CASES["gemma-window-20"]), "gemma4_unified"
     ),
     "gpt-oss": GptOss,
     "gpt-oss-f16": lambda path: GptOss(path, 4, "F16", heads=4, window=20, sink=4.0),

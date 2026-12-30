@@ -102,9 +102,10 @@ llm = LLM("mlx-community/Qwen3-0.6B-4bit")
 print(llm.generate(["The capital of France is"], max_tokens=16))
 ```
 
-### Questions about images
+### Questions about images and sound
 
-Gemma 4 26B-A4B can see. In the server, images are part of a message, as in the OpenAI API:
+Gemma 4 12B and 26B-A4B can see, and the 12B can also hear. In the server, images are part of a
+message, as in the OpenAI API:
 
 ```sh
 echo '{"messages": [{"role": "user", "content": [
@@ -123,13 +124,20 @@ print(llm.chat([{"role": "user", "content": [
 ]}], max_tokens=200))
 ```
 
+Sound works the same way, with `{"type": "input_audio", "input_audio": {"data": "...", "format":
+"wav"}}` in the server and `{"type": "audio", "audio": "voice.wav"}` in Python.
+
 - JPEG, PNG, WebP and GIF work, up to 32 MB and 64 megapixels. Of animations, the model sees the
   first picture.
 - The server does not fetch addresses or open files that a request names.
-- An image takes up to 280 tokens. Another question about the same image does not read it again.
-- The part of the model that sees takes 1.3 GB, and is loaded with the first image. If there is no
-  room for it, a smaller `--max-context` helps.
-- Requests with images do not use `--draft`.
+- Sound must be a WAV file of up to 30 seconds. Its channels are mixed into one.
+- Google recommends to put images before the text, and sound after it. Its [model
+  card](https://ai.google.dev/gemma/docs/core/model_card_4) also has a prompt for transcripts.
+- An image takes up to 280 tokens, and a second of sound takes 25. Another question about the same
+  image does not read it again.
+- What the 26B needs for images takes 1.3 GB, and is loaded with the first one. If there is no room
+  for it, a smaller `--max-context` helps. The 12B needs only 0.2 GB.
+- Requests with images or sound do not use `--draft`.
 
 ### Faster single answers
 
@@ -266,7 +274,7 @@ Ulmium loads 4-bit and 8-bit MLX checkpoints of these families of language model
 | Qwen3.5, 3.6 and 3.8 | Qwen3.8-27B, Qwen3.6-35B-A3B |
 | Qwen4 mixture of experts | Qwen4-35B-A3B |
 | Gemma 3 | 12B |
-| Gemma 4 | 26B-A4B |
+| Gemma 4 | 12B, 26B-A4B |
 | gpt-oss, with experts in MXFP4 | gpt-oss-20b |
 | Qwen2 and 2.5 | Qwen2.5-0.5B, Qwen2.5-Coder-7B |
 | Mistral | Mistral-7B-Instruct-v0.3 |
@@ -314,7 +322,8 @@ Read the licenses of the models before you use them: that of LTX-2.3 has conditi
 Ulmium is young and changes quickly. These are missing:
 
 - GGUF files. For those, use llama.cpp.
-- Prompts with sound, and prompts with images for models other than Gemma 4 26B-A4B
+- Prompts with images for models other than Gemma 4 12B and 26B-A4B, and prompts with sound for
+  models other than the 12B
 - Changing images, starting videos from an image, and LoRAs
 - Images and videos through the server
 - Reranking models, and embedding models that average their tokens
