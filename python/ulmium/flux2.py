@@ -59,6 +59,7 @@ class Transformer:
                 **{"norm_" + x: floats(f"{at}norm_{x}.weight") for x in "qk"},
             })  # fmt: skip
         k.loaded()
+        self.memory = []
 
     def _small(self, linear, x):
         """A product for a few rows, straight from and to NumPy."""
@@ -74,20 +75,29 @@ class Transformer:
             m.free()
         return y
 
-    def start(self, text: np.ndarray, height: int, width: int, times):
+    def start(self, text: np.ndarray, height: int, width: int, times, references=()):
         """Gets ready for an image of height x width latents. text has a row per token.
 
-        times are the points in time of all steps, from 1000 down to 0.
+        times are the points in time of all steps, from 1000 down to 0. references are latents of
+        images to look at, as [height][width][channels].
         """
         k, gpu, dim, heads = self.k, self.k.gpu, self.dim, self.heads
-        self.n_text, self.n_image = len(text), height * width
+        for m in self.memory:
+            m.free()
+        # The references come after the image, and only what the image becomes is computed.
+        self.n_text, self.n_made = len(text), height * width
+        self.n_image = self.n_made + sum(x.shape[0] * x.shape[1] for x in references)
         assert self.n_text % 16 == 0
         n = self.n = self.n_text + self.n_image
         room = padded(n)
         ids = np.zeros((n, 4))
         ids[: self.n_text, 3] = np.arange(self.n_text)
-        ids[self.n_text :, 1] = np.repeat(np.arange(height), width)
-        ids[self.n_text :, 2] = np.tile(np.arange(width), height)
+        first = self.n_text
+        for i, (h, w) in enumerate([(height, width), *(x.shape[:2] for x in references)]):
+            places = ids[first : first + h * w]
+            places[:, 0] = i * 10
+            places[:, 1], places[:, 2] = np.divmod(np.arange(h * w), w)
+            first += h * w
 
         time = self._small(self.time[1], silu(self._small(self.time[0], wave(times))))
         parts = [self._small(m, silu(time)) for m in self.modulation]
@@ -116,7 +126,13 @@ class Transformer:
         self.codes = k.codes(n, dim, lib)
         self.inner = k.codes(n, dim + self.hidden, lib)
         self.latent_codes = k.codes(self.n_image, self.channels, k.exact)
-        self.last_codes = k.codes(self.n_image, dim, k.exact)
+        self.last_codes = k.codes(self.n_made, dim, k.exact)
+        self.memory = [table, self.stream, self.latents, self.velocity, self.text, self.places]
+        self.memory += [self.raw, *self.q, *self.k_, *self.codes, *self.inner]
+        self.memory += [*self.latent_codes, *self.last_codes]
+        if references:
+            rows = np.concatenate([x.reshape(-1, self.channels) for x in references])
+            self.latents.array(np.float32, self.n_image, self.channels)[self.n_made :] = rows
         self.programs = []
         for step in range(len(times)):
             use = {name: [row(step, i * 3 + j) for j in range(3)] for i, name in enumerate(order)}
@@ -180,8 +196,9 @@ class Transformer:
                         dim + hidden)  # fmt: skip
             k.product(p, lib, block["out"], n, self.inner, self.stream, STREAM, gate)
             p.split()
-        k.prepare(p, k.exact, dim, n_image, image, last_scale, last_shift, self.last_codes, LAYER)
-        k.product(p, k.exact, self.out, n_image, self.last_codes, self.velocity, PLAIN)
+        made = self.n_made
+        k.prepare(p, k.exact, dim, made, image, last_scale, last_shift, self.last_codes, LAYER)
+        k.product(p, k.exact, self.out, made, self.last_codes, self.velocity, PLAIN)
         return p
 
     def step(self, i: int, latents: np.ndarray) -> np.ndarray:

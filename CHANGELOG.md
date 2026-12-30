@@ -2,12 +2,29 @@
 
 ## Unreleased
 
+- LoRAs for FLUX.2 klein, Z-Image-Turbo and LTX-2.3: `--lora FILE[:STRENGTH]` for `ulmium image` and
+  `ulmium video`, and `loras` in `ImageModel` and `VideoModel`
+- Changing images: `--image` for `ulmium image`, and `images` in `ImageModel.generate`. FLUX.2 klein
+  looks at one or more images, and Z-Image-Turbo starts from one, with a `--strength`.
+- Videos that start from an image: `--image` for `ulmium video`, and `image` in
+  `VideoModel.generate`
+- `ulmium serve` for image and video models: `/v1/images/generations`, `/v1/images/edits` and jobs
+  at `/v1/videos`, in the shape of OpenAI's API
+- FLUX.2 klein lets go of the memory for an image when it makes the next one.
+- GGUF files of Llama, Mistral 7B, Qwen2 to Qwen3.8, Gemma 3 and Gemma 4, with weights of 4 to 8
+  bits. `ulmium serve unsloth/Qwen3-14B-GGUF:Q4_0` picks a file from a repository, and a path to a
+  file works too.
 - Gemma 4 12B runs.
 - Gemma 3 and Gemma 4 12B and 26B-A4B answer questions about images, and Gemma 4 12B also about
   sound, in `/v1/chat/completions` and with the new `LLM.chat`.
 - Messages with images, videos or sound that a model cannot use are now an error. Before, some chat
   templates left them out without a word.
-- Pillow is a new dependency.
+- Pillow and python-multipart are new dependencies. They read images and uploads.
+- Embeddings with BERT, RoBERTa and XLM-RoBERTa models, such as all-MiniLM, BGE and multilingual E5,
+  and with EmbeddingGemma
+- Reranking with Qwen3-Reranker, and with BERT and RoBERTa models such as bge-reranker-v2-m3, through
+  `/v1/rerank` or `LLM.rerank`
+- Chat and completion requests to a model that only makes embeddings get a clearer error.
 
 ## 0.2.0
 

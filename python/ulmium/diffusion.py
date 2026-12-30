@@ -17,7 +17,8 @@ STRIP = 5  # at most this many times 64 outputs before the next tokens
 # In the order of their numbers in diffusion.metal.
 CONSTANTS = (
     "IN OUT GOAL STRIDE TOKENS TO_GROUPS TO_FIRST SPLIT NORM ADDS WIDTH PAIRED NORMED CAUSAL SHARE "
-    "TAPS UP LOUD WHOLE STILL GATED REPEAT WIDER LONGER SUMMED DILATION"
+    "TAPS UP LOUD WHOLE STILL GATED REPEAT WIDER LONGER SUMMED DILATION "
+    "CHANGED HALVED OTHERS"
 ).split()
 # These are 1 if nobody sets them, and the others 0.
 ONE = "SPLIT", "SHARE", "UP", "WIDER", "LONGER", "SUMMED", "STRIDE", "DILATION"
@@ -57,6 +58,7 @@ class Checkpoint:
 
     def __init__(self, path: Path):
         self.tensors = {}
+        self.added = {}  # what LoRAs add to matrices, by name
         for file in sorted(path.glob("*.safetensors")) if path.is_dir() else [path]:
             header, start = read_header(file)
             for name, t in header.items():
@@ -114,14 +116,28 @@ class Checkpoint:
             raw = f.read(size)
         if kind == "BF16":
             a = (np.frombuffer(raw, np.uint16).astype(np.uint32) << 16).view(np.float32)
-        elif kind in ("F16", "F32"):
-            a = np.frombuffer(raw, {"F16": np.float16, "F32": np.float32}[kind]).astype(np.float32)
+        elif kind in ("F16", "F32", "F64", "I32", "I64"):
+            stored = np.dtype(f"<{kind[0].lower()}{int(kind[1:]) // 8}")
+            a = np.frombuffer(raw, stored).astype(np.float32)
         else:
             raise EngineError(f"cannot read {name}, which is {kind}")
-        return a.reshape(shape)
+        a = a.reshape(shape)
+        change = self.change(name.removesuffix(".weight"))
+        return a + change[0] @ change[1] if change else a
+
+    def change(self, name):
+        """The two matrices whose product LoRAs add to a matrix, or None."""
+        if name not in self.added:
+            return None
+        ups, downs = zip(*(part.read() for part in self.added[name]), strict=True)
+        return np.concatenate(ups, 1), np.concatenate(downs, 0)
 
     def rows(self, name, rows) -> np.ndarray:
         """Some rows of a matrix, as 32-bit floats."""
+        values, change = self._rows(name, rows), self.change(name)
+        return values + change[0][rows] @ change[1] if change else values
+
+    def _rows(self, name, rows):
         outputs, inputs = self.matrix(name)
         file, start, _, kind, _ = self._find(name + ".weight")
         if not self.quantized(name):
@@ -209,9 +225,16 @@ class Kernels:
         for part, memory in zip(parts, staging, strict=True):
             checkpoint.read_into(part, memory)
         l = Linear(inputs, outputs, self.gpu.memory(size), self.gpu.memory(size // 16))
+        change, changes = checkpoint.change(name), []
+        if change:
+            kernel = "requantize" if kernel == "arrange" else kernel
+            changes = [self._stage(len(staging), size * 4)]
+            np.matmul(*change, out=changes[0].array(np.float32, outputs, inputs))
         p = Program()
-        pipeline = self._pipeline(self.exact, kernel, IN=inputs, OUT=outputs)
-        p.add(pipeline, [*staging, l.weights, l.table], [], *self._threads(l))
+        pipeline = self._pipeline(
+            self.exact, kernel, IN=inputs, OUT=outputs, CHANGED=int(bool(change))
+        )
+        p.add(pipeline, [*staging, l.weights, l.table, *changes], [], *self._threads(l))
         self.gpu.run(p)
         return l
 
@@ -265,11 +288,15 @@ class Kernels:
 
     def prepare(
         self, p, lib, width, tokens, stream, scale, shift, codes, norm=0, eps=0.0, made=None,
-        gate=None, first=0, wait=True,
+        gate=None, first=0, wait=True, others=0,
     ):  # fmt: skip
-        """codes = norm(stream) * scale + shift. Before that, stream += norm(made) * gate."""
+        """codes = norm(stream) * scale + shift. Before that, stream += norm(made) * gate.
+
+        The first tokens, as many as `others`, use the second row of scale and shift.
+        """
         sgs = -(-width // 512)
-        pipeline = self._pipeline(lib, "prepare", IN=width, NORM=norm, ADDS=int(made is not None))
+        pipeline = self._pipeline(lib, "prepare", IN=width, NORM=norm,
+                                  ADDS=int(made is not None), OTHERS=int(others > 0))  # fmt: skip
         code, step = codes
         memory = [
             stream[first * width * 4 :],
@@ -281,7 +308,7 @@ class Kernels:
             gate if gate else self.zeros,
         ]
         bits = int(np.array(eps, np.float32).view(np.int32))
-        p.add(pipeline, memory, [bits], (tokens,), 32 * sgs, (max(16, sgs * 4),), wait)
+        p.add(pipeline, memory, [bits, others], (tokens,), 32 * sgs, (max(16, sgs * 4),), wait)
 
     @staticmethod
     def _tiles(tokens, outputs):
@@ -301,15 +328,18 @@ class Kernels:
         ]
 
     def product(self, p, lib, linear, tokens, codes, to, goal, gate=None, more=None, first=0,
-                wait=True, **k):  # fmt: skip
+                wait=True, others=0, **k):  # fmt: skip
         """Multiplies codes by a matrix.
 
         For HEADS, `to` gets heads of STRIDE elements with room for TOKENS tokens. For STREAM,
-        the result times gate plus more is added to `to`. For the others gate is a bias.
+        the result times gate plus more is added to `to`, and the first tokens, as many as
+        `others`, use the second row of these. For the other goals gate is a bias.
         """
         width, outputs = linear.inputs, linear.outputs
-        pipeline = self._pipeline(lib, "product", IN=width, OUT=outputs, GOAL=goal, **k)
+        pipeline = self._pipeline(lib, "product", IN=width, OUT=outputs, GOAL=goal,
+                                  OTHERS=int(others > 0), **k)  # fmt: skip
         constants, groups, threads = self._tiles(tokens, outputs)
+        constants.append(others)
         offset = first * (k["STRIDE"] * 2 if goal == HEADS else outputs * 4)
         gate = gate or (self.ones if goal == STREAM else self.zeros)
         memory = [*self._inputs(lib, codes, width, first), linear.weights, linear.table]

@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import gguf
 from .diffusion import Checkpoint, turns
 from .engine import EngineError
 from .gpu import Gpu, Program
@@ -610,9 +611,15 @@ class Senses:
     one comes."""
 
     def __init__(self, path, model):
-        self.path, self.model = Path(path), model
-        self.config = json.loads((self.path / "config.json").read_text())
-        self.reasons = {"image": unsupported(self.config), "audio": deaf(self.config)}
+        self.path, self.model = path, model
+        if isinstance(path, gguf.File):
+            self.config = {}
+            self.reasons = dict.fromkeys(
+                ("image", "audio"), "images and sound need an MLX checkpoint, not a GGUF file"
+            )
+        else:
+            self.config = json.loads((Path(path) / "config.json").read_text())
+            self.reasons = {"image": unsupported(self.config), "audio": deaf(self.config)}
         if not model.can_see:
             for kind, reason in self.reasons.items():
                 self.reasons[kind] = reason or (
