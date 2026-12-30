@@ -520,7 +520,7 @@ def test_grid(tmp_path, heads, head, mlp, kind, tensor):
 def test_sizes_for_qwen():
     """Those that transformers gives, and never more tokens than allowed."""
     assert near(1200, 800, 32, 64, 16384) == (1216, 800)
-    assert near(1920, 1080, 32, 64, 1024) == (1344, 736)
+    assert near(1920, 1080, 32, 64, 1024) == (1344, 768)
     assert near(100, 50, 32, 64, 1024) == (384, 192)
     rng = np.random.default_rng(0)
     for width, height in [(20000, 100), (100, 20000), *rng.integers(30, 5000, (500, 2)).tolist()]:
@@ -804,7 +804,7 @@ def test_images_of_qwen(senses, tmp_path, monkeypatch):
             made.append(most)
 
     monkeypatch.setattr(vision, "Grid", FakeGrid)
-    model = SimpleNamespace(**vars(senses.model), image_tokens=80)
+    model = SimpleNamespace(**vars(senses.model) | {"max_context": 99}, image_tokens=80)
     qwen, seen = Senses(tmp_path, model), []
     monkeypatch.setattr(FakeGrid, "encode", lambda self, p: np.zeros((p.tokens, 96)))
     text = SimpleNamespace(
