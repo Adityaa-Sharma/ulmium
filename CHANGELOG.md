@@ -4,6 +4,11 @@
 
 - LoRAs for FLUX.2 klein, Z-Image-Turbo and LTX-2.3: `--lora FILE[:STRENGTH]` for `ulmium image` and
   `ulmium video`, and `loras` in `ImageModel` and `VideoModel`
+- Gemma 4 26B-A4B answers questions about images, in `/v1/chat/completions` and with the new
+  `LLM.chat`.
+- Messages with images, videos or sound that a model cannot use are now an error. Before, some chat
+  templates left them out without a word.
+- Pillow is a new dependency.
 
 ## 0.2.0
 
