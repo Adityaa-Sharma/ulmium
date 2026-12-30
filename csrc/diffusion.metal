@@ -151,6 +151,8 @@ constant int GOAL [[function_constant(2)]];
 constant constexpr int HEADS = 0, STREAM = 1, PLAIN = 2;
 constant int STRIDE [[function_constant(3)]];  // elements per head
 constant int TOKENS [[function_constant(4)]];  // tokens per head, with padding
+// The first tokens have scales, shifts and gates of their own, which lie after those of the rest.
+constant int OTHERS [[function_constant(28)]];
 constant bool TO_HEADS = GOAL == HEADS, TO_STREAM = GOAL == STREAM, TO_PLAIN = GOAL == PLAIN;
 
 kernel void product(device Code* codes [[buffer(0)]],
@@ -181,8 +183,9 @@ kernel void product(device Code* codes [[buffer(0)]],
       *(device half4*)(heads + i) = 
           half4((y[k] + *(device const float4*)(gate + out)) * (1.0f / float(1 << LOUD)));
     } else if (TO_STREAM) {
+      const int from = OTHERS && tok < c[4] ? OUT + out : out;
       *(device float4*)(stream + ulong(tok) * OUT + out) +=
-          y[k] * *(device const float4*)(gate + out) + *(device const float4*)(more + out);
+          y[k] * *(device const float4*)(gate + from) + *(device const float4*)(more + from);
     } else {
       *(device float4*)(plain + ulong(tok) * OUT + out) =
           y[k] + *(device const float4*)(gate + out);
@@ -276,7 +279,7 @@ kernel void prepare(device float* stream [[buffer(0)]],
                     device float2* steps [[buffer(4)]],
                     device const float* made [[buffer(5)]],   // only read if ADDS
                     device const float* gate [[buffer(6)]],
-                    constant float* eps [[buffer(7)]],
+                    constant float* eps [[buffer(7)]],  // and with OTHERS their number, as an int
                     uint tok [[threadgroup_position_in_grid]],
                     uint sg [[simdgroup_index_in_threadgroup]],
                     uint sgs [[simdgroups_per_threadgroup]],
@@ -284,6 +287,10 @@ kernel void prepare(device float* stream [[buffer(0)]],
                     threadgroup float* shared [[threadgroup(0)]]) {
   const int first = tid * 16;
   const bool used = first < IN;
+  if (OTHERS && int(tok) < as_type<int>(eps[1])) {
+    scale += IN;
+    shift += IN;
+  }
   float4 v[4];
   device float4* from = (device float4*)(stream + ulong(tok) * IN + (used ? first : 0));
 #pragma clang loop unroll(full)

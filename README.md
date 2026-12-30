@@ -320,6 +320,17 @@ This writes an MP4 file with the video encoder of macOS. The prompt is read by G
 (`mlx-community/gemma-3-12b-it-4bit`), which is downloaded too. The parts of the model take
 turns in memory, as they don't fit in 32 GB together.
 
+A video can also start from an image, which becomes its first frame. The prompt says what happens
+then:
+
+```sh
+ulmium video dgrauet/ltx-2.3-mlx-q8 "the fox turns its head and runs off" --image fox.png -o fox.mp4
+```
+
+In Python, pass `image="fox.png"` to `generate`. If the image has another shape than the video, its
+middle is used. The model learned from compressed videos, so the image is compressed a little
+first, and small details of it can get lost.
+
 ### LoRAs
 
 A LoRA is a small file that changes a model, for example to draw in one style. `--lora` adds one to
@@ -434,7 +445,6 @@ Ulmium is young and changes quickly. These are missing:
 - GGUF files with 2-bit or 3-bit weights, or of gpt-oss, Qwen4 and Mistral Small 3
 - Prompts with images for models other than Gemma 4 12B and 26B-A4B, prompts with sound for
   models other than the 12B, and either of them with GGUF files
-- Starting videos from an image
 - Images and videos through the server
 - The smallest Gemma 4 models (E2B and E4B)
 

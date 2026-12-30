@@ -7,7 +7,17 @@ import pytest
 from PIL import Image
 
 from ulmium import images
-from ulmium.images import Flux2, ImageModel, ZImage, cut, read_image, scaled, seen_size, write_png
+from ulmium.images import (
+    Flux2,
+    ImageModel,
+    ZImage,
+    cover,
+    cut,
+    read_image,
+    scaled,
+    seen_size,
+    write_png,
+)
 
 rng = np.random.default_rng(0)
 
@@ -151,3 +161,31 @@ def test_strength():
 def test_wrong_options(kind, message, options):
     with pytest.raises(ValueError, match=message):
         fake(kind).generate("x", **options)
+
+
+def test_first_frame_of_a_video():
+    from ulmium.videos import like_a_frame
+
+    y, x = np.mgrid[0:90, 0:160]
+    pixels = np.stack([x, y, x + y], -1).astype(np.uint8)
+    made = like_a_frame(pixels)
+    assert made.shape == pixels.shape and 0 < np.abs(made.astype(int) - pixels).mean() < 5
+    assert like_a_frame(np.zeros((10, 5000, 3), np.uint8)).shape == (8, 4096, 3)
+    middle = cover(pixels, 64, 64)
+    assert middle.shape == (64, 64, 3) and abs(middle[32, 32, 0] - 80.0) < 3
+
+
+class Still:
+    """Moves everything by 1 per unit of time."""
+
+    def step(self, i, x):
+        return [np.ones_like(a) for a in x]
+
+
+def test_first_frame_stays():
+    from ulmium.videos import VideoModel
+
+    first = np.full((4, 128), 7, np.float32)
+    x = [np.zeros((12, 128), np.float32), np.zeros((5, 128), np.float32)]
+    video, audio = VideoModel._steps(Still(), x, (1.0, 0.5, 0.0), first)
+    assert (video[:4] == 7).all() and (video[4:] == -1).all() and (audio == -1).all()

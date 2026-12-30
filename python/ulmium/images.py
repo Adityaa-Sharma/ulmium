@@ -88,6 +88,22 @@ def scaled(pixels: np.ndarray, height: int, width: int) -> np.ndarray:
     return np.array(Image.fromarray(pixels).resize((width, height), Image.Resampling.LANCZOS))
 
 
+def cover(pixels: np.ndarray, height: int, width: int) -> np.ndarray:
+    """The middle of an image, as large as it fits a size."""
+    factor = max(height / pixels.shape[0], width / pixels.shape[1])
+    size = [max(round(n * factor), m) for n, m in zip(pixels.shape, (height, width), strict=False)]
+    return cut(scaled(pixels, *size), height, width)
+
+
+def as_image(source) -> np.ndarray:
+    """Reads an image if it is a file or bytes, and checks it if it is an array."""
+    if not isinstance(source, np.ndarray):
+        return read_image(source)
+    if source.dtype != np.uint8 or source.ndim != 3 or source.shape[2] != 3 or not source.size:
+        raise ValueError("an image must be [height][width][3] of 8 bits")
+    return source
+
+
 def shifted(steps: int, mu: float) -> np.ndarray:
     """How much noise is left before every step and at the end, from 1 down to 0."""
     levels = np.linspace(1, 1 / steps, steps)
@@ -257,10 +273,7 @@ class ImageModel:
             raise ValueError("a strength needs Z-Image-Turbo and an image to start from")
         if not 0 < strength <= 1:
             raise ValueError("the strength must be more than 0, and at most 1")
-        images = [x if isinstance(x, np.ndarray) else read_image(x) for x in images]
-        for x in images:
-            if x.dtype != np.uint8 or x.ndim != 3 or x.shape[2] != 3:
-                raise ValueError("an image must be [height][width][3] of 8 bits")
+        images = [as_image(x) for x in images]
         sizes = [seen_size(*x.shape[:2]) for x in images]
         if height is None:
             height, width = [n // 16 * 16 for n in sizes[0]] if images else (1024, 1024)
@@ -277,14 +290,7 @@ class ImageModel:
         x = np.array(noise, np.float32)
         more = {}
         if images and starts:
-            # As large as it must be to cover the result.
-            pixels = images[0]
-            factor = max(height / pixels.shape[0], width / pixels.shape[1])
-            size = [
-                max(round(n * factor), m)
-                for n, m in zip(pixels.shape[:2], (height, width), strict=True)
-            ]
-            clean = self.encode(cut(scaled(pixels, *size), height, width)).reshape(x.shape)
+            clean = self.encode(cover(images[0], height, width)).reshape(x.shape)
             levels = levels[steps - max(1, round(steps * strength)) :]
             x = np.float32(levels[0]) * x + np.float32(1 - levels[0]) * clean
         elif images:

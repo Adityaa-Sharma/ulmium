@@ -6,6 +6,8 @@
   `ulmium video`, and `loras` in `ImageModel` and `VideoModel`
 - Changing images: `--image` for `ulmium image`, and `images` in `ImageModel.generate`. FLUX.2 klein
   looks at one or more images, and Z-Image-Turbo starts from one, with a `--strength`.
+- Videos that start from an image: `--image` for `ulmium video`, and `image` in
+  `VideoModel.generate`
 - FLUX.2 klein lets go of the memory for an image when it makes the next one.
 - GGUF files of Llama, Mistral 7B, Qwen2 to Qwen3.8, Gemma 3 and Gemma 4, with weights of 4 to 8
   bits. `ulmium serve unsloth/Qwen3-14B-GGUF:Q4_0` picks a file from a repository, and a path to a

@@ -52,6 +52,7 @@ class Side:
 
     def __init__(self, k: Kernels, lib, dim, tokens, hidden=0, turns=None, cross=None):
         self.dim, self.tokens, self.room = dim, tokens, padded(tokens)
+        self.clean = 0  # tokens at the start that have no noise
         n, gpu = self.room, k.gpu
         code = k.code_bytes(lib)
         self.stream = gpu.memory(n * dim * 4)
@@ -146,7 +147,7 @@ class Layers:
     def _add(self, p, parts):
         for i, (layer, side, codes, gate, more) in enumerate(parts):
             self.k.product(p, self.lib, layer["out"][0], side.tokens, codes, side.stream, STREAM,
-                           gate, more, wait=i == 0)  # fmt: skip
+                           gate, more, wait=i == 0, others=side.clean)  # fmt: skip
 
     def add_mlp(self, p, parts):
         """Lists MLPs of a layer, a side, and what its result is multiplied by as above."""
@@ -158,7 +159,7 @@ class Layers:
 
     def prepare(self, p, side, scale, shift, codes=None, norm=RMS, wait=True):
         self.k.prepare(p, self.lib, side.dim, side.tokens, side.stream, scale, shift,
-                       codes or side.codes, norm, EPS, wait=wait)  # fmt: skip
+                       codes or side.codes, norm, EPS, wait=wait, others=side.clean)  # fmt: skip
 
 
 class Connector:
@@ -284,8 +285,8 @@ class Transformer:
     def _dense(c, name):
         return c.rows(name, np.arange(c.matrix(name)[0])), c.read(name + ".bias")
 
-    def start(self, texts, positions, times):
-        """Gets ready for one video.
+    def start(self, texts, positions, times, clean=0):
+        """Gets ready for one video. Its first tokens, as many as `clean`, have no noise.
 
         texts and positions are for video and audio. A position has seconds, y and x, or only
         seconds. times are the noise levels of all steps, from 0 to 1.
@@ -306,6 +307,7 @@ class Transformer:
             first = k.codes(tokens, channels, k.exact), k.codes(tokens, dim, k.exact)
             self.latents.append((k.gpu.memory(size), k.gpu.memory(size), *first))
             self.memory += [*self.latents[i][:2], *first[0], *first[1]]
+        self.sides[0].clean = clean
         self.programs = [self._program(t) for t in times]
 
     def free(self):
@@ -332,6 +334,14 @@ class Transformer:
         k, layers, p = self.k, self.layers, Program()
         f, sides, texts = self._floats, self.sides, self.texts
         made = {x: self._modulate(x, 9, time) for x in KINDS}
+        if sides[0].clean:
+            # Vectors for the video get a second row, for tokens without noise.
+            still = self._modulate("video", 9, 0)
+            made["video"] = [np.stack(pair, -2) for pair in zip(made["video"], still, strict=True)]
+
+        def rows(table, i):
+            return table[:, None] if i == 0 and sides[0].clean else table
+
         text_made = [self._modulate(x + "_text", 2, time)[0] for x in KINDS]
         cross_made = [self._modulate(x + "_cross", 4, time)[0] for x in KINDS]
         gate_made = [self._modulate(x + "_gate", 1, time)[0] for x in KINDS]
@@ -345,9 +355,17 @@ class Transformer:
             k.product(p, k.exact, into, side.tokens, codes, side.stream, PLAIN, bias, wait=i == 0)
 
         for block in self.blocks:
-            tables = [t + made[x][0] for t, x in zip(block["tables"], KINDS, strict=True)]
+            tables = [
+                rows(t, i) + made[x][0]
+                for i, (t, x) in enumerate(zip(block["tables"], KINDS, strict=True))
+            ]
             text_tables = [t + m for t, m in zip(block["text_tables"], text_made, strict=True)]
             cross = [t[:4] + m for t, m in zip(block["cross_tables"], cross_made, strict=True)]
+            ends = [t[4] + m[0] for t, m in zip(block["cross_tables"], gate_made, strict=True)]
+            if sides[0].clean:
+                # What passes between the two depends on the noise of the whole video.
+                cross[0] = np.stack([cross[0]] * 2, 1)
+                ends[0] = np.stack([ends[0]] * 2)
 
             def gates(kind, vectors, block=block):
                 """For both sides: the vector, and it times the bias of the layer's end."""
@@ -379,7 +397,6 @@ class Transformer:
                 asks, told = (0, 2) if i == 0 else (2, 0)
                 layers.prepare(p, s, f(1 + t[asks]), f(t[asks + 1]), wait=i == 0)
                 layers.prepare(p, s, f(1 + t[told]), f(t[told + 1]), s.other, wait=False)
-            ends = [t[4] + m[0] for t, m in zip(block["cross_tables"], gate_made, strict=True)]
             g = gates("cross", ends)
             layers.add_attention(p, [
                 (block["cross"][i], s, s.codes, o, o.other, s.cross, o.cross, *g[i])
@@ -392,9 +409,9 @@ class Transformer:
             p.split()
 
         for i, (side, x) in enumerate(zip(sides, KINDS, strict=True)):
-            shift, scale = self.ends[i][4] + made[x][1]
+            shift, scale = rows(self.ends[i][4], i) + made[x][1]
             k.prepare(p, k.exact, side.dim, side.tokens, side.stream, f(1 + scale), f(shift),
-                      self.latents[i][3], LAYER, EPS, wait=i == 0)  # fmt: skip
+                      self.latents[i][3], LAYER, EPS, wait=i == 0, others=side.clean)  # fmt: skip
         for i, side in enumerate(sides):
             _, _, out, bias, _ = self.ends[i]
             k.product(p, k.exact, out, side.tokens, self.latents[i][3], self.latents[i][1], PLAIN,
