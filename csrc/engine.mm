@@ -160,7 +160,7 @@ struct Slot {
   bool several = false;       // whether a sequence has several tokens
   bool chooses = false;       // whether a token has more before it than full attention reads
   // Made when first needed.
-  id<MTLBuffer> given = nil, given_rows = nil, ahead_ends = nil, places = nil;
+  id<MTLBuffer> given = nil, given_rows = nil, ahead_ends = nil, places = nil, group_places = nil;
   int n_given = 0;
   bool ahead = false;  // whether a token sees others after it
   bool placed = false;  // whether places is in use
@@ -320,7 +320,7 @@ struct ulm_engine {
   id<MTLComputePipelineState> add_streams[3] = {}, squeeze = nil, mix_streams = nil;
   id<MTLBuffer> wide, squeezed, low, opened, stream_shares;
   id<MTLComputePipelineState> dense_router[2] = {};  // for 1 and 4 tokens
-  id<MTLComputePipelineState> index_tokens = nil, choose_groups = nil;
+  id<MTLComputePipelineState> index_tokens = nil, index_placed = nil, choose_groups = nil;
   id<MTLBuffer> index_made, index_queries, chosen, group_scores;
   // Lookups run one after the other in the order of the steps. The GPU waits for the event.
   Lookup lookup;
@@ -1022,7 +1022,8 @@ void encode_kv(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, int n) {
 
 // Keeps what selective attention needs to know about the tokens, and lets each pick its groups.
 void encode_index(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, int n) {
-  [e setComputePipelineState:m->index_tokens];
+  [e setComputePipelineState:s.placed ? m->index_placed : m->index_tokens];
+  if (s.placed) bind(e, 10, s.places), bind(e, 11, s.group_places);
   bind(e, 0, m->index_made);
   bind(e, 1, l.index_q_norm);
   bind(e, 2, l.index_k_norm);
@@ -2906,6 +2907,13 @@ bool prepare_given(ulm_engine* m, Slot& s, Slot& late, bool given, bool ahead, b
       if (!a.write_placed && !(a.write_placed = build("kv_write"))) return false;
       if (!a.rotate_placed && !(a.rotate_placed = build("rotate"))) return false;
     }
+    if (c.index_heads) {
+      if (!make(s.group_places, c.max_tokens * 12)) return false;
+      if (!m->index_placed)
+        m->index_placed = m->build(m->library, "index_tokens", [MTLFunctionConstantValues new],
+                                   false, false, true);
+      if (!m->index_placed) return false;
+    }
   }
   if (!ahead) return true;
   // Kernels read whole runs, also past the last token.
@@ -2935,7 +2943,8 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
               int n_seqs, const int32_t* tables, int n_out, const int32_t* out_rows,
               const ulm_sample* samples, int n_hidden, const int32_t* hidden_rows,
               const ulm_state* states, int n_given, const int32_t* given_rows,
-              const uint16_t* given, const int32_t* ends, const int32_t* places) {
+              const uint16_t* given, const int32_t* ends, const int32_t* places,
+              const int32_t* group_places) {
   @autoreleasepool {
     const ulm_config& c = m->c;
     if (n < 1 || n > c.max_tokens || n_seqs < 1 || n_seqs > c.max_tokens || n_out < 0 ||
@@ -2960,8 +2969,8 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
     if (n_given < 0 || n_given > n) return fail("too many given vectors");
     for (int i = 0; i < n_given; i++)
       if (given_rows[i] < 0 || given_rows[i] >= n) return fail("given row out of range");
-    if (places && (m->index_tokens || c.shared))
-      return fail("this model has no places for tokens of images");
+    if (places && c.shared) return fail("this model has no places for tokens of images");
+    if (places && c.index_heads && !group_places) return fail("groups of tokens need places too");
     bool ahead = false;
     for (int i = 0; ends && i < n; i++) {
       if (ends[i] < pos[i]) return fail("a token must see itself");
@@ -3013,6 +3022,7 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
     s.ahead = ahead;
     s.placed = places;
     if (places) memcpy(s.places.contents, places, n * 12);
+    if (places && c.index_heads) memcpy(s.group_places.contents, group_places, n * 12);
     if (n_given) {
       memcpy(s.given.contents, given, (size_t)n_given * c.dim * 2);
       memcpy(s.given_rows.contents, given_rows, n_given * 4);

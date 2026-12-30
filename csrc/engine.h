@@ -148,14 +148,16 @@ int ulm_grow(ulm_engine* e, int blocks);
 // window, or is null if that is its own. A token that sees others after it must be in one step
 // with them, and may not see further than they do.
 // places has [n][3] places in time, height and width for the rotary embedding, which take turns
-// with its frequencies. If it is null, those of a token are all its position.
+// with its frequencies. If it is null, those of a token are all its position. Selective attention
+// also needs group_places, which are those of the first token of every token's group of four.
 // Returns a slot for ulm_wait, or -1.
 #define ULM_SLOTS 3
 int ulm_submit(ulm_engine* e, int n, const int32_t* tokens, const int32_t* pos, const int32_t* seq,
               int n_seqs, const int32_t* tables, int n_out, const int32_t* out_rows,
               const ulm_sample* samples, int n_hidden, const int32_t* hidden_rows,
               const ulm_state* states, int n_given, const int32_t* given_rows,
-              const uint16_t* given, const int32_t* ends, const int32_t* places);
+              const uint16_t* given, const int32_t* ends, const int32_t* places,
+              const int32_t* group_places);
 // Waits for a step and copies its sampled tokens. gpu_seconds may be null.
 int ulm_wait(ulm_engine* e, int slot, int32_t* out, double* gpu_seconds);
 // Raw logits of a finished step, [n_out][vocab] in the model's type, before the softcap.

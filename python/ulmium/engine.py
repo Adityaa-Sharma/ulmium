@@ -93,7 +93,7 @@ def _library():
         ("ulm_set_ggml", i, [p, s, i, C.c_uint64, i, i, i, p, p, i, i]),
         ("ulm_finalize", i, [p]),
         ("ulm_grow", i, [p, i]),
-        ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p, i, p, p, i, p, p, p, p]),
+        ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p, i, p, p, i, p, p, p, p, p]),
         ("ulm_wait", i, [p, i, p, C.POINTER(C.c_double)]),
         ("ulm_guess", i, [p, i, i, p, i, i, p, p, p, C.POINTER(C.c_double)]),
         ("ulm_logits", p, [p, i]),
@@ -880,8 +880,16 @@ class Model:
         headers = [read_header(f) for f in files]
         if not any(k.startswith(prefix) for h, _ in headers for k in h):
             prefix = ""
+        # What looks at images is loaded elsewhere.
         return files, [
-            ({k.removeprefix(prefix): v for k, v in h.items() if k.startswith(prefix)}, start)
+            (
+                {
+                    k.removeprefix(prefix): v
+                    for k, v in h.items()
+                    if k.startswith(prefix) and not k.startswith("model.vision_tower.")
+                },
+                start,
+            )
             for h, start in headers
         ]
 
@@ -1001,7 +1009,7 @@ class Model:
 
     def submit(
         self, tokens, pos, seq, tables, out_rows, temperatures, seeds, hidden_rows=(), states=None,
-        given=None, places=None,
+        given=None, places=None, group_places=None,
     ) -> int:  # fmt: skip
         """Submits a step and returns its slot. See ulm_submit for the arguments.
 
@@ -1009,7 +1017,8 @@ class Model:
         state with its own number. given has the rows of tokens that are parts of images, their
         vectors from stored(), and for all tokens the last position that they see. The last is
         only used if images of this model are read in both directions. places has the time, height
-        and width of every token, if they are not just its position.
+        and width of every token, if they are not just its position. group_places has those of the
+        first token of its group, whose size is POOL, for selective attention.
         """
         arrays = [np.ascontiguousarray(a, dtype=np.int32) for a in (tokens, pos, seq, tables)]
         rows = np.asarray(out_rows, dtype=np.int32)
@@ -1036,10 +1045,16 @@ class Model:
                 raise ValueError("step arrays do not match")
         else:
             ends = None
-        if places is not None:
-            places = np.ascontiguousarray(places, dtype=np.int32)
-            if places.shape != (len(tokens), 3):
-                raise ValueError("step arrays do not match")
+        if self.config.layer_input and len(given_rows):
+            # What these models look up for each layer is that of the padding token.
+            tokens = tokens.copy()
+            tokens[given_rows] = 0
+        both = [places, group_places]
+        for i, x in enumerate(both):
+            if x is not None:
+                both[i] = x = np.ascontiguousarray(x, dtype=np.int32)
+                if x.shape != (len(tokens), 3):
+                    raise ValueError("step arrays do not match")
         return self._check(
             self._lib.ulm_submit(
                 self._handle,
@@ -1059,7 +1074,7 @@ class Model:
                 given_rows.ctypes.data,
                 vectors.ctypes.data,
                 None if ends is None else ends.ctypes.data,
-                None if places is None else places.ctypes.data,
+                *(None if x is None else x.ctypes.data for x in both),
             )
         )
 

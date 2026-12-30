@@ -2630,7 +2630,7 @@ constant constexpr int INDEX_DIM = 128, POOL = 4;
 // expressions, so v(e) gives its elements.
 template <typename Values>
 inline float4 index_vector(Values v, device const T* norm, device const float* inv_freq,
-                           float pos, uint lane) {
+                           int3 place, uint lane) {
   constexpr int HALF = ROTARY / 2;
   float4 a, b;
   int other[4];
@@ -2647,7 +2647,8 @@ inline float4 index_vector(Values v, device const T* norm, device const float* i
     const int e = lane * 4 + i;
     a[i] *= inv * float(norm[e]);
     if (e >= ROTARY) continue;
-    float cs, sn = sincos(pos * inv_freq[e % HALF], cs);
+    const int f = e % HALF;
+    float cs, sn = sincos(float(PLACED ? place[f % 3] : place.x) * inv_freq[f], cs);
     const float turned = b[i] * inv * float(norm[other[i]]);
     a[i] = e < HALF ? a[i] * cs - turned * sn : a[i] * cs + turned * sn;
   }
@@ -2668,7 +2669,8 @@ struct Pooled {
   }
 };
 
-// Makes the queries, keeps the keys, and pools those of a group with its last token.
+// Makes the queries, keeps the keys, and pools those of a group with its last token. The place
+// of a group is that of its first token, which may be from an earlier step.
 kernel void index_tokens(device const T* made [[buffer(0)]],  // [token][queries, then key]
                          device const T* q_norm [[buffer(1)]],
                          device const T* k_norm [[buffer(2)]],
@@ -2679,6 +2681,9 @@ kernel void index_tokens(device const T* made [[buffer(0)]],  // [token][queries
                          device T* keys [[buffer(7)]],     // [block][BLOCK][INDEX_DIM]
                          device T* pools [[buffer(8)]],    // [block][BLOCK / POOL][INDEX_DIM]
                          device T* queries [[buffer(9)]],  // [token][INDEX_HEADS][INDEX_DIM]
+                         device const packed_int3* places [[buffer(10), function_constant(PLACED)]],
+                         device const packed_int3* group_places
+                         [[buffer(11), function_constant(PLACED)]],
                          uint2 tg [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_simdgroup]]) {
   constexpr int WIDTH = (INDEX_HEADS + 1) * INDEX_DIM;
@@ -2686,7 +2691,7 @@ kernel void index_tokens(device const T* made [[buffer(0)]],  // [token][queries
   using Part = vec<T, 4>;
   if (head < INDEX_HEADS) {
     const float4 q = index_vector(One{made + tok * WIDTH + head * INDEX_DIM}, q_norm, inv_freq,
-                                  float(p), lane);
+                                  place_of(p, places, tok), lane);
     ((device Part*)(queries + (tok * INDEX_HEADS + head) * INDEX_DIM))[lane] = Part(q);
     return;
   }
@@ -2702,7 +2707,8 @@ kernel void index_tokens(device const T* made [[buffer(0)]],  // [token][queries
     const bool here = back <= tok && seq[tok - min(back, tok)] == seq[tok];
     group.v[i] = here ? made - back * WIDTH : keys + (p - back) % BLOCK * INDEX_DIM;
   }
-  const float4 k = index_vector(group, k_norm, inv_freq, float(p - POOL + 1), lane);
+  const int3 place = place_of(p - POOL + 1, group_places, tok);
+  const float4 k = index_vector(group, k_norm, inv_freq, place, lane);
   pools += (block * (BLOCK / POOL) + p % BLOCK / POOL) * INDEX_DIM;
   ((device Part*)pools)[lane] = Part(k);
 }

@@ -104,8 +104,8 @@ print(llm.generate(["The capital of France is"], max_tokens=16))
 
 ### Questions about images and sound
 
-Gemma 3, Gemma 4, and Qwen3.5, 3.6 and 3.8 can see. Gemma 4 E2B, E4B and 12B can also hear. In the
-server, images are part of a message, as in the OpenAI API:
+Gemma 3, Gemma 4, Mistral Small 3.1 and 3.2, and Qwen3.5 and later can see. Gemma 4 E2B, E4B and 12B
+can also hear. In the server, images are part of a message, as in the OpenAI API:
 
 ```sh
 echo '{"messages": [{"role": "user", "content": [
@@ -138,8 +138,13 @@ Sound works the same way, with `{"type": "input_audio", "input_audio": {"data": 
 - With Qwen, an image has a token for every 32 by 32 pixels, and at most 1,024. Larger ones are
   scaled down. `--image-tokens` allows up to 16,384, for finer details. But looking at an image
   takes about 1 second with 1,024 tokens, 4 with 2,048 and 19 with 4,096 on an M6.
-- What a model needs for images is loaded with the first one: 1.1 GB for Gemma 3 and Qwen, and
-  1.3 GB for Gemma 4 26B-A4B. Gemma 4 E2B and E4B need 0.4 GB for images and 0.9 GB for sound, and
+- With Mistral, it is one for every 28 by 28 pixels, with the same limit, and larger images than
+  1,540 pixels are always scaled down.
+- Images with Mistral Small and Qwen4 were tested only with small random models yet. Some MLX files
+  have no vision part, such as those of Mistral Small 3.2 from mlx-community, and then only text
+  works.
+- What a model needs for images is loaded with the first one: 1.1 GB for Gemma 3 and Qwen,
+  1.2 GB for Mistral Small, and 1.3 GB for Gemma 4 26B-A4B. Gemma 4 E2B and E4B need 0.4 GB for images and 0.9 GB for sound, and
   12B only 0.2 GB. If there is no room for it, a smaller `--max-context` helps.
 - That memory is kept free from the start, so large models have less for the text of all requests
   together. `--image-tokens 0` turns images and sound off and gives it back. On a Mac with 32 GB,
@@ -491,8 +496,8 @@ Ulmium is young and changes quickly. These are missing:
 
 - GGUF files with 2-bit or 3-bit weights, or of gpt-oss, Qwen4, Mistral Small 3 and
   Gemma 4 E2B and E4B
-- Prompts with images for models other than Gemma 3, Gemma 4, and Qwen3.5, 3.6 and 3.8, prompts with
-  sound for models other than Gemma 4 E2B, E4B and 12B, and either of them with GGUF files
+- Prompts with sound for models other than Gemma 4 E2B, E4B and 12B, and prompts with images or sound
+  for GGUF files
 - Prompts with videos
 
 ## Develop

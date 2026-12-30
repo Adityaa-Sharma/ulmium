@@ -894,8 +894,9 @@ class Qwen4(Hybrid):
         made = linear(x, p + "index_qk_proj").reshape(n, 5, 128)
         groups = np.arange(n // 4)
         k = made[: n // 4 * 4, 4].reshape(-1, 4, 128).mean(1)
-        q = self.turn(norm(made[:, :4], self.w[p + "q_layernorm"]), np.arange(n))
-        k = self.turn(norm(k, self.w[p + "k_layernorm"])[:, None], groups * 4)[:, 0]
+        places = np.arange(n)[:, None] if self.places is None else self.places
+        q = self.turn(norm(made[:, :4], self.w[p + "q_layernorm"]), places)
+        k = self.turn(norm(k, self.w[p + "k_layernorm"])[:, None], places[groups * 4])[:, 0]
         score = np.maximum(np.einsum("ihd,gd->ihg", q, k), 0).sum(1)
         out = np.zeros((n, n), bool)
         for t in range(n):
@@ -917,9 +918,12 @@ class Qwen4(Hybrid):
         out[self.unsure] = np.nan
         return out
 
-    def turn(self, x, pos):
+    def turn(self, x, places):
         half = int(256 * self.rotary) // 2
-        angle = pos[:, None] * inverse_frequencies(self.cfg["text_config"], 256)[:half]
+        angle = (
+            places[:, np.arange(half) % places.shape[1]]
+            * inverse_frequencies(self.cfg["text_config"], 256)[:half]
+        )
         cos, sin = np.cos(angle)[:, None], np.sin(angle)[:, None]
         a, b, rest = np.split(x, [half, 2 * half], axis=-1)
         return np.concatenate([a * cos - b * sin, a * sin + b * cos, rest], -1)
@@ -932,7 +936,10 @@ class Qwen4(Hybrid):
                 x = np.where(np.asarray(rounded)[rows, None], to_int8(x, self.group), x)
             return x @ w[name][expert].T
 
-        h = np.repeat(w["model.embed_tokens"][tokens][:, None], self.STREAMS, 1)
+        h = w["model.embed_tokens"][tokens]
+        for start, vectors in self.images:
+            h[start : start + len(vectors)] = vectors
+        h = np.repeat(h[:, None], self.STREAMS, 1)
         self.unsure = np.zeros(len(h), bool)
         self.trace, self.settled = [h.reshape(len(h), -1)], [np.ones(len(h), bool)]
         for i in range(len(self.attention)):
@@ -1297,7 +1304,7 @@ def test_images(tmp_path, path, case, cuts):
 
 
 @pytest.mark.parametrize("cuts", [(), (10, 47), (3, 60, 61, 70), (48, 90)])
-@pytest.mark.parametrize("case", [*(case for case in HYBRIDS if "qwen4" not in case), "qwen3-4bit"])
+@pytest.mark.parametrize("case", [*HYBRIDS, "qwen3-4bit"])
 def test_places(tmp_path, path, case, cuts):
     """Tokens of images have places in height and width, and the text after them goes on there."""
     checkpoint = make(tmp_path, case)
@@ -1317,7 +1324,7 @@ def test_places(tmp_path, path, case, cuts):
     masks = [rounded(model, end - start) for start, end in spans]
     near = None if masks[0] is None else checkpoint.forward(tokens, np.concatenate(masks))
     checkpoint.places = None
-    assert np.abs(checkpoint.forward(tokens)[-1] - want[-1]).max() > 0.01  # they matter
+    assert np.nanmax(np.abs(checkpoint.forward(tokens) - want)) > 0.01  # they matter
     checkpoint.images = ()
     text = rng.integers(0, VOCAB, 40)
     alone = checkpoint.forward(text)
@@ -1332,6 +1339,7 @@ def test_places(tmp_path, path, case, cuts):
             [len(pos) - 1, len(pos) + n - 1], [0] * 2, [0] * 2,
             given=(rows - start, model.stored(vectors[rows - 12]), None),
             places=[*places[pos], *([i] * 3 for i in range(n))],
+            group_places=[*places[pos // 4 * 4], *([i // 4 * 4] * 3 for i in range(n))],
         )  # fmt: skip
         model.wait(slot, 2)
         close(model.logits(slot, 0), want[end - 1], None if near is None else near[end - 1])
@@ -1339,7 +1347,8 @@ def test_places(tmp_path, path, case, cuts):
             close(model.logits(slot, 1), alone[n - 1])
     # Places that are the positions change nothing at all.
     out = []
-    for more in ({}, {"places": np.arange(40)[:, None].repeat(3, 1)}):
+    pos = np.arange(40)[:, None].repeat(3, 1)
+    for more in ({}, {"places": pos, "group_places": pos // 4 * 4}):
         slot = model.submit(text, range(40), [0] * 40, table(model, 3, 4), [39], [0], [0], **more)
         model.wait(slot, 1)
         out.append(model.logits(slot, 0).copy())
@@ -1347,9 +1356,26 @@ def test_places(tmp_path, path, case, cuts):
     model.close()
 
 
-@pytest.mark.parametrize("case", ["gemma-small", "qwen4"])
-def test_models_without_places(tmp_path, case):
-    make(tmp_path, case)
+@pytest.mark.parametrize("name", ["model.vision_tower.a.weight", "vision_tower.a.weight"])
+def test_vision_towers_are_left_out(tmp_path, name):
+    """Files of Qwen4 have both parts under names that start the same way."""
+    make(tmp_path, "qwen4")
+    whole = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05)
+    text = json.dumps({name: {"dtype": "F32", "shape": [64], "data_offsets": [0, 256]}}).encode()
+    data = len(text).to_bytes(8, "little") + text + bytes(256)
+    (tmp_path / "model-2.safetensors").write_bytes(data)
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05)
+    out = []
+    for m in (whole, model):
+        slot = m.submit(range(40), range(40), [0] * 40, table(m, 3, 4), [39], [0], [0])
+        m.wait(slot, 1)
+        out.append(m.logits(slot, 0).copy())
+        m.close()
+    np.testing.assert_array_equal(*out)
+
+
+def test_models_without_places(tmp_path):
+    make(tmp_path, "gemma-small")
     model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05)
     with pytest.raises(EngineError, match="no places"):
         model.submit([1], [0], [0], table(model, 0), [0], [0], [0], places=[[0, 0, 0]])

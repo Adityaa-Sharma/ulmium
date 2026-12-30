@@ -87,7 +87,7 @@ class FakeModel:
 
     def submit(
         self, tokens, pos, seq, tables, rows, temps, seeds, hidden_rows=(), states=(), given=None,
-        places=None,
+        places=None, group_places=None,
     ):  # fmt: skip
         c = self.config
         assert len(rows) == len(temps) == len(seeds)
@@ -108,7 +108,6 @@ class FakeModel:
         tokens = [self.previous[-1 - t] if t < 0 else int(t) for t in tokens]
         if given:
             places = {(s, p) for s, p in zip(seq, pos)}
-            assert not np.asarray(tokens)[given[0]].any()  # E2B looks up inputs for these too
             for row, vector in zip(given[0], given[1], strict=True):
                 tokens[row] = int(vector[0])
             for row, (s, p, end) in enumerate(zip(seq, pos, given[2], strict=True)):
@@ -366,12 +365,18 @@ class Placing(FakeModel):
         self.placed = np.full((*self.kv.shape, 3), -1)
         self.seen = {}
 
-    def submit(self, tokens, pos, seq, tables, rows, *args, places=None, **options):
+    def submit(
+        self, tokens, pos, seq, tables, rows, *args, places=None, group_places=None, **options
+    ):
         size = self.config.block_tokens
         if places is None:
             places = np.repeat(np.array(pos)[:, None], 3, 1)
         blocks = [tables[s][p // size] for s, p in zip(seq, pos)]
         self.placed[blocks, np.array(pos) % size] = places
+        if group_places is not None:  # of the first of four tokens, also from earlier steps
+            for p, s, place in zip(pos, seq, group_places, strict=True):
+                first = p // 4 * 4
+                assert (self.placed[tables[s][first // size], first % size] == place).all()
         slot = super().submit(tokens, pos, seq, tables, rows, *args, **options)
         for row in rows:
             at = np.arange(pos[row] + 1)

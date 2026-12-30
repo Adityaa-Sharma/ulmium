@@ -7,6 +7,7 @@
 //   DIM, HEADS, HEAD, EPS
 //   BIASES       1 for towers with LayerNorm and biases, 0 for those of Gemma 4 with RMSNorm
 //   CLIPS        1 if what products read and make stays within ranges from the checkpoint
+//   PLAIN        1 for that of Mistral, with RMSNorm only before the parts of a layer, and silu
 //
 // How things lie in memory:
 //   stream   [patches][DIM], in 32 bits
@@ -108,6 +109,8 @@ inline float4 gelu(float4 x) {
   return 0.5f * x * (1.0f + tanh(clamp(0.7978845608f * (x + 0.044715f * x * x * x), -9.0f, 9.0f)));
 }
 
+inline float4 silu(float4 x) { return x / (1.0f + exp(-x)); }
+
 #if BIASES
 // gelu(made + bias)
 kernel void gate(device const vec<T, 4>* made [[buffer(0)]],
@@ -119,7 +122,7 @@ kernel void gate(device const vec<T, 4>* made [[buffer(0)]],
   to[i] = vec<T, 4>(gelu(float4(made[i]) + bias[i % (OUT / 4)]));
 }
 #else
-// gelu(gate) * up
+// gelu(gate) * up, or with silu
 kernel void gate(device const vec<T, 4>* gates [[buffer(0)]],
                  device const vec<T, 4>* ups [[buffer(1)]],
                  device vec<T, 4>* to [[buffer(2)]],
@@ -127,7 +130,7 @@ kernel void gate(device const vec<T, 4>* gates [[buffer(0)]],
                  uint i [[thread_position_in_grid]]) {
   if (int(i) >= c[0]) return;
   const float4 gate = clip(float4(gates[i]), c + 1), up = clip(float4(ups[i]), c + 3);
-  to[i] = vec<T, 4>(clip(gelu(gate) * up, c + 5));
+  to[i] = vec<T, 4>(clip((PLAIN ? silu(gate) : gelu(gate)) * up, c + 5));
 }
 #endif
 
@@ -164,6 +167,7 @@ kernel void prepare(device float4* stream [[buffer(0)]],
 }
 #else
 // stream += norm(made) * after, and then x = norm(stream) * before. A threadgroup is a patch.
+// If the tower is PLAIN, made is added as it is.
 kernel void prepare(device float4* stream [[buffer(0)]],
                     device const vec<T, 4>* made [[buffer(1)]],  // only read if ADDS
                     device const float4* after [[buffer(2)]],
@@ -179,7 +183,11 @@ kernel void prepare(device float4* stream [[buffer(0)]],
   float4 h = stream[at];
   if (ADDS) {
     const float4 v = clip(float4(made[at]), ranges);
+#if PLAIN
+    h += v;
+#else
     h += v * rsqrt(together(dot(v, v), sg, sgs, shared) / DIM + EPS) * after[tid];
+#endif
     stream[at] = h;
   }
   h = h * rsqrt(together(dot(h, h), sg, sgs, shared) / DIM + EPS) * before[tid];
@@ -189,8 +197,8 @@ kernel void prepare(device float4* stream [[buffer(0)]],
 
 // ---------------------------------------------------------------- attention
 
-#if BIASES
-// Adds the bias to one head of a patch. Queries and keys are scaled, so that their products come
+#if BIASES || PLAIN
+// Adds the bias to one head of a patch, which is zero if the tower is PLAIN. Queries and keys are scaled, so that their products come
 // out divided by sqrt(HEAD), and rotated: element i together with i + HEAD / 2.
 kernel void rotate(device const T* made [[buffer(0)]],        // [patch][HEADS][HEAD]
                    device const float* bias [[buffer(1)]],    // [HEADS][HEAD]

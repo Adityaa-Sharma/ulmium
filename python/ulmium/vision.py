@@ -29,12 +29,30 @@ MOST_BYTES = 32 << 20  # of its file
 NO_RANGES = [0] * 6  # for kernels that do not look at them
 KEPT = 32  # images and sounds whose vectors are remembered
 WB = "weight", "bias"
-QWEN = "qwen3_5", "qwen3_5_moe"
-# Tokens of an image with Qwen: the least, how many a user can allow, and how many are usual.
+QWEN = "qwen3_5", "qwen3_5_moe", "qwen4_moe"
+SIZED = *QWEN, "mistral3"  # models whose images can have as many tokens as the user allows
+# The tower of Mistral Small 3.1 and 3.2, for files that do not describe it.
+PIXTRAL = {
+    "model_type": "pixtral", "hidden_size": 1024, "intermediate_size": 4096, "head_dim": 64,
+    "num_attention_heads": 16, "num_hidden_layers": 24, "patch_size": 14, "image_size": 1540,
+    "rope_theta": 10000.0,
+}  # fmt: skip
+# Tokens of an image for these: the least, how many a user can allow, and how many are usual.
 LEAST_TOKENS, MOST_TOKENS, USUAL_TOKENS = 64, 16384, 1024
 # Layers per command buffer, so that text can go on between them, and with how many patches each
 # gets its own.
 TOGETHER, LARGE = 4, 4096
+
+
+def read_config(path):
+    """The config of a model. Some files of Mistral Small have a vision tower and do not say so,
+    and others say so and have none."""
+    config = json.loads((Path(path) / "config.json").read_text())
+    if config.get("model_type") == "mistral3":
+        v = config.pop("vision_config", None) or {}
+        if Pixtral.names.format(0) + "attention_norm.weight" in Checkpoint(Path(path)):
+            config["vision_config"] = PIXTRAL | v
+    return config
 
 
 class ImageError(ValueError):
@@ -99,18 +117,32 @@ def near(width, height, unit, least, most):
     return w * unit, h * unit
 
 
+def within(width, height, unit, edge, most):
+    """The size with squares of `unit` pixels in which an image fits that is no longer than `edge`
+    pixels. This is how Mistral does it, but with at most `most` squares."""
+    ratio = max(width / edge, height / edge, 1)
+    width, height = (max(1, int(side / ratio)) for side in (width, height))
+    w, h = -(-width // unit), -(-height // unit)
+    if w * h > most:
+        w, h = (min(side, edge) // unit for side in fit(width, height, unit, most))
+    return w * unit, h * unit
+
+
 class Picture:
     """An image cut into patches, whose rows hold y, x and then the color, from 0 to 1."""
 
-    def __init__(self, image, patch, pool, most, side=None, least=0):
+    def __init__(self, image, patch, pool, most, side=None, least=0, edge=None):
         """most is how many tokens it can have. With side, it gets this width and height, whatever
-        its shape. With least, it keeps its size if that makes at least so many tokens."""
+        its shape. With least, it keeps its size if that makes at least so many tokens, and with
+        edge, if it is not longer than that."""
         from PIL import Image
 
         if side:
             size = side, side
         elif least:
             size = near(image.width, image.height, patch * pool, least, most)
+        elif edge:
+            size = within(image.width, image.height, patch * pool, edge, most)
         else:
             size = fit(image.width, image.height, patch * pool, most)
         if image.size != size:
@@ -135,9 +167,14 @@ def matrix(checkpoint, name, inputs):
     outputs, groups = scales.shape
     file, start, size, _, _ = checkpoint._find(name + ".weight")
     bits = np.unpackbits(np.fromfile(file, np.uint8, size, offset=start), bitorder="little")
-    codes = bits.reshape(outputs, groups, inputs // groups, -1).astype(np.float32)
-    codes = codes @ 2.0 ** np.arange(codes.shape[-1], dtype=np.float32)
-    return (codes * scales[..., None] + biases[..., None]).reshape(outputs, inputs)
+    bits = bits.reshape(outputs, groups, inputs // groups, -1)
+    values = 2.0 ** np.arange(bits.shape[-1], dtype=np.float32)
+    out = np.empty((outputs, inputs), np.float32)
+    for i in range(0, outputs, 256):  # the bits take much more memory as floats
+        part = slice(i, i + 256)
+        codes = bits[part].astype(np.float32) @ values
+        out[part] = (codes * scales[part, :, None] + biases[part, :, None]).reshape(-1, inputs)
+    return out
 
 
 def bits(*numbers):
@@ -176,6 +213,7 @@ class Tower:
     """The vision transformer of Gemma 4."""
 
     biases = False  # and LayerNorm in place of RMSNorm
+    plain = False  # only norms before the parts of a layer, and silu
     clips = False  # whether numbers have to stay in ranges from the checkpoint
     names = "vision_tower.encoder.layers.{}."
     linear = ".linear.weight"  # the end of the names of matrices
@@ -186,14 +224,16 @@ class Tower:
     def __init__(self, path, tensor=True):
         """path is the folder of the whole model."""
         self.read_config(path)
-        self.checkpoint = Checkpoint(Path(path))
+        self.checkpoint = c = Checkpoint(Path(path))
+        for name in [k for k in c.tensors if k.startswith("model.vision_tower.")]:
+            c.tensors[name.removeprefix("model.")] = c.tensors.pop(name)
         self.gpu = Gpu()
         self.tensor = tensor and self.gpu.has_accelerators
         self._compile()
         self._load()
 
     def read_config(self, path):
-        c = json.loads((Path(path) / "config.json").read_text())
+        c = read_config(path)
         reason = unsupported(c)
         if reason:
             raise EngineError(reason)
@@ -222,7 +262,8 @@ class Tower:
 
     def _compile(self):
         c = self.checkpoint
-        kind = c.kind(self.names.format(0) + self.first + self.linear)
+        name = self.names.format(0) + self.first
+        kind = c.kind(name + (".scales" if c.quantized(name) else self.linear))
         if kind not in ("BF16", "F16"):
             raise EngineError(f"cannot run a vision tower whose weights are {kind}")
         self.bfloat = kind == "BF16"
@@ -234,6 +275,7 @@ class Tower:
             f"#define T {self.type}\n#define DIM {self.dim}\n"
             f"#define HEADS {self.heads}\n#define HEAD {self.head}\n#define EPS {self.eps!r}f\n"
             f"#define BIASES {int(self.biases)}\n#define CLIPS {int(self.clips)}\n"
+            f"#define PLAIN {int(self.plain)}\n"
             f"{self.defines}"
         )
         if self.tensor:
@@ -251,6 +293,9 @@ class Tower:
     def _put(self, name, outputs, inputs, part=0, parts=1):
         """Puts a matrix into GPU memory, with zeros up to a multiple of 64 on both sides. It can be
         one of several parts with as many rows each."""
+        if self.checkpoint.quantized(name):
+            values = matrix(self.checkpoint, name, inputs)
+            return self._stored(values, outputs, inputs)
         file, start, size, _, shape = self.checkpoint._find(name + self.linear)
         if list(shape) != [outputs * parts, inputs]:
             raise EngineError(f"{name} has the shape {shape}, not {[outputs, inputs]}")
@@ -262,6 +307,17 @@ class Tower:
             stored = (stored.astype(np.uint32) << 16).view(np.float32).astype(np.float16)
             stored = stored.view(np.uint16)
         memory.array(np.uint16, rows, columns)[:outputs, :inputs] = stored.reshape(outputs, -1)
+        return memory
+
+    def _stored(self, values, outputs, inputs):
+        """Puts a matrix of floats into GPU memory, like _put."""
+        rows, columns = (-(-n // 64) * 64 for n in (outputs, inputs))
+        memory = self.gpu.memory(rows * columns * 2)
+        if self.type == "half":
+            values = values.astype(np.float16).view(np.uint16)
+        else:
+            values = ((values.view(np.uint32) + 0x8000) >> 16).astype(np.uint16)
+        memory.array(np.uint16, rows, columns)[:outputs, :inputs] = values
         return memory
 
     def _floats(self, name, size=None):
@@ -353,6 +409,8 @@ class Tower:
             pipeline = gpu.pipeline(lib, "rotate", 0, 0, 0, int(x == "v"))
             if self.biases:
                 norm = layer[x + "_bias"]
+            elif self.plain:
+                norm = self.zeros
             else:
                 norm = self.ones if x == "v" else layer[x + "_norm"]
             memory = [getattr(self, x), norm, self.turns, getattr(self, "heads_" + x)]
@@ -421,7 +479,7 @@ class Siglip(Tower):
     linear = ".weight"
 
     def read_config(self, path):
-        c = json.loads((Path(path) / "config.json").read_text())
+        c = read_config(path)
         reason = unsupported(c)
         if reason:
             raise EngineError(reason)
@@ -529,7 +587,7 @@ class Grid(Siglip):
         super().__init__(path, tensor)
 
     def read_config(self, path):
-        c = json.loads((Path(path) / "config.json").read_text())
+        c = read_config(path)
         reason = unsupported(c)
         if reason:
             raise EngineError(reason)
@@ -564,6 +622,9 @@ class Grid(Siglip):
     def _load_ends(self):
         c, p = self.checkpoint, "vision_tower."
         embed = c.read(p + "patch_embed.proj.weight")
+        if embed.ndim == 2:  # some files have it as a matrix, with the colors first
+            size = math.isqrt(embed.shape[1] // 6)
+            embed = embed.reshape(-1, 3, 2, size, size)
         if embed.shape[-1] != 3:  # only MLX has the colors last
             embed = embed.transpose(0, 2, 3, 4, 1)
         # It is made for two frames of a video, and an image is both of them.
@@ -602,6 +663,103 @@ class Grid(Siglip):
         return (h @ second.T + second_bias).astype(np.float32)
 
 
+class Pixtral(Tower):
+    """The vision transformer of Mistral Small 3.1 and 3.2. Images keep their shape, and four
+    patches make a token."""
+
+    plain = True
+    names = "vision_tower.vision_model.transformer.layers.{}."
+    linear = ".weight"
+    first = "attention.q_proj"
+    mean = np.array([0.48145466, 0.4578275, 0.40821073], np.float32)
+    deviation = np.array([0.26862954, 0.26130258, 0.27577711], np.float32)
+
+    def __init__(self, path, tensor=True, most=USUAL_TOKENS):
+        """most is how many tokens an image can have."""
+        self.most = most
+        super().__init__(path, tensor)
+
+    def read_config(self, path):
+        c = read_config(path)
+        reason = unsupported(c)
+        if reason:
+            raise EngineError(reason)
+        v = c["vision_config"]
+        self.dim, self.heads = v["hidden_size"], v["num_attention_heads"]
+        self.head, self.layers = self.dim // self.heads, v["num_hidden_layers"]
+        self.mlp, self.theta, self.eps = v["intermediate_size"], v["rope_theta"], 1e-5
+        self.wide = -(-self.mlp // 64) * 64
+        self.pool, self.text = c.get("spatial_merge_size", 2), c["text_config"]["hidden_size"]
+        self.text_eps = c["text_config"].get("rms_norm_eps", 1e-5)
+        self.room = -(-self.most * self.pool**2 // 64) * 64
+
+    @classmethod
+    def bytes_needed(cls, path, **options):
+        t = cls.__new__(cls)
+        vars(t).update(options)
+        t.read_config(path)
+        project = (t.dim * t.pool) ** 2 + t.dim * t.text + t.text**2  # numbers of 32 bits
+        return super().bytes_needed(path, **options) + 4 * project
+
+    def _load_layers(self):
+        dim, mlp = self.dim, self.mlp
+        self.weights = []
+        for i in range(self.layers):
+            p = self.names.format(i)
+            layer = {x: self._put(f"{p}attention.{x}_proj", dim, dim) for x in "qkvo"}
+            layer["gate"] = self._put(p + "feed_forward.gate_proj", mlp, dim)
+            layer["up"] = self._put(p + "feed_forward.up_proj", mlp, dim)
+            layer["down"] = self._put(p + "feed_forward.down_proj", dim, mlp)
+            layer["norm1"] = self._floats(p + "attention_norm.weight")
+            layer["norm2"] = self._floats(p + "ffn_norm.weight")
+            layer["gate_ranges"] = NO_RANGES
+            self.weights.append(layer)
+
+    def _load_ends(self):
+        c, p, k = self.checkpoint, "multi_modal_projector.", self.pool
+        self.embed = c.read("vision_tower.vision_model.patch_conv.weight").reshape(self.dim, -1).T
+        self.first_norm = c.read("vision_tower.vision_model.ln_pre.weight")
+        self.norm = c.read(p + "norm.weight")
+        # It has each number of the four patches next to each other, and here it is patch by patch.
+        merge = matrix(c, p + "patch_merger.merging_layer", self.dim * k * k)
+        self.merge = merge.reshape(-1, self.dim, k * k).swapaxes(1, 2).reshape(len(merge), -1).T
+        self.project = matrix(c, p + "linear_1", self.dim).T, matrix(c, p + "linear_2", self.text).T
+
+    def _make_room(self):
+        super()._make_room()
+        self.zeros = self.gpu.put(np.zeros(self.dim, np.float32))
+
+    def encode(self, picture) -> np.ndarray:
+        rows, columns, k = picture.rows, picture.columns, self.pool
+        n, dim, half = rows * columns, self.dim, self.head // 2
+        pixels = picture.patches().reshape(n, -1, 3)
+        h = ((pixels - self.mean) / self.deviation).reshape(n, -1) @ self.embed
+        self.stream.array(np.float32, n, dim)[:] = rms_norm(h, self.eps) * self.first_norm
+        # Every second frequency is for the row, and the others are for the column.
+        speed = self.theta ** (-np.arange(half) / half)
+        y, x = np.divmod(np.arange(n), columns)
+        angle = np.concatenate([y[:, None] * speed[::2], x[:, None] * speed[1::2]], 1)
+        turned = np.stack([np.cos(angle), np.sin(angle)], -1)
+        self.turns.array(np.float32, n, half, 2)[:] = turned
+        p = Program()
+        made = None
+        for i, layer in enumerate(self.weights):
+            self._prepare(p, n, made, None, layer["norm1"])
+            self._attention(p, n, layer)
+            self._prepare(p, n, self.q, None, layer["norm2"])
+            self._mlp(p, n, layer)
+            made = self.q
+            if i % TOGETHER == TOGETHER - 1 or n > LARGE:
+                p.split()
+        self._prepare(p, n, made, None, self.ones)
+        self.gpu.run(p)
+        h = rms_norm(self.stream.array(np.float32, n, dim), self.text_eps) * self.norm
+        h = h.reshape(rows // k, k, columns // k, k, -1).swapaxes(1, 2)
+        first, second = self.project
+        h = gelu(h.reshape(picture.tokens, -1) @ self.merge @ first)
+        return (h @ second).astype(np.float32)
+
+
 class Ears(Tower):
     """What hears sound in Gemma 4 E2B and E4B: two convolutions that turn four pieces of 10 ms into
     a token, which the CPU does, and a conformer."""
@@ -610,7 +768,7 @@ class Ears(Tower):
     sources = "vision.metal", "sound.metal"
 
     def read_config(self, path):
-        c = json.loads((Path(path) / "config.json").read_text())
+        c = read_config(path)
         reason = deaf(c)
         if reason:
             raise EngineError(reason)
@@ -866,7 +1024,19 @@ def unsupported(config):
             and side % math.isqrt(config.get("mm_tokens_per_image", 256)) == 0
         )
         return None if simple else "this vision tower has a shape that is not supported"
-    if config.get("model_type") in QWEN and v.get("model_type") in QWEN:
+    if config.get("model_type") == "mistral3" and v["model_type"] == "pixtral":
+        # Some files say that its activation is gelu, which Mistral has corrected to silu.
+        dim, heads = v["hidden_size"], v["num_attention_heads"]
+        simple = (
+            dim % 64 == 0
+            and v.get("head_dim", dim // heads) * heads == dim
+            and dim // heads % 8 == 0
+            and config.get("vision_feature_layer", -1) == -1
+            and config.get("projector_hidden_act", "gelu") == "gelu"
+            and not config.get("multimodal_projector_bias")
+        )
+        return None if simple else "this vision tower has a shape that is not supported"
+    if config.get("model_type") in QWEN and v.get("model_type", "").removesuffix("_vision") in QWEN:
         rope = config["text_config"].get("rope_parameters") or {}
         dim, heads = v["hidden_size"], v["num_heads"]
         simple = (
@@ -924,15 +1094,16 @@ def tower_of(config, kind="image"):
         return Ears
     if config["model_type"] in QWEN:
         return Grid
-    return {"gemma4_unified": Patches, "gemma3": Siglip}.get(config["model_type"], Tower)
+    kinds = {"gemma4_unified": Patches, "gemma3": Siglip, "mistral3": Pixtral}
+    return kinds.get(config["model_type"], Tower)
 
 
 def tower_bytes(path, image_tokens=USUAL_TOKENS) -> int:
     """About how much memory the images and sounds of a model take, or 0 without any."""
-    config = json.loads((Path(path) / "config.json").read_text())
+    config = read_config(path)
     makers = {tower_of(config, kind) for kind, reason in
               (("image", unsupported(config)), ("audio", deaf(config))) if not reason}  # fmt: skip
-    options = {"most": image_tokens} if config.get("model_type") in QWEN else {}
+    options = {"most": image_tokens} if config.get("model_type") in SIZED else {}
     return sum(make.bytes_needed(path, **options) for make in makers)
 
 
@@ -1023,9 +1194,10 @@ class Senses:
                 ("image", "audio"), "images and sound need an MLX checkpoint, not a GGUF file"
             )
         else:
-            self.config = json.loads((Path(path) / "config.json").read_text())
+            self.config = read_config(path)
             self.reasons = {"image": unsupported(self.config), "audio": deaf(self.config)}
         self.qwen = self.config.get("model_type") in QWEN
+        self.mistral = self.config.get("model_type") == "mistral3"
         old = self.config.get("model_type") == "gemma3"
         text = self.config.get("text_config", {})
         self.whole = old or text.get("use_bidirectional_attention") == "vision"
@@ -1053,6 +1225,9 @@ class Senses:
         if self.qwen:
             most = self.model.image_tokens
             sizes = v["patch_size"], v["spatial_merge_size"], most, None, LEAST_TOKENS
+        elif self.mistral:
+            pool, most = self.config.get("spatial_merge_size", 2), self.model.image_tokens
+            sizes = v["patch_size"], pool, most, None, 0, v["image_size"]
         elif "model_patch_size" in v:
             sizes = v["model_patch_size"], 1, v["num_soft_tokens"]
         elif "image_size" in v:
@@ -1087,7 +1262,8 @@ class Senses:
                 sound = not isinstance(item, Picture)
                 make = tower_of(self.config, "audio" if sound else "image")
                 if make not in self._towers:
-                    options = {"most": self.model.image_tokens} if self.qwen else {}
+                    sized = self.qwen or self.mistral
+                    options = {"most": self.model.image_tokens} if sized else {}
                     self._towers[make] = make(self.path, self.model.config.tensor, **options)
                 tower = self._towers[make]
                 vectors = self.model.stored((tower.hear if sound else tower.encode)(item))
@@ -1118,6 +1294,12 @@ class Senses:
             if self.qwen:  # the template has the tokens around it
                 parts.append((text.tokenizer.id_to_token(one), "", [one] * item.tokens))
                 continue
+            if self.mistral:  # a token after every row, and another one after the last
+                rows, columns = item.grid
+                after, end = (text.tokenizer.token_to_id(x) for x in ("[IMG_BREAK]", "[IMG_END]"))
+                tokens = ([*[one] * columns, after] * rows)[:-1] + [end]
+                parts.append((text.tokenizer.id_to_token(one), "", tokens))
+                continue
             # In Gemma 3, the template writes the first token, and newlines belong around it all.
             old = self.config["model_type"] == "gemma3"
             mark = text.tokenizer.id_to_token(begin if old else one)
@@ -1131,6 +1313,12 @@ class Senses:
             vectors = self._encode(item)
             if self.qwen:
                 inserts.append(Insert(start, vectors, item.digest, False, item.grid))
+            elif self.mistral:
+                rows, columns = item.grid
+                for i in range(rows):
+                    row = vectors[i * columns : (i + 1) * columns]
+                    digest = item.digest + i.to_bytes(4, "little")
+                    inserts.append(Insert(start + i * (columns + 1), row, digest, False))
             else:
                 # In most models, the tokens of an image also see those after them.
                 whole = self.whole and isinstance(item, Picture)
