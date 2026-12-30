@@ -354,7 +354,7 @@ class Checkpoint:
         ahead = behind < 0
         # The tokens of an image see all of it, but only in layers with a window. transformers
         # says so in create_masks_for_vision_model, while mlx-vlm lets them in all layers.
-        for start, vectors in self.images if window else ():
+        for start, vectors in self.images if window or self.gemma == 3 else ():
             ahead[(part := slice(start, start + len(vectors))), part] = False
         hidden = ahead | (behind >= (window or n)) | self.unseen(x, layer, linear)
         score[:, hidden] = -np.inf
@@ -1114,11 +1114,11 @@ def test_logits(loaded, chunk):
         assert out[0] == got.argmax()
 
 
-GEMMA4 = [case for case in CASES if case.startswith("gemma-")]
+GEMMA = [case for case in CASES if case.startswith(("gemma-", "gemma3-"))]
 
 
 @pytest.mark.parametrize("cuts", [(), (10, 47), (3, 60, 61, 70), (47, 90), (9, 48, 53, 80)])
-@pytest.mark.parametrize("case", GEMMA4)
+@pytest.mark.parametrize("case", GEMMA)
 def test_images(tmp_path, path, case, cuts):
     """Vectors take the place of tokens, which then also see what follows in their image."""
     checkpoint = make(tmp_path, case)

@@ -859,6 +859,9 @@ void encode_gather(ulm_engine* m, Encoder e, id<MTLBuffer> rows, id<MTLBuffer> o
   [e dispatchThreads:MTLSizeMake(m->c.dim, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 }
 
+// Whether the tokens of an image see those after them. In Gemma 4, only layers with a window do that.
+bool sees_ahead(const ulm_engine* m, const Attention& a) { return a.c.window || m->c.gemma == 3; }
+
 // The queries' part of attention: all tokens before them, from rotated to a.
 void encode_queries(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, id<MTLBuffer> ends) {
   const Attention& a = m->attention[l.kind];
@@ -873,7 +876,7 @@ void encode_queries(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, id<
   if (a.gated) bind(e, 8, m->q);
   if (s.chooses) bind(e, 9, m->chosen);
   if (l.sinks.buffer) bind(e, 10, l.sinks);
-  const bool ahead = s.ahead && a.c.window;
+  const bool ahead = s.ahead && sees_ahead(m, a);
   if (ahead) bind(e, 11, s.ahead_ends);
   if (s.n_runs) {
     [e setComputePipelineState:ahead       ? a.prompt_ahead
@@ -2576,7 +2579,7 @@ bool prepare_given(ulm_engine* m, Slot& s, bool given, bool ahead) {
   if (!make(s.ahead_ends, (c.max_tokens + kRun) * 4)) return false;
   for (int i = 0; i < c.kinds; i++) {
     Attention& a = m->attention[i];
-    if (!a.c.window || a.single_ahead) continue;
+    if (!sees_ahead(m, a) || a.single_ahead) continue;
     const auto build = [&](const char* name) {
       return m->build(a.library, name, [MTLFunctionConstantValues new], false, true);
     };

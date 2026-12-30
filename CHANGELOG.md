@@ -3,8 +3,8 @@
 ## Unreleased
 
 - Gemma 4 12B runs.
-- Gemma 4 12B and 26B-A4B answer questions about images, and the 12B also about sound, in
-  `/v1/chat/completions` and with the new `LLM.chat`.
+- Gemma 3 and Gemma 4 12B and 26B-A4B answer questions about images, and Gemma 4 12B also about
+  sound, in `/v1/chat/completions` and with the new `LLM.chat`.
 - Messages with images, videos or sound that a model cannot use are now an error. Before, some chat
   templates left them out without a word.
 - Pillow is a new dependency.
