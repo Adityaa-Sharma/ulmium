@@ -18,7 +18,7 @@ STRIP = 5  # at most this many times 64 outputs before the next tokens
 CONSTANTS = (
     "IN OUT GOAL STRIDE TOKENS TO_GROUPS TO_FIRST SPLIT NORM ADDS WIDTH PAIRED NORMED CAUSAL SHARE "
     "TAPS UP LOUD WHOLE STILL GATED REPEAT WIDER LONGER SUMMED DILATION "
-    "CHANGED"
+    "CHANGED HALVED"
 ).split()
 # These are 1 if nobody sets them, and the others 0.
 ONE = "SPLIT", "SHARE", "UP", "WIDER", "LONGER", "SUMMED", "STRIDE", "DILATION"

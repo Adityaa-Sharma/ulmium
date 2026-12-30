@@ -1,4 +1,4 @@
-"""The decoder that turns latents into the pixels of an image."""
+"""Turns latents into the pixels of an image, and pixels into latents."""
 
 import numpy as np
 
@@ -7,9 +7,12 @@ from .gpu import Program
 
 
 class Convolution:
-    def __init__(self, k: Kernels, checkpoint: Checkpoint, name):
+    def __init__(self, k: Kernels, checkpoint: Checkpoint, name, inputs_last=None):
+        """The shape tells where the inputs are, but not if there are 3 and the kernel is 3 x 3."""
         shape, kind = checkpoint.shape(name + ".weight"), checkpoint.kind(name + ".weight")
-        if shape[1] != shape[2]:
+        if inputs_last is None:
+            inputs_last = shape[1] == shape[2]
+        if not inputs_last:
             # The inputs come second, and the kernels want them last.
             w = checkpoint.read(name + ".weight").transpose(0, 2, 3, 1)
             shape, kind, source = w.shape, "F32", k.floats(w)
@@ -44,6 +47,7 @@ class Maps:
         self.k, self.lib = kernels, lib
         self.frames = 1
         self.memory = []
+        self.tiles = None  # those that the last sums are from, if they had another size
 
     def resize(self, frames, height, width):
         self.frames, self.height, self.width = frames, height, width
@@ -81,7 +85,9 @@ class Maps:
 
     def settle(self, channels):
         settle = self.k._pipeline(self.lib, "settle", IN=channels)
-        self.p.add(settle, [self.sums, self.norms], self._size(channels)[0], (32,), 256, (64,))
+        size = self._size(channels)[0]
+        size[1] = self.tiles or size[1]
+        self.p.add(settle, [self.sums, self.norms], size, (32,), 256, (64,))
 
     def _activate(self, channels, source, norm=None, up=1):
         """Fills codes from a map, after settling the sums of its norm."""
@@ -114,23 +120,39 @@ class Maps:
         size, groups = self._size(c.outputs)
         memory = [self.codes, self.steps, c.weights, c.factors, c.bias, to, self.sums]
         self.p.add(pipeline, memory, size, groups, 32 * SGS, (16 * SGS * 8,))
+        self.tiles = None
         if wider * longer > 1:
             frames = self.frames * longer - (longer > 1)
             self.resize(frames, self.height * wider, self.width * wider)
 
+    def _halve(self, c: Convolution, to):
+        """Multiplies the codes for every other pixel each way, with a border below and right."""
+        pipeline = self.k._pipeline(
+            self.lib, "convolve", IN=c.inputs, OUT=c.outputs, TAPS=c.taps, HALVED=1
+        )
+        columns, tiles = c.outputs // 64, -(-self.height // 2 * self.room // PAD_PIXELS)
+        size = [strips(columns), tiles, self.width, self.height // 2, self.room, 1]
+        memory = [self.codes, self.steps, c.weights, c.factors, c.bias, to, self.sums]
+        self.p.add(pipeline, memory, size, (columns * tiles,), 32 * SGS, (16 * SGS * 8,))
+        self.resize(1, self.height // 2, self.width // 2)
+        self.tiles = tiles
 
-class Decoder(Maps):
-    """Maps of size height x width go through resnets, and grow in three places."""
 
-    def __init__(self, kernels: Kernels, checkpoint: Checkpoint, prefix="decoder."):
-        super().__init__(kernels, kernels.fast)
+class Coder(Maps):
+    """Maps go through resnets, and change their size between blocks of them."""
+
+    def __init__(self, kernels: Kernels, checkpoint: Checkpoint, prefix, way, lib):
+        super().__init__(kernels, lib)
         k, c = kernels, checkpoint
 
         def norm(name):
             return [k.floats(c.read(f"{prefix}{name}.{x}")) for x in ("weight", "bias")]
 
+        _, height, width, _ = c.shape(prefix + "conv_out.weight")
+        inputs_last = height == width
+
         def convolution(name):
-            return Convolution(k, c, prefix + name)
+            return Convolution(k, c, prefix + name, inputs_last)
 
         def resnet(name):
             block = [norm(name + ".norm1"), convolution(name + ".conv1")]
@@ -148,14 +170,14 @@ class Decoder(Maps):
             for x in ("to_q", "to_k", "to_v", out)
         ]
         self.blocks = []
-        while f"{prefix}up_blocks.{len(self.blocks)}.resnets.0.conv1.weight" in c:
-            at = f"up_blocks.{len(self.blocks)}."
+        while f"{prefix}{way}_blocks.{len(self.blocks)}.resnets.0.conv1.weight" in c:
+            at = f"{way}_blocks.{len(self.blocks)}."
             resnets = []
             while f"{prefix}{at}resnets.{len(resnets)}.conv1.weight" in c:
                 resnets.append(resnet(f"{at}resnets.{len(resnets)}"))
-            up = at + "upsamplers.0.conv"
-            up = convolution(up) if f"{prefix}{up}.weight" in c else None
-            self.blocks.append((resnets, up))
+            change = f"{at}{way}samplers.0.conv"
+            change = convolution(change) if f"{prefix}{change}.weight" in c else None
+            self.blocks.append((resnets, change))
         self.last_norm, self.last = norm("conv_norm_out"), convolution("conv_out")
         k.loaded()
         self.size = None
@@ -174,7 +196,7 @@ class Decoder(Maps):
         self.p.split()
 
     def _attend(self):
-        k, p, lib = self.k, self.p, self.k.fast
+        k, p, lib = self.k, self.p, self.lib
         n, dim = self.width * self.height, self.attention[0][0].inputs
         self.settle(dim)
         p.add(k._pipeline(lib, "to_tokens", IN=dim),
@@ -197,25 +219,40 @@ class Decoder(Maps):
               constants, groups, 32 * SGS, (16 * SGS * 8,))  # fmt: skip
         p.split()
 
+    def _middle(self):
+        self._resnet(self.middle[0])
+        self._attend()
+        self._resnet(self.middle[1])
+
     def _start(self, height, width):
         k, gpu = self.k, self.k.gpu
         self.free()
         self.size = height, width
-        dim = self.first.outputs
         # The largest maps and codes, while walking through the blocks.
+        dim = self.attention[0][0].inputs
+        a = b = codes = tiles = 0
         self.resize(1, height, width)
-        pixels, inner, tiles = self.count()
-        a, b, codes, channels = pixels * dim, pixels * dim, inner * dim, dim
-        for resnets, up in self.blocks:
+
+        def fit(to_a, to_b, inputs):
+            nonlocal a, b, codes, tiles
+            pixels, inner, most = self.count()
+            a, b = max(a, pixels * to_a), max(b, pixels * to_b)
+            codes, tiles = max(codes, inner * inputs), max(tiles, most)
+
+        fit(self.first.outputs, self.first.inputs, self.first.inputs)
+        for resnets, change in self.blocks:
             for _, conv1, _, conv2, _ in resnets:
-                a = max(a, pixels * max(conv1.inputs, conv2.outputs))
-                b = max(b, pixels * conv1.outputs)
-                codes = max(codes, inner * max(conv1.inputs, conv2.inputs))
-                channels = conv2.outputs
-            if up:
-                self.resize(1, self.height * 2, self.width * 2)
-                pixels, inner, tiles = self.count()
-                a, codes = max(a, pixels * up.outputs), max(codes, inner * channels)
+                fit(max(conv1.inputs, conv2.outputs), conv1.outputs,
+                    max(conv1.inputs, conv2.inputs))  # fmt: skip
+            if change:
+                fit(change.inputs, 0, change.inputs)
+                self._change_size()
+                fit(change.outputs, 0, change.inputs)
+        fit(self.last.inputs, self.last.outputs, self.last.inputs)
+        middle = self._middle_size(height, width)
+        self.resize(1, *middle)
+        fit(dim, dim, dim)
+        height, width = middle
         self.allocate(a, b, codes, dim, tiles)
         n, code = padded(height * width), k.code_bytes(self.lib)
         more = [
@@ -230,35 +267,87 @@ class Decoder(Maps):
         self.q, self.k_, self.token_codes = (q, qs), (key, ks), (tokens, token_steps)
         self.still.array(np.float32, n * dim // 2, 2)[:] = 1, 0
 
-        self.resize(1, height, width)
-        p = self.p = Program()
+        self.resize(1, *self.size)
+        self.tiles = None
+        self.p = Program()
+        self._plan()
+
+    def _run(self, x: np.ndarray) -> np.ndarray:
+        """Takes and returns [height][width][channels]."""
+        height, width, channels = x.shape
+        if self.size != (height, width):
+            self._start(height, width)
+        room = -(-width // ROWS) * ROWS
+        first = self.b.array(np.float16, height, room, self.first.inputs)
+        first[:] = 0
+        first[:, :width, :channels] = x
+        self.seconds = self.k.gpu.run(self.p)
+        made = self.b.array(np.float16, self.height, self.room, self.last.outputs)
+        return made[:, : self.width, : self.last.real_outputs].astype(np.float32)
+
+
+class Decoder(Coder):
+    """Grows in three places, after the attention."""
+
+    def __init__(self, kernels: Kernels, checkpoint: Checkpoint, prefix="decoder."):
+        super().__init__(kernels, checkpoint, prefix, "up", kernels.fast)
+
+    def _change_size(self):
+        self.resize(1, self.height * 2, self.width * 2)
+
+    def _middle_size(self, height, width):
+        return height, width
+
+    def _plan(self):
         self._activate(self.first.inputs, self.b)
         self._convolve(self.first, self.a)
-        self._resnet(self.middle[0])
-        self._attend()
-        self._resnet(self.middle[1])
+        self._middle()
         for resnets, up in self.blocks:
             for block in resnets:
                 self._resnet(block)
             if up:
                 self._activate(up.inputs, self.a, up=2)
                 self._convolve(up, self.a)
-                p.split()
+                self.p.split()
         self._activate(self.last.inputs, self.a, self.last_norm)
         self._convolve(self.last, self.b)
 
     def __call__(self, latents: np.ndarray) -> np.ndarray:
         """Makes [height * 8][width * 8][3] of [height][width][channels]."""
-        height, width, channels = latents.shape
-        if self.size != (height, width):
-            self._start(height, width)
-        room = -(-width // ROWS) * ROWS
-        first = self.b.array(np.float16, height, room, self.first.inputs)
-        first[:] = 0
-        first[:, :width, :channels] = latents
-        self.seconds = self.k.gpu.run(self.p)
-        image = self.b.array(np.float16, self.height, self.room, self.last.outputs)
-        return image[:, : self.width, : self.last.real_outputs].astype(np.float32)
+        return self._run(latents)
+
+
+class Encoder(Coder):
+    """Shrinks in three places, before the attention."""
+
+    def __init__(self, kernels: Kernels, checkpoint: Checkpoint, prefix="encoder."):
+        # Always with 16 bits: this takes no time next to the steps, and all of them see it.
+        super().__init__(kernels, checkpoint, prefix, "down", kernels.exact)
+
+    def _change_size(self):
+        self.resize(1, self.height // 2, self.width // 2)
+
+    def _middle_size(self, height, width):
+        times = 2 ** sum(change is not None for _, change in self.blocks)
+        return height // times, width // times
+
+    def _plan(self):
+        self._activate(self.first.inputs, self.b)
+        self._convolve(self.first, self.a)
+        for resnets, down in self.blocks:
+            for block in resnets:
+                self._resnet(block)
+            if down:
+                self._activate(down.inputs, self.a)
+                self._halve(down, self.a)
+                self.p.split()
+        self._middle()
+        self._activate(self.last.inputs, self.a, self.last_norm)
+        self._convolve(self.last, self.b)
+
+    def __call__(self, pixels: np.ndarray) -> np.ndarray:
+        """Makes means and variances of [height / 8][width / 8][channels] of [height][width][3]."""
+        return self._run(pixels)
 
 
 PAD_PIXELS = ROWS * SGS

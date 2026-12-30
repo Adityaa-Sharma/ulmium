@@ -4,6 +4,10 @@
 
 - LoRAs for FLUX.2 klein, Z-Image-Turbo and LTX-2.3: `--lora FILE[:STRENGTH]` for `ulmium image` and
   `ulmium video`, and `loras` in `ImageModel` and `VideoModel`
+- Changing images: `--image` for `ulmium image`, and `images` in `ImageModel.generate`. FLUX.2 klein
+  looks at one or more images, and Z-Image-Turbo starts from one, with a `--strength`.
+- FLUX.2 klein lets go of the memory for an image when it makes the next one.
+- Pillow is a new dependency. It reads the images.
 
 ## 0.2.0
 

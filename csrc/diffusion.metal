@@ -566,6 +566,8 @@ constant int REPEAT [[function_constant(21)]];  // the first and last frame outs
 constant int WIDER [[function_constant(22)]];
 constant int LONGER [[function_constant(23)]];
 constant int SUMMED [[function_constant(24)]];  // collects sums for a group norm
+// Leaves out every other pixel each way, from the first one on. size has the new height.
+constant int HALVED [[function_constant(27)]];
 
 struct Size {
   int strip, rows, width, height, room, frames;  // room is the padded width
@@ -625,7 +627,8 @@ kernel void convolve(device Code* codes [[buffer(0)]],
   if (used) {
     Product product;
     const int line = size.room + 2;
-    const long plane = long(line) * (size.height + 3);
+    const long plane = long(line) * (size.height * (HALVED ? 2 : 1) + 3);
+    const int middle = HALVED ? y * 2 + 1 : y;
     const ulong part_of = ulong(at.out / 64) * (IN / GROUP) * TAPS;
     weights += part_of * 64 * GROUP;
     factors += part_of * 64 + col;
@@ -638,7 +641,7 @@ kernel void convolve(device Code* codes [[buffer(0)]],
         if (REPEAT) other = clamp(other, 0, size.frames - 1);
         if (TAPS == 27 && (other < 0 || other >= size.frames)) continue;
         const long from =
-            (long(other) * (IN / GROUP) + g) * plane + long(y + 2 + dy) * line + x + 1 + dx;
+            (long(other) * (IN / GROUP) + g) * plane + long(middle + 2 + dy) * line + x + 1 + dx;
         CodeRows a(codes + from * GROUP, extents<int, GROUP, ROWS>());
         Weights w(weights + long(g * TAPS + t) * 64 * GROUP, extents<int, GROUP, 64>());
         auto part = product.template get_destination_cooperative_tensor<CodeRows, Weights, Dot>();
@@ -671,8 +674,14 @@ kernel void convolve(device Code* codes [[buffer(0)]],
         }
         continue;
       }
-      device half4* v = (device half4*)(
-          to + ((ulong(frame) * size.height + y) * size.room + px) * OUT + out);
+      if (HALVED && px % 2 == 0) {
+        acc[k] = 0;
+        continue;
+      }
+      const ulong line = ulong(frame) * size.height + y;
+      const ulong pixel =
+          HALVED ? line * room_for(size.width / 2) + px / 2 : line * size.room + px;
+      device half4* v = (device half4*)(to + pixel * OUT + out);
       if (ADDS) acc[k] += float4(*v);
       *v = half4(acc[k]);
     }

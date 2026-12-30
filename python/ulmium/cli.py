@@ -114,9 +114,10 @@ def size(args):
 def image(args):
     from .images import ImageModel, write_png
 
-    width, height = size(args)
+    width, height = size(args) if args.size else (None, None)
     model = ImageModel(args.model, args.int8, args.lora)
-    pixels = model.generate(args.prompt, height, width, args.steps, args.seed)
+    pixels = model.generate(args.prompt, height, width, args.steps, args.seed,
+                            images=args.image, strength=args.strength)  # fmt: skip
     write_png(args.output, pixels)
     print(f"{args.output}: {model.seconds['total']:.1f} s")
 
@@ -212,8 +213,21 @@ def main():
         )
         return p
 
-    p = maker("image", image, "make an image from text", "FLUX.2 klein 4B or Z-Image-Turbo",
-              "image.png", "1024x1024", 16)  # fmt: skip
+    p = maker("image", image, "make an image from text, or change one",
+              "FLUX.2 klein 4B or Z-Image-Turbo", "image.png", None,
+              "16 (default: 1024x1024, or the shape of the first --image)")  # fmt: skip
+    p.add_argument(
+        "--image",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="an image to change. FLUX.2 klein can take several",
+    )
+    p.add_argument(
+        "--strength",
+        type=float,
+        help="with Z-Image-Turbo and --image: how much may change, up to 1 (default: 0.6)",
+    )
     p.add_argument("--steps", type=int, help="default: what the model was made for")
 
     p = maker("video", video, "make a video with sound from text", "LTX-2.3", "video.mp4",
