@@ -11,8 +11,8 @@
 - `ulmium serve` for image and video models: `/v1/images/generations`, `/v1/images/edits` and jobs
   at `/v1/videos`, in the shape of OpenAI's API
 - FLUX.2 klein lets go of the memory for an image when it makes the next one.
-- GGUF files of Llama, Mistral 7B, Qwen2 to Qwen3.8, Gemma 3 and Gemma 4, with weights of 4 to 8
-  bits. `ulmium serve unsloth/Qwen3-14B-GGUF:Q4_0` picks a file from a repository, and a path to a
+- GGUF files of Llama, Mistral 7B and Small 3, Qwen2 to Qwen4, Gemma 3, Gemma 4 and gpt-oss, with
+  weights of 2 to 8 bits. `ulmium serve unsloth/Qwen3-14B-GGUF:Q4_0` picks a file from a repository, and a path to a
   file works too.
 - Gemma 4 12B runs.
 - Gemma 3 and Gemma 4 12B and 26B-A4B answer questions about images, and Gemma 4 12B also about

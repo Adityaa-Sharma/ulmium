@@ -91,6 +91,7 @@ def _library():
         ("ulm_set_tensor", i, [p, s, i, C.c_uint64, C.c_uint64]),
         ("ulm_set_data", i, [p, s, p, C.c_uint64]),
         ("ulm_set_ggml", i, [p, s, i, C.c_uint64, i, i, i, p, p, i, i]),
+        ("ulm_set_ggml_table", i, [p, s, i, C.c_uint64, i, i, C.c_uint64, C.c_uint64]),
         ("ulm_finalize", i, [p]),
         ("ulm_grow", i, [p, i]),
         ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p, i, p, p, i, p, p, p]),
@@ -634,7 +635,8 @@ class Model:
             cfg = gemma3_config(cfg)
         quant = cfg.get("quantization") or cfg.get("quantization_config") or {}
         if gpt_oss:
-            cfg, quant = gpt_oss_config(cfg)
+            if not source:
+                cfg, quant = gpt_oss_config(cfg)
             int8 = False  # its experts have no kernels for that yet
         if cfg.get("attention_bias") or cfg.get("mlp_bias"):
             raise EngineError("models with bias terms are not supported yet")
@@ -885,6 +887,20 @@ class Model:
         for name, vector in weights.vectors.items():
             self._check(
                 lib.ulm_set_data(self._handle, name.encode(), vector.ctypes.data, vector.nbytes)
+            )
+        for name, (m, first) in weights.tables.items():
+            t, (rows, columns) = m.tensor, m.shape
+            self._check(
+                lib.ulm_set_ggml_table(
+                    self._handle,
+                    name.encode(),
+                    files[t.file],
+                    t.offset,
+                    t.type,
+                    columns,
+                    first,
+                    rows,
+                )
             )
         for name, m in weights.matrices.items():
             t, (rows, columns) = m.tensor, m.shape
