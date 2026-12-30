@@ -331,6 +331,45 @@ In Python, pass `image="fox.png"` to `generate`. If the image has another shape 
 middle is used. The model learned from compressed videos, so the image is compressed a little
 first, and small details of it can get lost.
 
+### Images and videos through the server
+
+`ulmium serve` also takes the models for images and videos, one model per server. Images have the
+shape of OpenAI's API:
+
+```sh
+ulmium serve mflux-community/flux2-klein-4b-mflux-q8 --port 8000
+
+curl http://localhost:8000/v1/images/generations -H "Content-Type: application/json" \
+  -d '{"prompt": "a fox in the snow", "size": "1024x1024"}' | jq -r '.data[0].b64_json' | base64 -d > fox.png
+curl http://localhost:8000/v1/images/edits -F "image[]=@fox.png" -F "prompt=make the fox blue" \
+  | jq -r '.data[0].b64_json' | base64 -d > blue.png
+```
+
+Videos take minutes, so a request starts a job. You then ask for its state, and fetch the video when
+it is `completed`:
+
+```sh
+ulmium serve dgrauet/ltx-2.3-mlx-q8 --port 8000
+
+curl http://localhost:8000/v1/videos -F "prompt=the fox runs off" -F "seconds=4" -F "size=768x512" \
+  -F "input_reference=@fox.png"
+curl http://localhost:8000/v1/videos/video_123
+curl http://localhost:8000/v1/videos/video_123/content -o fox.mp4
+```
+
+This is the shape of OpenAI's Videos API, which OpenAI itself shut down in September 2026.
+`GET /v1/videos` lists the jobs and `DELETE` removes one.
+
+- `n`, `output_format` (`png`, `jpeg`, `webp`) and `output_compression` work for images. Ulmium also
+  takes `seed`, `steps` and `strength` for images, and `seed` and `frame_rate` for videos.
+- `quality` and `moderation` change nothing. Masks, transparent backgrounds and streaming are
+  errors.
+- Images to change are uploaded or sent as base64 data URLs, up to 4 per request. The server never
+  opens a path or fetches an address that a request names.
+- LoRAs are chosen when the server starts, with `--lora`.
+- Images and videos are made one after the other. The newest 20 videos are kept until the server
+  stops.
+
 ### LoRAs
 
 A LoRA is a small file that changes a model, for example to draw in one style. `--lora` adds one to
@@ -445,7 +484,6 @@ Ulmium is young and changes quickly. These are missing:
 - GGUF files with 2-bit or 3-bit weights, or of gpt-oss, Qwen4 and Mistral Small 3
 - Prompts with images for models other than Gemma 4 12B and 26B-A4B, prompts with sound for
   models other than the 12B, and either of them with GGUF files
-- Images and videos through the server
 - The smallest Gemma 4 models (E2B and E4B)
 
 ## Develop
