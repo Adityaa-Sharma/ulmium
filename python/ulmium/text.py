@@ -128,30 +128,37 @@ class Text:
     def _encode_part(self, text: str) -> list[int]:
         return self.tokenizer.encode(text, add_special_tokens=False).ids
 
-    def encode_seen(self, messages: list[dict], images: list[list[int]], mark: str, **kwargs):
-        """Like encode_chat, for messages with images. The template writes a mark for every one,
-        and the tokens of the image take its place. Also returns where they start."""
-        # Someone may have typed the mark, and that is no image.
-        typed = f"\ue000{secrets.token_hex(16)}\ue000"
+    def encode_media(self, messages: list[dict], media: list[tuple[str, list[int]]], **kwargs):
+        """Like encode_chat, for messages with images and sounds. The template writes a mark for
+        every one, and its tokens take the place of that. media has both. Also returns where
+        the tokens start."""
+        # Someone may have typed a mark, and that is no image.
+        typed = {mark: f"\ue000{secrets.token_hex(16)}\ue000" for mark, _ in media}
 
         def hide(value):
             if isinstance(value, str):
-                return value.replace(mark, typed)
+                for mark, hidden in typed.items():
+                    value = value.replace(mark, hidden)
+                return value
             if isinstance(value, dict):
                 return {hide(k): hide(v) for k, v in value.items()}
             return [hide(v) for v in value] if isinstance(value, list) else value
 
-        parts = self._render(hide(messages), hide(kwargs)).split(mark)
-        if len(parts) != len(images) + 1:
+        found = "|".join(re.escape(mark) for mark in typed)
+        parts = re.split(f"({found})", self._render(hide(messages), hide(kwargs)))
+        if parts[1::2] != [mark for mark, _ in media]:
             raise ValueError(
-                f"the chat template of this model shows {len(parts) - 1} of the {len(images)} images"
+                f"the chat template of this model shows {len(parts) // 2} of the {len(media)} "
+                "images and sounds, or in another order"
             )
         tokens, starts = [], []
-        for i, part in enumerate(parts):
-            tokens += self._encode_part(part.replace(typed, mark))
-            if i < len(images):
+        for i, part in enumerate(parts[::2]):
+            for mark, hidden in typed.items():
+                part = part.replace(hidden, mark)
+            tokens += self._encode_part(part)
+            if i < len(media):
                 starts.append(len(tokens))
-                tokens += images[i]
+                tokens += media[i][1]
         return tokens, starts
 
     def _render(self, messages: list[dict], kwargs: dict) -> str:
