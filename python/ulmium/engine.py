@@ -93,7 +93,7 @@ def _library():
         ("ulm_set_tensor", i, [p, s, i, C.c_uint64, C.c_uint64]),
         ("ulm_finalize", i, [p]),
         ("ulm_grow", i, [p, i]),
-        ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p, i, p, p]),
+        ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p, i, p, p, i, p, p, p]),
         ("ulm_wait", i, [p, i, p, C.POINTER(C.c_double)]),
         ("ulm_guess", i, [p, i, i, p, i, i, p, p, p, C.POINTER(C.c_double)]),
         ("ulm_logits", p, [p, i]),
@@ -513,6 +513,12 @@ def from_bfloat(raw: np.ndarray) -> np.ndarray:
     return (np.asarray(raw).astype(np.uint32) << 16).view(np.float32)
 
 
+def to_bfloat(a: np.ndarray) -> np.ndarray:
+    """Rounds to the nearest one, or the even one of two."""
+    bits = np.ascontiguousarray(a, np.float32).view(np.uint32)
+    return ((bits + 0x7FFF + (bits >> 16 & 1)) >> 16).astype(np.uint16)
+
+
 def read_header(path: Path) -> tuple[dict, int]:
     """Returns a safetensors header and the offset of its tensor data."""
     with open(path, "rb") as f:
@@ -665,6 +671,8 @@ class Model:
         self.max_context = min(max_context, cfg.get("max_position_embeddings") or max_context)
         block_bytes = 4 * BLOCK_TOKENS * sum(a.kv_heads * a.head_dim for a in attention)
         self.bfloat = types == {"BF16"}
+        # Tokens of an image then see all of it, but only in the layers with a window.
+        self.sees_ahead = gemma == 4 and cfg.get("use_bidirectional_attention") == "vision"
         self.config = Config(
             attention=(Attention * 2)(*kinds),
             kinds=len(kinds),
@@ -746,6 +754,10 @@ class Model:
                 and k.endswith(("_proj.scales", ".in_proj_qkv.scales", ".in_proj_z.scales"))
                 and ".switch_" not in k
             )
+        from .vision import tower_bytes  # which needs this module
+
+        # What images take, or 0 if this model cannot see any.
+        self.tower_bytes = tower_bytes(path)
         self._plan(weights, tables, block_bytes, max_seqs, kv_gb, layer_kinds.count(-1), reserved)
         source = (HERE / "kernels.metal").read_bytes()
         freq = np.concatenate(
@@ -790,11 +802,21 @@ class Model:
         # The KV cache starts small, and the scheduler lets it grow. It is usually this large
         # at most, and the largest only if so many tokens are in use at the same time.
         self.usual_blocks = self.most_blocks = c.blocks
+        left = room - tables * fits - state * states
+        # The part for images is loaded with the first one. Until then the KV cache leaves room
+        # for it, unless one full context needs that.
+        rest = (left - self.tower_bytes) // block_bytes
+        self.can_see = rest >= (
+            math.ceil(self.max_context / BLOCK_TOKENS) if kv is None else c.blocks
+        )
+        self.can_see = self.can_see and self.tower_bytes > 0
         if kv is None:
-            left = room - tables * fits - state * states
             context = math.ceil(self.max_context / BLOCK_TOKENS)
             most = min(left // 2 // block_bytes, context * max_seqs)
             self.most_blocks = max(c.blocks, most)
+            if self.can_see:
+                self.usual_blocks = min(self.usual_blocks, rest)
+                self.most_blocks = min(self.most_blocks, rest)
             c.blocks = min(c.blocks, FIRST_BLOCKS)
         if kv is None and self.max_context < min(asked, MIN_CONTEXT):
             raise EngineError(
@@ -839,12 +861,15 @@ class Model:
         self.config.blocks = blocks
 
     def submit(
-        self, tokens, pos, seq, tables, out_rows, temperatures, seeds, hidden_rows=(), states=None
-    ) -> int:
+        self, tokens, pos, seq, tables, out_rows, temperatures, seeds, hidden_rows=(), states=None,
+        given=None,
+    ) -> int:  # fmt: skip
         """Submits a step and returns its slot. See ulm_submit for the arguments.
 
         states has a tuple like ulm_state for every sequence. Without it, each uses the
-        state with its own number.
+        state with its own number. given has the rows of tokens that are parts of images, their
+        vectors from stored(), and for all tokens the last position that they see. The last is
+        only used if images of this model are read in both directions.
         """
         arrays = [np.ascontiguousarray(a, dtype=np.int32) for a in (tokens, pos, seq, tables)]
         rows = np.asarray(out_rows, dtype=np.int32)
@@ -860,6 +885,17 @@ class Model:
             or len(states) != len(tables)
         ):
             raise ValueError("step arrays do not match")
+        given_rows, vectors, ends = given or ((), np.empty((0, self.config.dim), np.uint16), None)
+        given_rows = np.asarray(given_rows, dtype=np.int32)
+        vectors = np.ascontiguousarray(vectors)
+        if vectors.dtype != np.uint16 or vectors.shape != (len(given_rows), self.config.dim):
+            raise ValueError("the given vectors do not match")
+        if ends is not None and self.sees_ahead:
+            ends = np.ascontiguousarray(ends, dtype=np.int32)
+            if ends.shape != tokens.shape:
+                raise ValueError("step arrays do not match")
+        else:
+            ends = None
         return self._check(
             self._lib.ulm_submit(
                 self._handle,
@@ -875,8 +911,18 @@ class Model:
                 len(hidden),
                 hidden.ctypes.data,
                 states.ctypes.data,
+                len(given_rows),
+                given_rows.ctypes.data,
+                vectors.ctypes.data,
+                None if ends is None else ends.ctypes.data,
             )
         )
+
+    def stored(self, vectors: np.ndarray) -> np.ndarray:
+        """Vectors in the type that submit() takes."""
+        if self.bfloat:
+            return to_bfloat(vectors)
+        return np.asarray(vectors, np.float16).view(np.uint16)
 
     def guess(self, token: int, pos: int, table, size: int, count: int):
         """Lets the guesser work on the token at pos and the size - 1 after it, see ulm_guess.

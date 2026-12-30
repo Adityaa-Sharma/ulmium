@@ -10,6 +10,7 @@ from .guess import ALWAYS, GUESSES, MOST_GUESSES, Draft, Guesser, Trained
 from .guide import Guides
 from .scheduler import Request, Scheduler
 from .text import Text
+from .vision import Eyes, take_images
 
 
 def resolve(model: str) -> Path:
@@ -61,6 +62,7 @@ class LLM:
             guesses = MOST_GUESSES if guesser and self.model.config.exact else GUESSES
         self.scheduler = Scheduler(self.model, guesser=Guesser(helper, guesses) if helper else None)
         self.guides = Guides(self.text, self.model.config.vocab)
+        self.eyes = Eyes(path, self.model)
 
     def _load_draft(self, draft: str, options: dict) -> Model:
         if options.get("max_seqs", ALWAYS + 1) <= ALWAYS:
@@ -93,6 +95,23 @@ class LLM:
             for request in requests:
                 request.guide = self.guides.make(schema, request.prompt)
         return [self.text.decode(r.output) for r in self.run(requests)]
+
+    def chat(self, messages: list[dict], schema: dict | None = None, **sampling) -> str:
+        """Answers a chat, whose messages look like those of the OpenAI API.
+
+        Models that can see also take images, as parts of a message's content like
+        {"type": "image", "image": "photo.jpg"}. An image can be a path, the bytes of a file or
+        a PIL image.
+        """
+        messages, sources = take_images(messages, local=True)
+        if sources:
+            prompt, images = self.eyes.read(self.text, messages, sources)
+        else:
+            prompt, images = self.text.encode_chat(messages), []
+        request = Request(prompt, stop_ids=self.text.stop_ids, images=images, **sampling)
+        if schema is not None:
+            request.guide = self.guides.make(schema, prompt)
+        return self.text.decode(self.run([request])[0].output)
 
     def embed(self, texts: list[str | list[int]], dimensions: int | None = None) -> np.ndarray:
         """Returns one unit-length vector per text, as rows of a float32 array."""

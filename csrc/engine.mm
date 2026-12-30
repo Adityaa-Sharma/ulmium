@@ -126,9 +126,11 @@ struct Attention {
   id<MTLBuffer> inv_freq;
   id<MTLComputePipelineState> kv_write, rotate, single, prompt = nil;
   id<MTLComputePipelineState> single_chosen = nil, prompt_chosen = nil;  // after choose_groups
+  id<MTLComputePipelineState> single_ahead = nil, prompt_ahead = nil;  // see ulm_submit's ends
   int share = 1;  // query heads per threadgroup
   int split = 1;  // simdgroups per query in the prompt kernel
   int sgs = 16;   // simdgroups per threadgroup of the single-token kernel
+  int sgs_ahead = 16;  // and of single_ahead
   int heads = 0;
   bool gated = false;
 };
@@ -151,6 +153,9 @@ struct Slot {
   bool long_singles = false;  // whether they have many tokens before them
   bool several = false;       // whether a sequence has several tokens
   bool chooses = false;       // whether a token has more before it than full attention reads
+  id<MTLBuffer> given = nil, given_rows = nil, ahead_ends = nil;  // made when first needed
+  int n_given = 0;
+  bool ahead = false;  // whether a token sees others after it
   id<MTLBuffer> looked = nil;  // the rows of its tokens
   uint64_t looked_up = 0;      // the event has this value once they are there
   std::atomic<bool> lost{false};  // could not read them
@@ -271,6 +276,7 @@ struct ulm_engine {
   std::vector<File> files;
   std::map<std::string, Tensor> tensors;
   std::map<std::string, id<MTLComputePipelineState>> pipelines;
+  id<MTLComputePipelineState> place = nil;
   id<MTLComputePipelineState> embed, norm, add_norm, swiglu, gather, sample;
   id<MTLComputePipelineState> add_attention = nil, add_mlps = nil;  // Gemma's norms
   id<MTLComputePipelineState> add_shared = nil;  // the norm after experts and a plain MLP
@@ -360,8 +366,10 @@ struct ulm_engine {
   }
 
   id<MTLComputePipelineState> build(id<MTLLibrary> from, const char* name,
-                                    MTLFunctionConstantValues* values, bool choose = false) {
+                                    MTLFunctionConstantValues* values, bool choose = false,
+                                    bool ahead = false) {
     [values setConstantValue:&choose type:MTLDataTypeBool atIndex:7];
+    [values setConstantValue:&ahead type:MTLDataTypeBool atIndex:8];
     NSError* error = nil;
     id<MTLFunction> f = [from newFunctionWithName:@(name) constantValues:values error:&error];
     id<MTLComputePipelineState> p =
@@ -908,8 +916,12 @@ void encode_queries(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, id<
   if (a.gated) bind(e, 8, m->q);
   if (s.chooses) bind(e, 9, m->chosen);
   if (l.sinks.buffer) bind(e, 10, l.sinks);
+  const bool ahead = s.ahead && a.c.window;
+  if (ahead) bind(e, 11, s.ahead_ends);
   if (s.n_runs) {
-    [e setComputePipelineState:s.chooses ? a.prompt_chosen : a.prompt];
+    [e setComputePipelineState:ahead       ? a.prompt_ahead
+                               : s.chooses ? a.prompt_chosen
+                                           : a.prompt];
     bind(e, 1, s.runs);
     if (a.split > 1) {  // a threadgroup is one head with 16 tokens
       [e setThreadgroupMemoryLength:a.split * 2 * 32 * m->c.block_tokens / 2 * 4 atIndex:0];
@@ -921,9 +933,12 @@ void encode_queries(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, id<
     }
   }
   if (s.n_singles) {
-    [e setComputePipelineState:s.chooses ? a.single_chosen : a.single];
-    [e setThreadgroupMemoryLength:a.sgs * a.share * a.c.head_dim * 4 atIndex:0];
-    [e setThreadgroupMemoryLength:(a.sgs * a.share * 8 + 15) / 16 * 16 atIndex:1];
+    const int sgs = ahead ? a.sgs_ahead : a.sgs;
+    [e setComputePipelineState:ahead       ? a.single_ahead
+                               : s.chooses ? a.single_chosen
+                                           : a.single];
+    [e setThreadgroupMemoryLength:sgs * a.share * a.c.head_dim * 4 atIndex:0];
+    [e setThreadgroupMemoryLength:(sgs * a.share * 8 + 15) / 16 * 16 atIndex:1];
     // At most four parts, as each of them waits for the one before. If one threadgroup reads
     // for all heads of a KV head, nothing is read twice.
     const bool split = s.long_singles && a.share * a.c.kv_heads < heads;
@@ -932,7 +947,7 @@ void encode_queries(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, id<
       if (i) barrier(e);
       bind(e, 1, Span{s.singles, (uint64_t)i * 4});
       [e dispatchThreadgroups:MTLSizeMake(heads / a.share, MIN(part, s.n_singles - i), 1)
-          threadsPerThreadgroup:MTLSizeMake(a.sgs * 32, 1, 1)];
+          threadsPerThreadgroup:MTLSizeMake(sgs * 32, 1, 1)];
     }
   }
 }
@@ -1427,6 +1442,15 @@ void encode_step(ulm_engine* m, id<MTLCommandBuffer> commands, Encoder __strong&
   const ulm_config& c = m->c;
   const Slot* rows = &s;  // the tokens that are left
   encode_embed(m, e, s.tokens, previous, n);
+  if (s.n_given) {
+    [e setComputePipelineState:m->place];
+    bind(e, 0, s.given);
+    bind(e, 1, s.given_rows);
+    bind(e, 2, m->h);
+    [e dispatchThreads:MTLSizeMake(c.dim, s.n_given, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    barrier(e);
+  }
   if (c.layer_input) encode_layer_inputs(m, e, s.tokens, previous, n);
   const Layer* before = nullptr;
   for (Layer& l : m->layers) {
@@ -2004,12 +2028,15 @@ void keep_rows(ulm_engine* m, Slot& s, Slot& late, int n) {
   const int *pos = (const int*)s.pos.contents, *seq = (const int*)s.seq.contents;
   std::vector<int> kept;
   late.several = false;
+  late.ahead = s.ahead;
   std::set<int> seen;
   for (int i = 0; i < n; i++) {
     if (place[i] < 0) continue;
     place[i] = (int)kept.size();
     ((int*)late.pos.contents)[kept.size()] = pos[i];
     ((int*)late.seq.contents)[kept.size()] = seq[i];
+    if (s.ahead)
+      ((int*)late.ahead_ends.contents)[kept.size()] = ((const int*)s.ahead_ends.contents)[i];
     late.several |= !seen.insert(seq[i]).second;
     kept.push_back(i);
   }
@@ -2752,10 +2779,47 @@ int ulm_grow(ulm_engine* m, int blocks) {
   }
 }
 
+// Makes what only steps with given vectors or ends need.
+bool prepare_given(ulm_engine* m, Slot& s, Slot& late, bool given, bool ahead) {
+  const ulm_config& c = m->c;
+  const auto make = [&](id<MTLBuffer> __strong& b, uint64_t bytes) {
+    if (!b) b = [m->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    return b || !fail("not enough memory for the vectors of images");
+  };
+  if (given) {
+    if (!m->place && !(m->place = m->pipeline("place"))) return false;
+    if (!make(s.given, (uint64_t)c.max_tokens * c.dim * 2)) return false;
+    if (!make(s.given_rows, c.max_tokens * 4)) return false;
+  }
+  if (!ahead) return true;
+  // Kernels read whole runs, also past the last token.
+  if (!make(s.ahead_ends, (c.max_tokens + kRun) * 4)) return false;
+  if (c.shared && !make(late.ahead_ends, (c.max_tokens + kRun) * 4)) return false;
+  for (int i = 0; i < c.kinds; i++) {
+    Attention& a = m->attention[i];
+    if (!a.c.window || a.single_ahead) continue;
+    const auto build = [&](const char* name) {
+      return m->build(a.library, name, [MTLFunctionConstantValues new], false, true);
+    };
+    if (m->prompt_attention) {
+      if (!(a.prompt_ahead = build("prompt_attention"))) return false;
+      if (max_threads(a.prompt_ahead) < (a.split > 1 ? 32 * a.split : kRun * 2 * a.share))
+        return !fail("this GPU runs too few threads per threadgroup for images");
+    }
+    id<MTLComputePipelineState> single = build("attention");
+    if (!single) return false;
+    a.sgs_ahead = MIN(a.sgs, max_threads(single) / 32);
+    if (a.sgs_ahead < 1) return !fail("the attention heads are too large for this GPU");
+    a.single_ahead = single;
+  }
+  return true;
+}
+
 int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, const int32_t* seq,
               int n_seqs, const int32_t* tables, int n_out, const int32_t* out_rows,
               const ulm_sample* samples, int n_hidden, const int32_t* hidden_rows,
-              const ulm_state* states) {
+              const ulm_state* states, int n_given, const int32_t* given_rows,
+              const uint16_t* given, const int32_t* ends) {
   @autoreleasepool {
     const ulm_config& c = m->c;
     if (n < 1 || n > c.max_tokens || n_seqs < 1 || n_seqs > c.max_tokens || n_out < 0 ||
@@ -2777,6 +2841,17 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
       if (out_rows[i] < 0 || out_rows[i] >= n) return fail("output row out of range");
     for (int i = 0; i < n_hidden; i++)
       if (hidden_rows[i] < 0 || hidden_rows[i] >= n) return fail("hidden row out of range");
+    if (n_given < 0 || n_given > n) return fail("too many given vectors");
+    for (int i = 0; i < n_given; i++)
+      if (given_rows[i] < 0 || given_rows[i] >= n) return fail("given row out of range");
+    bool ahead = false;
+    for (int i = 0; ends && i < n; i++) {
+      if (ends[i] < pos[i]) return fail("a token must see itself");
+      if (ends[i] == pos[i]) continue;
+      ahead = true;
+      if (i + 1 == n || seq[i + 1] != seq[i] || pos[i + 1] != pos[i] + 1 || ends[i + 1] < ends[i])
+        return fail("a token sees others that are not in its step");
+    }
     std::vector<int32_t> stretches;  // first token and count of every sequence
     std::vector<ulm_state> copies;
     bool keeps = false;
@@ -2813,6 +2888,14 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
     const int index = m->next_slot;
     Slot& s = m->slots[index];
     if (s.commands) return fail("too many steps in flight");
+    if ((n_given || ahead) && !prepare_given(m, s, m->late[index], n_given, ahead)) return -1;
+    s.n_given = n_given;
+    s.ahead = ahead;
+    if (n_given) {
+      memcpy(s.given.contents, given, (size_t)n_given * c.dim * 2);
+      memcpy(s.given_rows.contents, given_rows, n_given * 4);
+    }
+    if (ahead) memcpy(s.ahead_ends.contents, ends, n * 4);
     memcpy(s.tokens.contents, tokens, n * 4);
     memcpy(s.pos.contents, pos, n * 4);
     memcpy(s.seq.contents, seq, n * 4);

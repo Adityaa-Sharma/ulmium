@@ -17,6 +17,7 @@ from .guide import JSON, Guides
 from .scheduler import Request
 from .text import Detokenizer, StopStrings, Thinking
 from .tools import Calls, check_tools
+from .vision import take_images
 
 
 class Worker:
@@ -206,7 +207,8 @@ def _error(message: str, status: int):
     return JSONResponse({"error": {"message": message, "type": kind}}, status_code=status)
 
 
-def create_app(scheduler, text, name: str) -> Starlette:
+def create_app(scheduler, text, name: str, eyes=None) -> Starlette:
+    """eyes is what reads images, see vision.py."""
     worker = Worker(scheduler)
     guides = Guides(text, scheduler.model.config.vocab)
     started = int(time.time())
@@ -238,6 +240,7 @@ def create_app(scheduler, text, name: str) -> Starlette:
             await tokens.aclose()
 
     async def complete(http, chat: bool):
+        images = []
         try:
             body = await http.json()
             if not isinstance(body, dict):
@@ -250,7 +253,15 @@ def create_app(scheduler, text, name: str) -> Starlette:
                 tools = parse_tools(body, text)
                 if tools.shown:
                     extra = {**extra, "tools": tools.shown}
-                prompt = text.encode_chat(messages, **extra)
+                messages, sources = take_images(messages)
+                if not sources:
+                    prompt = text.encode_chat(messages, **extra)
+                elif eyes is None:
+                    raise ValueError("this model cannot see images")
+                else:  # which takes a while, and others should not wait for it
+                    prompt, images = await asyncio.to_thread(
+                        eyes.read, text, messages, sources, **extra
+                    )
             else:
                 tools = Tools()
                 prompt = body.get("prompt")
@@ -265,6 +276,7 @@ def create_app(scheduler, text, name: str) -> Starlette:
             if not isinstance(stops, list) or not all(isinstance(s, str) for s in stops):
                 raise ValueError("stop must be a string or a list of strings")
             request = parse_request(body, prompt, text.stop_ids, 2**31 - 1 if chat else 16)
+            request.images = images
             schema, split = parse_format(body), None
             if schema is not None or tools.strict:
                 # A large schema takes a while, and others should not wait for it.
@@ -277,6 +289,8 @@ def create_app(scheduler, text, name: str) -> Starlette:
             find = Calls(text.calls, tools.shown) if tools.shown else None
         except (ValueError, TypeError) as error:
             return _error(str(error), 400)
+        except RuntimeError as error:  # the GPU could not encode an image
+            return _error(str(error), 500)
 
         base = {
             "id": ("chatcmpl-" if chat else "cmpl-") + uuid.uuid4().hex,
