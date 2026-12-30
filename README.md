@@ -104,8 +104,8 @@ print(llm.generate(["The capital of France is"], max_tokens=16))
 
 ### Questions about images and sound
 
-Gemma 3, Gemma 4 12B and 26B-A4B, and Qwen3.5, 3.6 and 3.8 can see, and Gemma 4 12B can also hear.
-In the server, images are part of a message, as in the OpenAI API:
+Gemma 3, Gemma 4, and Qwen3.5, 3.6 and 3.8 can see. Gemma 4 E2B, E4B and 12B can also hear. In the
+server, images are part of a message, as in the OpenAI API:
 
 ```sh
 echo '{"messages": [{"role": "user", "content": [
@@ -139,8 +139,8 @@ Sound works the same way, with `{"type": "input_audio", "input_audio": {"data": 
   scaled down. `--image-tokens` allows up to 16,384, for finer details. But looking at an image
   takes about 1 second with 1,024 tokens, 4 with 2,048 and 19 with 4,096 on an M6.
 - What a model needs for images is loaded with the first one: 1.1 GB for Gemma 3 and Qwen, and
-  1.3 GB for Gemma 4 26B-A4B. If there is no room for it, a smaller `--max-context` helps. Gemma 4 12B needs only
-  0.2 GB.
+  1.3 GB for Gemma 4 26B-A4B. Gemma 4 E2B and E4B need 0.4 GB for images and 0.9 GB for sound, and
+  12B only 0.2 GB. If there is no room for it, a smaller `--max-context` helps.
 - Requests with images or sound do not use `--draft`.
 
 ### Faster single answers
@@ -404,8 +404,7 @@ Ulmium loads 4-bit and 8-bit MLX checkpoints of these families of language model
 | Qwen3.5, 3.6 and 3.8 | Qwen3.8-27B, Qwen3.6-35B-A3B |
 | Qwen4 mixture of experts | Qwen4-35B-A3B |
 | Gemma 3 | 12B |
-| Gemma 4 | 12B, 26B-A4B |
-| Gemma 4 E2B and E4B, text only | E2B, E4B |
+| Gemma 4 | E2B, E4B, 12B, 26B-A4B |
 | gpt-oss, with experts in MXFP4 | gpt-oss-20b |
 | Qwen2 and 2.5 | Qwen2.5-0.5B, Qwen2.5-Coder-7B |
 | Mistral | Mistral-7B-Instruct-v0.3 |
@@ -488,8 +487,8 @@ Ulmium is young and changes quickly. These are missing:
 
 - GGUF files with 2-bit or 3-bit weights, or of gpt-oss, Qwen4, Mistral Small 3 and
   Gemma 4 E2B and E4B
-- Prompts with images for models other than Gemma 3, Gemma 4 12B and 26B-A4B, and Qwen3.5, 3.6 and
-  3.8, prompts with sound for models other than Gemma 4 12B, and either of them with GGUF files
+- Prompts with images for models other than Gemma 3, Gemma 4, and Qwen3.5, 3.6 and 3.8, prompts with
+  sound for models other than Gemma 4 E2B, E4B and 12B, and either of them with GGUF files
 - Prompts with videos
 
 ## Develop
