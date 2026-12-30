@@ -221,18 +221,26 @@ We have not tried tools with a real Mistral model yet, only the format of its ca
 
 ### Embeddings
 
-Embedding models that use the last token of a text, such as Qwen3-Embedding, work
-through `/v1/embeddings` or from Python:
+Embedding models work through `/v1/embeddings` or from Python. They can be language models
+such as Qwen3-Embedding, or BERT and RoBERTa models such as all-MiniLM, BGE and multilingual E5:
 
 ```python
 llm = LLM("mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ")
 vectors = llm.embed(["What is the capital of China?", "Beijing is the capital of China."])
 ```
 
-Vectors have unit length. `dimensions` shortens them, which only keeps its quality in
-models trained for it, as Qwen3-Embedding is. Ulmium adds no instructions to your
-texts. For search, the Qwen3-Embedding authors recommend writing queries as
-`Instruct: <task>\nQuery:<query>` and leaving documents as they are.
+Vectors have unit length, unless the files of a model ask for something else. `dimensions`
+shortens them, which only keeps its quality in models trained for it, as Qwen3-Embedding and
+EmbeddingGemma are. A text that is longer than the model allows gives an error.
+
+Ulmium adds no instructions to your texts, but many models were trained with some. Their model
+cards say which. For search, for example:
+
+| Model | Query | Document |
+|---|---|---|
+| Qwen3-Embedding | `Instruct: <task>\nQuery:<query>` | the text alone |
+| EmbeddingGemma | `task: search result \| query: <query>` | `title: none \| text: <text>` |
+| multilingual E5 | `query: <query>` | `passage: <text>` |
 
 ### Hidden states
 
@@ -240,6 +248,33 @@ Models such as LTX-2 use a language model to read their prompts, and want what e
 layers made of them. `llm.hidden_states(text)` returns that as an array
 `[layers + 1][tokens][dim]`, from the embeddings to the output of the last layer, before the
 final norm.
+
+### Reranking
+
+Rerankers say how well each of your documents answers a query. Ulmium runs Qwen3-Reranker, and
+BERT and RoBERTa models with one score, such as bge-reranker-v2-m3 and ms-marco-MiniLM:
+
+```sh
+ulmium serve mlx-community/Qwen3-Reranker-0.6B-4bit
+curl http://localhost:8000/v1/rerank -H "Content-Type: application/json" -d '{
+  "query": "What is the capital of China?",
+  "documents": ["Gravity attracts bodies.", "The capital of China is Beijing."],
+  "top_n": 1
+}'
+```
+
+The results are sorted, best first, in the format that Jina and vLLM use.
+`"return_documents": false` leaves the texts out, and `instruction` tells Qwen3-Reranker what to look
+for. Scores go from 0 to 1, but some models, such as ms-marco-MiniLM, ask for scores without
+limits. In Python:
+
+```python
+llm = LLM("mlx-community/Qwen3-Reranker-0.6B-4bit")
+scores = llm.rerank("What is the capital of China?", ["Gravity attracts bodies.", "Beijing"])
+```
+
+Nothing in the config of Qwen3-Reranker tells it from a chat model, so Ulmium looks at its other
+files and its name. If that fails, use `ulmium serve --rerank` or `LLM(model, rerank=True)`.
 
 ### Images
 
@@ -257,6 +292,28 @@ write_png("fox.png", model.generate("a red fox in fresh snow", height=1024, widt
 Z-Image-Turbo is published with 32-bit weights, a download of 33 GB. Ulmium rounds them to 8
 bits while it loads them, so it needs about 13 GB of memory.
 
+### Changing images
+
+FLUX.2 klein looks at one or more images and follows what the prompt says about them:
+
+```sh
+ulmium image mflux-community/flux2-klein-4b-mflux-q8 "make the fox blue" --image fox.png -o blue.png
+ulmium image mflux-community/flux2-klein-4b-mflux-q8 "put the fox of image 1 on the boat of image 2" \
+  --image fox.png --image boat.jpg
+```
+
+Z-Image-Turbo cannot do that, as it was made for text only. It can start from one image instead of
+pure noise. `--strength` says how much may change, from just above 0 to 1. The prompt then describes
+the whole result. The default of 0.6 keeps the scene and changes details, and another style needs
+about 0.9:
+
+```sh
+ulmium image Tongyi-MAI/Z-Image-Turbo "an oil painting of a fox in the snow" --image fox.png --strength 0.9
+```
+
+In Python, pass `images=["fox.png"]` to `generate`, as files, bytes or arrays. PNG, JPEG and WebP
+work. Without a size, the result has the shape of the first image, with at most a megapixel.
+
 ### Videos with sound
 
 ```sh
@@ -267,9 +324,78 @@ This writes an MP4 file with the video encoder of macOS. The prompt is read by G
 (`mlx-community/gemma-3-12b-it-4bit`), which is downloaded too. The parts of the model take
 turns in memory, as they don't fit in 32 GB together.
 
+A video can also start from an image, which becomes its first frame. The prompt says what happens
+then:
+
+```sh
+ulmium video dgrauet/ltx-2.3-mlx-q8 "the fox turns its head and runs off" --image fox.png -o fox.mp4
+```
+
+In Python, pass `image="fox.png"` to `generate`. If the image has another shape than the video, its
+middle is used. The model learned from compressed videos, so the image is compressed a little
+first, and small details of it can get lost.
+
+### Images and videos through the server
+
+`ulmium serve` also takes the models for images and videos, one model per server. Images have the
+shape of OpenAI's API:
+
+```sh
+ulmium serve mflux-community/flux2-klein-4b-mflux-q8 --port 8000
+
+curl http://localhost:8000/v1/images/generations -H "Content-Type: application/json" \
+  -d '{"prompt": "a fox in the snow", "size": "1024x1024"}' | jq -r '.data[0].b64_json' | base64 -d > fox.png
+curl http://localhost:8000/v1/images/edits -F "image[]=@fox.png" -F "prompt=make the fox blue" \
+  | jq -r '.data[0].b64_json' | base64 -d > blue.png
+```
+
+Videos take minutes, so a request starts a job. You then ask for its state, and fetch the video when
+it is `completed`:
+
+```sh
+ulmium serve dgrauet/ltx-2.3-mlx-q8 --port 8000
+
+curl http://localhost:8000/v1/videos -F "prompt=the fox runs off" -F "seconds=4" -F "size=768x512" \
+  -F "input_reference=@fox.png"
+curl http://localhost:8000/v1/videos/video_123
+curl http://localhost:8000/v1/videos/video_123/content -o fox.mp4
+```
+
+This is the shape of OpenAI's Videos API, which OpenAI itself shut down in September 2026.
+`GET /v1/videos` lists the jobs and `DELETE` removes one.
+
+- `n`, `output_format` (`png`, `jpeg`, `webp`) and `output_compression` work for images. Ulmium also
+  takes `seed`, `steps` and `strength` for images, and `seed` and `frame_rate` for videos.
+- `quality` and `moderation` change nothing. Masks, transparent backgrounds and streaming are
+  errors.
+- Images to change are uploaded or sent as base64 data URLs, up to 4 per request. The server never
+  opens a path or fetches an address that a request names.
+- LoRAs are chosen when the server starts, with `--lora`.
+- Images and videos are made one after the other. The newest 20 videos are kept until the server
+  stops.
+
+### LoRAs
+
+A LoRA is a small file that changes a model, for example to draw in one style. `--lora` adds one to
+an image or video model. Give it again for more of them, and add a strength after a colon if 1 is
+too much or too little:
+
+```sh
+ulmium image Tongyi-MAI/Z-Image-Turbo "a red fox" --lora style.safetensors:0.8 --lora detail.safetensors
+```
+
+In Python, that is `ImageModel(model, loras=[("style.safetensors", 0.8), "detail.safetensors"])`,
+and the same for `VideoModel`. A file on Hugging Face is written `owner/repository/file.safetensors`.
+
+The file must be a LoRA for that very model. Names as diffusers, PEFT, ComfyUI and kohya write them
+work. If any part of a file does not fit the model, loading stops with an error. LoKr, LoHa and DoRA
+files don't work. Ulmium adds the LoRAs to the weights while it loads them and rounds the result to
+8 bits, so a step does the same work as without them.
+
 ## Models
 
-Ulmium loads 4-bit and 8-bit MLX checkpoints of these families of language models.
+Ulmium loads 4-bit and 8-bit MLX checkpoints of these families of language models, and
+[GGUF files](#gguf-files) of most of them.
 
 | Family | Run on our Mac |
 |---|---|
@@ -279,12 +405,23 @@ Ulmium loads 4-bit and 8-bit MLX checkpoints of these families of language model
 | Qwen4 mixture of experts | Qwen4-35B-A3B |
 | Gemma 3 | 12B |
 | Gemma 4 | 12B, 26B-A4B |
+| Gemma 4 E2B and E4B, text only | E2B, E4B |
 | gpt-oss, with experts in MXFP4 | gpt-oss-20b |
 | Qwen2 and 2.5 | Qwen2.5-0.5B, Qwen2.5-Coder-7B |
 | Mistral | Mistral-7B-Instruct-v0.3 |
 | Mistral Small 3 | tested with small random models only |
 | Llama | Llama-3.2-1B |
 | Qwen3-Embedding | 0.6B |
+| Qwen3-Reranker | 0.6B |
+
+These embedding models and rerankers run from their original files with 16-bit or 32-bit weights, but
+for EmbeddingGemma, which we ran in 4 bits:
+
+| Family | Run on our Mac |
+|---|---|
+| BERT and RoBERTa embeddings | all-MiniLM-L6-v2, bge-small-en-v1.5, multilingual-e5-small |
+| BERT and RoBERTa rerankers | ms-marco-MiniLM-L6-v2, bge-reranker-v2-m3 |
+| EmbeddingGemma | `mlx-community/embeddinggemma-300m-4bit` |
 
 And these models for images and videos:
 
@@ -295,6 +432,30 @@ And these models for images and videos:
 | LTX-2.3, distilled | `dgrauet/ltx-2.3-mlx-q8` | videos with sound |
 
 Read the licenses of the models before you use them: that of LTX-2.3 has conditions for companies.
+
+### GGUF files
+
+Give the path of a file, or a repository on Hugging Face with the file you want after a colon:
+
+```sh
+ulmium serve unsloth/Qwen3-14B-GGUF:Q4_0
+ulmium generate ~/models/Qwen3-14B-Q4_K_M.gguf "Why is the sky blue?"
+```
+
+Without the colon, Ulmium takes Q4_K_M, or else Q4_0. The settings, the tokenizer and the chat
+template come from the file. If a model is split into several files, give any of them.
+
+- **Models:** Llama, Mistral 7B, Qwen2 and 2.5, Qwen3, Qwen3.5 to 3.8, Gemma 3 and Gemma 4, with
+  their mixtures of experts. gpt-oss, Qwen4 and Mistral Small 3 work only as MLX checkpoints, and
+  so do questions about images and sound.
+- **Weights:** Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0, F16, BF16 and F32, in any mix.
+  Files with 2-bit or 3-bit weights, or with the IQ types, are refused.
+- **Memory:** weights are converted while they load. In Q4_0 files they take 4.5 bits each with
+  their scales, and in Q8_0 files 8.5. Q4_1 and Q4_K take 5 bits. Q5_1 and Q5_K take 9, and
+  Q5_0 8.5. Q6_K and the types without quantization are rounded to 8 bits, and take 8.5.
+- **Speed:** Q4_0 is the fastest. Qwen3-14B in Q4_0 reads a prompt of 1024 tokens 1.9 times as
+  fast as in llama.cpp, and generates about as fast (17.4 and 17.2 tokens per second). The 4-bit
+  MLX checkpoint is a bit faster still: 6% for prompts, 5% for one answer, and 17% for 8 at once.
 
 ## How it works
 
@@ -325,14 +486,11 @@ Read the licenses of the models before you use them: that of LTX-2.3 has conditi
 
 Ulmium is young and changes quickly. These are missing:
 
-- GGUF files. For those, use llama.cpp.
+- GGUF files with 2-bit or 3-bit weights, or of gpt-oss, Qwen4, Mistral Small 3 and
+  Gemma 4 E2B and E4B
 - Prompts with images for models other than Gemma 3, Gemma 4 12B and 26B-A4B, and Qwen3.5, 3.6 and
-  3.8, and prompts with sound for models other than Gemma 4 12B
+  3.8, prompts with sound for models other than Gemma 4 12B, and either of them with GGUF files
 - Prompts with videos
-- Changing images, starting videos from an image, and LoRAs
-- Images and videos through the server
-- Reranking models, and embedding models that average their tokens
-- The smallest Gemma 4 models (E2B and E4B)
 
 ## Develop
 

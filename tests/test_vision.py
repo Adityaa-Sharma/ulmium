@@ -634,6 +634,8 @@ def test_which_models_see_and_hear(tmp_path):
 def test_models_without_a_tower():
     assert "cannot see" in unsupported({"model_type": "llama"})
     assert "yet" in unsupported({"model_type": "llava", "vision_config": {"model_type": "siglip"}})
+    small = {"model_type": "gemma4_vision", "use_clipped_linears": True}  # of E2B and E4B
+    assert "size of Gemma 4" in unsupported({"model_type": "gemma4", "vision_config": small})
 
 
 # ---------------------------------------------------------------- chats

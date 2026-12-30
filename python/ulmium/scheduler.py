@@ -80,9 +80,12 @@ class Request:
     embed: int = 0  # make a vector with this many dimensions instead of text
     guide: Guide | None = None  # makes the answer follow a schema
     inserts: list[Insert] = field(default_factory=list)  # images and sounds in the prompt, in order
+    rank: bool = False  # say how well a document fits a query instead, both are in the prompt
+    types: list[int] | None = None  # of the tokens, for encoders that tell two texts apart
 
     output: list[int] = field(default_factory=list, init=False)
     vector: np.ndarray | None = field(default=None, init=False)
+    score: float | None = field(default=None, init=False)
     finish_reason: str | None = field(default=None, init=False)
     error: str = field(default="", init=False)  # why the finish reason is "error"
     cached_tokens: int = field(default=0, init=False)
@@ -104,6 +107,8 @@ class Request:
     seeds: deque[int] = field(default_factory=deque, init=False)  # of its next tokens
 
     def __post_init__(self):
+        if self.rank:  # a score is made from a vector
+            self.embed = 1
         self.tokens = list(self.prompt)
         self.rng = random.Random(self.seed)
         self.numpy_rng = np.random.default_rng(self.seed)
@@ -189,14 +194,21 @@ class Scheduler:
             raise ValueError("the prompt is empty")
         if request.max_tokens < 1:
             raise ValueError("max_tokens must be at least 1")
-        if request.embed:
+        only = "ranks documents" if self.model.can_rank else "makes embeddings"
+        if request.rank:
+            if not self.model.can_rank:
+                raise ValueError("this model cannot rank documents")
+            limit += 1
+        elif request.embed:
+            if self.model.can_rank:
+                raise ValueError(f"this model only {only}")
             if not self.model.can_embed:
                 raise ValueError("this model's way of making embeddings is not supported")
             if not 1 <= request.embed <= self.model.config.dim:
                 raise ValueError(f"dimensions must be from 1 to {self.model.config.dim}")
             limit += 1  # needs no room for an answer
         elif not self.model.can_generate:
-            raise ValueError("this model only makes embeddings")
+            raise ValueError(f"this model only {only}")
         if len(request.prompt) >= limit:
             raise ValueError(
                 f"the prompt has {len(request.prompt)} tokens, the limit is {limit - 1}"
@@ -707,8 +719,11 @@ class Scheduler:
                 r.pending -= 1
                 if r.finish_reason:
                     continue
-                vector = vector[: r.embed]
-                r.vector = vector / np.linalg.norm(vector)
+                if r.rank:
+                    r.score = self.model.relevance(vector)
+                else:
+                    vector = vector[: r.embed]
+                    r.vector = vector / np.linalg.norm(vector)
                 self._finish(r, "stop")
                 changed.append((r, []))
         return changed

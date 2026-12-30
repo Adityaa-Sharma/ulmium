@@ -42,6 +42,7 @@ def expected_vector(prompt, size=DIM):
 
 class FakeModel:
     can_generate = can_embed = True
+    can_rank = False
 
     def __init__(
         self,
@@ -647,6 +648,26 @@ def test_embedding_limits():
     scheduler.model.can_embed = False
     with pytest.raises(ValueError):
         scheduler.add(Request([1], embed=DIM))
+
+
+def test_scores():
+    model = FakeModel()
+    with pytest.raises(ValueError, match="cannot rank"):
+        Scheduler(model).add(Request([1], rank=True))
+    model.can_rank, model.can_generate, model.can_embed = True, False, False
+    model.relevance = lambda vector: float(vector.sum())
+    scheduler = Scheduler(model)
+    prompts = [[1] * 30 + [i] for i in range(20)] + [[1] * 64]
+    requests = [Request(p, rank=True) for p in prompts]
+    run(scheduler, requests)
+    for r in requests:
+        vector = np.random.default_rng(next_token(r.prompt)).normal(size=DIM)
+        assert r.score == pytest.approx(vector.sum()) and r.vector is None
+    for bad in (Request([1]), Request([1], embed=DIM)):
+        with pytest.raises(ValueError, match="only ranks documents"):
+            scheduler.add(bad)
+    with pytest.raises(ValueError, match="limit is 64"):
+        scheduler.add(Request([1] * 65, rank=True))
 
 
 def test_cancel_embedding():

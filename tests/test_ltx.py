@@ -1,6 +1,7 @@
 """Checks the transformers of LTX-2.3 against NumPy."""
 
 import numpy as np
+import pytest
 
 from test_diffusion import Files, kernels, layer_norm, off, rng, same_numbers, silu  # noqa: F401
 from ulmium import ltx, sound, video
@@ -109,8 +110,8 @@ def transformer_files():
     return f
 
 
-def transformer(real, latents, texts, positions, time):
-    def modulation(name, count):
+def transformer(real, latents, texts, positions, time, clean=0):
+    def modulation(name, count, time=time):
         x = wave(np.array([time * 1000]))[0]
         for i in (1, 2):
             at = f"{name}.emb.timestep_embedder.linear{i}"
@@ -128,10 +129,16 @@ def transformer(real, latents, texts, positions, time):
     audio_turns = ltx.split_turns(positions[1], longest, AUDIO)
     cross = ltx.split_turns(positions[0][:, :1], longest, AUDIO)
     made, last = modulation("adaln_single", 9)
+    # A row per token. The first ones have no noise.
+    still = [modulation("adaln_single", 9, 0)[i][..., None, :].repeat(clean, -2) for i in (0, 1)]
+    made, last = (
+        np.concatenate([a, b[..., None, :].repeat(len(video) - clean, -2)], -2)
+        for a, b in zip(still, (made, last), strict=True)
+    )
     audio_made, audio_last = modulation("audio_adaln_single", 9)
     for i in range(2):
         at = f"transformer_blocks.{i}."
-        v = made + real[at + "scale_shift_table"]
+        v = made + real[at + "scale_shift_table"][:, None]
         a = audio_made + real[at + "audio_scale_shift_table"]
         x = rms(video) * (1 + v[1]) + v[0]
         video = video + attention(real, at + "attn1", x, x, turns, turns) * v[2]
@@ -160,13 +167,15 @@ def transformer(real, latents, texts, positions, time):
         audio = audio + mlp(real, at + "audio_ff.proj_in", at + "audio_ff.proj_out", x) * a[5]
     results = []
     for x, p, end in ((video, "", last), (audio, "audio_", audio_last)):
-        shift, scale = real[p + "scale_shift_table"] + end
+        table = real[p + "scale_shift_table"]
+        shift, scale = (table[:, None] if end.ndim == 2 else table) + end
         x = layer_norm(x) * (1 + scale) + shift
         results.append(x @ real[p + "proj_out"].T + real[p + "proj_out.bias"])
     return results
 
 
-def test_transformer(kernels, tmp_path):  # noqa: F811
+@pytest.mark.parametrize("clean", [0, 63], ids=["text", "image"])
+def test_transformer(kernels, tmp_path, clean):  # noqa: F811
     f = transformer_files()
     f.write(tmp_path / "model.safetensors")
     t = ltx.Transformer(kernels, Checkpoint(tmp_path))
@@ -177,9 +186,9 @@ def test_transformer(kernels, tmp_path):  # noqa: F811
     latents = [rng.normal(size=(len(x), 128)).astype(np.float32) for x in positions]
     texts = [rng.normal(size=(40, dim)).astype(np.float32) for dim in (VIDEO, AUDIO)]
     times = 0.975, 0.4
-    t.start(texts, positions, times)
+    t.start(texts, positions, times, clean)
     for i, time in enumerate(times):
-        want = transformer(f.real, latents, texts, positions, time)
+        want = transformer(f.real, latents, texts, positions, time, clean)
         for got, w in zip(t.step(i, latents), want, strict=True):
             print(kernels.fast != kernels.exact, off(got, w))
             assert off(got, w) < (0.02 if kernels.fast == kernels.exact else 0.05)
@@ -277,6 +286,61 @@ def test_upscaler(kernels, tmp_path):  # noqa: F811
     got = video.Upscaler(kernels, Checkpoint(tmp_path))(latents)
     print(off(got, want))
     assert got.shape == want.shape and off(got, want) < 0.03
+
+
+def test_frame_encoder(kernels, tmp_path):  # noqa: F811
+    f, cube = Convolutions(), (3, 3, 3)
+    f.vector("vae.per_channel_statistics._mean_of_means", rng.normal(size=128))
+    f.vector("vae.per_channel_statistics._std_of_means", rng.uniform(0.5, 1.5, 128))
+    f.convolution("vae.conv_in.conv", 128, cube, 48)
+    sizes = 128, 256, 512, 1024, 1024
+    blocks = 2, 1, 3, 1, 1
+    shrinks = video.FrameEncoder.SHRINKS
+    for i, dim in enumerate(sizes):
+        for block in range(blocks[i]):
+            for x in "12":
+                name = f"vae.down_blocks.{2 * i}.res_blocks.{block}.conv{x}.conv"
+                f.convolution(name, dim, cube, dim)
+        if i < 4:
+            frames, by = shrinks[i]
+            outputs = sizes[i + 1] // (frames * by**2)
+            f.convolution(f"vae.down_blocks.{2 * i + 1}.conv.conv", outputs, cube, dim)
+    f.convolution("vae.conv_out.conv", 129, cube, 1024)
+    # The real model has values here that are too large for 16 bits.
+    for name in ("down_blocks.7.conv", "down_blocks.8.res_blocks.0.conv2"):
+        f.vector(f"vae.{name}.conv.weight", 1e5 * f.real[f"vae.{name}.conv.weight"])
+    f.write(tmp_path / "vae.safetensors")
+
+    def run(name, x):
+        """As for whole videos: the first frame also stands for the two before it."""
+        return f.run(f"vae.{name}.conv", x, (2, 1, 1), repeat=True)
+
+    def fold(x, frames, by):
+        n, h, w, c = x.shape
+        x = x.reshape(n // frames, frames, h // by, by, w // by, by, c)
+        return x.transpose(0, 2, 4, 6, 1, 3, 5).reshape(n // frames, h // by, w // by, -1)
+
+    pixels = rng.uniform(-1, 1, (64, 96, 3)).astype(np.float32)
+    x = np.zeros((1, 16, 24, 48))
+    for color in range(3):
+        for i in range(16):
+            x[..., color * 16 + i] = pixels[i % 4 :: 4, i // 4 :: 4, color]
+    x = run("conv_in", x)
+    for i in range(5):
+        for block in range(blocks[i]):
+            at = f"down_blocks.{2 * i}.res_blocks.{block}.conv"
+            x = x + run(at + "2", silu(rms(run(at + "1", silu(rms(x, 1e-8))), 1e-8)))
+        if i < 4:
+            if shrinks[i][0] == 2:
+                x = np.concatenate([x[:1], x])
+            made = fold(run(f"down_blocks.{2 * i + 1}.conv", x), *shrinks[i])
+            x = made + fold(x, *shrinks[i]).reshape(*made.shape, -1).mean(-1)
+    x = run("conv_out", silu(rms(x, 1e-8)))[0, :, :, :128]
+    want = x - f.real["vae.per_channel_statistics._mean_of_means"]
+    want = want / f.real["vae.per_channel_statistics._std_of_means"]
+    got = video.FrameEncoder(kernels, Checkpoint(tmp_path))(pixels)
+    print(off(got, want))
+    assert got.shape == want.shape == (2, 3, 128) and off(got, want) < 0.03
 
 
 def test_video_decoder(kernels, tmp_path):  # noqa: F811

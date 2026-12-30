@@ -151,6 +151,8 @@ constant int GOAL [[function_constant(2)]];
 constant constexpr int HEADS = 0, STREAM = 1, PLAIN = 2;
 constant int STRIDE [[function_constant(3)]];  // elements per head
 constant int TOKENS [[function_constant(4)]];  // tokens per head, with padding
+// The first tokens have scales, shifts and gates of their own, which lie after those of the rest.
+constant int OTHERS [[function_constant(28)]];
 constant bool TO_HEADS = GOAL == HEADS, TO_STREAM = GOAL == STREAM, TO_PLAIN = GOAL == PLAIN;
 
 kernel void product(device Code* codes [[buffer(0)]],
@@ -181,8 +183,9 @@ kernel void product(device Code* codes [[buffer(0)]],
       *(device half4*)(heads + i) = 
           half4((y[k] + *(device const float4*)(gate + out)) * (1.0f / float(1 << LOUD)));
     } else if (TO_STREAM) {
+      const int from = OTHERS && tok < c[4] ? OUT + out : out;
       *(device float4*)(stream + ulong(tok) * OUT + out) +=
-          y[k] * *(device const float4*)(gate + out) + *(device const float4*)(more + out);
+          y[k] * *(device const float4*)(gate + from) + *(device const float4*)(more + from);
     } else {
       *(device float4*)(plain + ulong(tok) * OUT + out) =
           y[k] + *(device const float4*)(gate + out);
@@ -276,7 +279,7 @@ kernel void prepare(device float* stream [[buffer(0)]],
                     device float2* steps [[buffer(4)]],
                     device const float* made [[buffer(5)]],   // only read if ADDS
                     device const float* gate [[buffer(6)]],
-                    constant float* eps [[buffer(7)]],
+                    constant float* eps [[buffer(7)]],  // and with OTHERS their number, as an int
                     uint tok [[threadgroup_position_in_grid]],
                     uint sg [[simdgroup_index_in_threadgroup]],
                     uint sgs [[simdgroups_per_threadgroup]],
@@ -284,6 +287,10 @@ kernel void prepare(device float* stream [[buffer(0)]],
                     threadgroup float* shared [[threadgroup(0)]]) {
   const int first = tid * 16;
   const bool used = first < IN;
+  if (OTHERS && int(tok) < as_type<int>(eps[1])) {
+    scale += IN;
+    shift += IN;
+  }
   float4 v[4];
   device float4* from = (device float4*)(stream + ulong(tok) * IN + (used ? first : 0));
 #pragma clang loop unroll(full)
@@ -566,6 +573,8 @@ constant int REPEAT [[function_constant(21)]];  // the first and last frame outs
 constant int WIDER [[function_constant(22)]];
 constant int LONGER [[function_constant(23)]];
 constant int SUMMED [[function_constant(24)]];  // collects sums for a group norm
+// Leaves out every other pixel each way, from the first one on. size has the new height.
+constant int HALVED [[function_constant(27)]];
 
 struct Size {
   int strip, rows, width, height, room, frames;  // room is the padded width
@@ -625,7 +634,8 @@ kernel void convolve(device Code* codes [[buffer(0)]],
   if (used) {
     Product product;
     const int line = size.room + 2;
-    const long plane = long(line) * (size.height + 3);
+    const long plane = long(line) * (size.height * (HALVED ? 2 : 1) + 3);
+    const int middle = HALVED ? y * 2 + 1 : y;
     const ulong part_of = ulong(at.out / 64) * (IN / GROUP) * TAPS;
     weights += part_of * 64 * GROUP;
     factors += part_of * 64 + col;
@@ -638,7 +648,7 @@ kernel void convolve(device Code* codes [[buffer(0)]],
         if (REPEAT) other = clamp(other, 0, size.frames - 1);
         if (TAPS == 27 && (other < 0 || other >= size.frames)) continue;
         const long from =
-            (long(other) * (IN / GROUP) + g) * plane + long(y + 2 + dy) * line + x + 1 + dx;
+            (long(other) * (IN / GROUP) + g) * plane + long(middle + 2 + dy) * line + x + 1 + dx;
         CodeRows a(codes + from * GROUP, extents<int, GROUP, ROWS>());
         Weights w(weights + long(g * TAPS + t) * 64 * GROUP, extents<int, GROUP, 64>());
         auto part = product.template get_destination_cooperative_tensor<CodeRows, Weights, Dot>();
@@ -671,8 +681,14 @@ kernel void convolve(device Code* codes [[buffer(0)]],
         }
         continue;
       }
-      device half4* v = (device half4*)(
-          to + ((ulong(frame) * size.height + y) * size.room + px) * OUT + out);
+      if (HALVED && px % 2 == 0) {
+        acc[k] = 0;
+        continue;
+      }
+      const ulong line = ulong(frame) * size.height + y;
+      const ulong pixel =
+          HALVED ? line * room_for(size.width / 2) + px / 2 : line * size.room + px;
+      device half4* v = (device half4*)(to + pixel * OUT + out);
       if (ADDS) acc[k] += float4(*v);
       *v = half4(acc[k]);
     }
@@ -1040,31 +1056,76 @@ kernel void arrange(device const uchar* weights [[buffer(0)]],  // [OUT][IN]
   table[to] = bfloat2(bfloat(scale), bfloat(fma(128.0f, scale, bias)));
 }
 
-// Quantizes weights to 8 bits and puts them in the order above. One thread as in arrange.
-template <typename T>
-kernel void quantize(device const T* weights [[buffer(0)]],  // [OUT][IN]
-                     device char4* tiles [[buffer(1)]],
-                     device bfloat2* table [[buffer(2)]],
-                     uint2 p [[thread_position_in_grid]]) {
-  const int groups = IN / GROUP;
-  const ulong to = (ulong(p.y / 64) * groups + p.x) * 64 + p.y % 64;
-  weights += ulong(p.y) * IN + p.x * GROUP;
+// Rounds a group of weights to 8 bits.
+inline void round_weights(thread const float (&w)[GROUP], device char4* tiles,
+                          device bfloat2* table) {
   float low = 0, high = 0;
   for (int i = 0; i < GROUP; i++) {
-    low = min(low, float(weights[i]));
-    high = max(high, float(weights[i]));
+    low = min(low, w[i]);
+    high = max(high, w[i]);
   }
   // The table has 16 bits, so its values are rounded before the weights are.
   const bfloat scale = bfloat(max((high - low) * (1.004f / 255), 1e-30f));
   const bfloat bias = bfloat(low + 127.75f * float(scale));
   for (int i = 0; i < 16; i++) {
-    float4 w;
-    for (int j = 0; j < 4; j++) w[j] = float(weights[i * 4 + j]);
-    tiles[to * 16 + i] =
-        char4(clamp(rint((w - float(bias)) / float(scale)), -128.0f, 127.0f));
+    const float4 v(w[i * 4], w[i * 4 + 1], w[i * 4 + 2], w[i * 4 + 3]);
+    tiles[i] = char4(clamp(rint((v - float(bias)) / float(scale)), -128.0f, 127.0f));
   }
-  table[to] = bfloat2(scale, bias);
+  *table = bfloat2(scale, bias);
 }
+
+constant int CHANGED [[function_constant(26)]];  // LoRAs add something to the weights first
+constant bool HAS_CHANGE = CHANGED;
+
+// Quantizes weights to 8 bits and puts them in the order above. One thread as in arrange.
+template <typename T>
+kernel void quantize(device const T* weights [[buffer(0)]],  // [OUT][IN]
+                     device char4* tiles [[buffer(1)]],
+                     device bfloat2* table [[buffer(2)]],
+                     device const float* change [[buffer(3), function_constant(HAS_CHANGE)]],
+                     uint2 p [[thread_position_in_grid]]) {
+  const ulong to = (ulong(p.y / 64) * (IN / GROUP) + p.x) * 64 + p.y % 64;
+  const ulong from = ulong(p.y) * IN + p.x * GROUP;
+  float w[GROUP];
+  for (int i = 0; i < GROUP; i++) {
+    w[i] = float(weights[from + i]);
+    if (CHANGED) w[i] += change[from + i];
+  }
+  round_weights(w, tiles + to * 16, table + to);
+}
+
+// The same for weights that are quantized already. Groups that do not change stay as they are.
+kernel void requantize(device const uchar* weights [[buffer(0)]],
+                       device const ushort* scales [[buffer(1)]],
+                       device const ushort* biases [[buffer(2)]],
+                       device char4* tiles [[buffer(3)]],
+                       device bfloat2* table [[buffer(4)]],
+                       device const float* change [[buffer(5)]],  // [OUT][IN]
+                       uint2 p [[thread_position_in_grid]]) {
+  const int groups = IN / GROUP;
+  const ulong to = (ulong(p.y / 64) * groups + p.x) * 64 + p.y % 64;
+  const ulong from = ulong(p.y) * groups + p.x;
+  weights += from * GROUP;
+  change += from * GROUP;
+  const float scale = float(as_type<bfloat>(scales[from]));
+  const float bias = float(as_type<bfloat>(biases[from]));
+  float w[GROUP];
+  bool any = false;
+  for (int i = 0; i < GROUP; i++) {
+    w[i] = weights[i] * scale + bias + change[i];
+    any |= change[i] != 0;
+  }
+  if (any) {
+    round_weights(w, tiles + to * 16, table + to);
+    return;
+  }
+  for (int i = 0; i < 16; i++) {
+    const int4 v(weights[i * 4], weights[i * 4 + 1], weights[i * 4 + 2], weights[i * 4 + 3]);
+    tiles[to * 16 + i] = char4(v - 128);
+  }
+  table[to] = bfloat2(bfloat(scale), bfloat(fma(128.0f, scale, bias)));
+}
+
 // The same for convolutions, without biases. What the kernels need beyond the real sizes is 0.
 template <typename T>
 kernel void quantize_taps(device const T* weights [[buffer(0)]],  // [output][tap][input]

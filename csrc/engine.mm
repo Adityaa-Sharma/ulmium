@@ -11,11 +11,13 @@
 #include <cmath>
 #include <functional>
 #include <map>
+#include <set>
 #include <string>
 #include <tuple>
 #include <vector>
 
 #include "engine.h"
+#include "ggml.h"
 
 namespace {
 
@@ -49,9 +51,13 @@ struct Tensor {
   Span span;
 };
 
+// What the kernels of a matrix depend on besides its size, in any combination.
+enum Variant { kOtherBits = 1, kSymmetric = 2 };
+
 struct Linear {
   Span weight, scales, biases;
   int in = 0, out = 0;
+  int bits = 0, variant = 0;
   int count = 1;  // matrices of this size in the tensors, one per expert
   bool direct = false;  // its small tiles need no group sums
   bool exact = false;  // qmv and qmm_exact add up integers
@@ -93,6 +99,10 @@ struct Layer {
   Span after_attention, after_plain, after_experts, after_mlps, router_norm, expert_norm;
   Span expert_scales, scale;
   id<MTLBuffer> keys = nil, values = nil;
+  int source = -1;  // the layer whose keys and values this one reads, if not its own
+  // Only in the smallest Gemma 4 models: what the layer does with inputs of its own.
+  Linear input_gate, input_up;
+  Span after_input;
   // Linear attention has these instead of q, k, v and the KV cache: what goes into its
   // convolution, the gate for what its heads make, and how much they forget and learn.
   Linear inputs, head_gate, fade, rate;
@@ -147,6 +157,7 @@ struct Slot {
   int n_out = 0, n_hidden = 0, n_singles = 0, n_runs = 0, n_stretches = 0;
   int few = 0;  // the most tokens of a sequence, if that is few and no state has to be kept
   bool long_singles = false;  // whether they have many tokens before them
+  bool several = false;       // whether a sequence has several tokens
   bool chooses = false;       // whether a token has more before it than full attention reads
   // Made when first needed.
   id<MTLBuffer> given = nil, given_rows = nil, ahead_ends = nil, places = nil;
@@ -156,6 +167,9 @@ struct Slot {
   id<MTLBuffer> looked = nil;  // the rows of its tokens
   uint64_t looked_up = 0;      // the event has this value once they are there
   std::atomic<bool> lost{false};  // could not read them
+  // The tokens that something is read of, if layers with a KV cache of their own see more, or -1.
+  int n_kept = -1;
+  id<MTLBuffer> kept;  // their rows
 };
 
 // From this many tokens, tiles beat matrix-vector products: kTensorThreshold for
@@ -255,7 +269,7 @@ struct ulm_engine {
   id<MTLDevice> device;
   id<MTLCommandQueue> queue;
   id<MTLLibrary> library;
-  id<MTLLibrary> router_library = nil;  // if the router's weights have other bits
+  id<MTLLibrary> other_library = nil;   // for matrices with other_bits, if there are any
   id<MTLLibrary> expert_library = nil;  // if those of the experts have another format
   bool tiny = false;                    // whether large steps read those on the accelerators
   id<MTLBuffer> no_bias = nil;          // zeros for what an MLP made, which has its bias already
@@ -269,6 +283,7 @@ struct ulm_engine {
   std::vector<id<MTLBuffer>> unrounded;  // the guesser's matrices, until they are quantized
   std::vector<File> files;
   std::map<std::string, Tensor> tensors;
+  std::set<std::string> symmetric;  // matrices without biases
   std::map<std::string, id<MTLComputePipelineState>> pipelines;
   id<MTLComputePipelineState> place = nil;
   id<MTLComputePipelineState> embed, norm, add_norm, swiglu, gather, sample;
@@ -284,10 +299,20 @@ struct ulm_engine {
   std::vector<Layer> layers;
   // Tokens that each state of linear attention holds without notes, and with them.
   std::vector<int> whole, ends;
-  id<MTLComputePipelineState> mlp_int8 = nil;
+  id<MTLComputePipelineState> mlp_int8[2][2] = {};  // for layers with a source, symmetric weights
   // For models with experts, with kernels for each tile size in kPairs.
-  id<MTLComputePipelineState> route = nil, expert_sum = nil, expert_in[3] = {}, expert_out[3] = {};
+  id<MTLComputePipelineState> route = nil, expert_sum = nil;
+  id<MTLComputePipelineState> expert_in[4][3] = {}, expert_out[4][3] = {};  // by Variant
   Linear embedding, head;
+  // What makes the inputs that every layer has of its own, and those of the step.
+  Linear input_table, project_inputs;
+  Span inputs_norm;
+  id<MTLComputePipelineState> make_inputs = nil, gate_input = nil, gather_inputs = nil;
+  id<MTLBuffer> layer_inputs;
+  // The step as the layers without a KV cache see it: only the tokens that something is read of.
+  // These buffers trade places with h, x and layer_inputs then.
+  Slot late[ULM_SLOTS];
+  id<MTLBuffer> late_h, late_x, late_inputs;
   id<MTLComputePipelineState> keep = nil;
   id<MTLBuffer> trace = nil;  // h before every layer and after the last, if asked for
   Span final_norm;
@@ -355,7 +380,7 @@ struct ulm_engine {
                                     bool ahead = false, bool placed = false) {
     [values setConstantValue:&choose type:MTLDataTypeBool atIndex:7];
     [values setConstantValue:&ahead type:MTLDataTypeBool atIndex:8];
-    [values setConstantValue:&placed type:MTLDataTypeBool atIndex:9];
+    [values setConstantValue:&placed type:MTLDataTypeBool atIndex:10];
     NSError* error = nil;
     id<MTLFunction> f = [from newFunctionWithName:@(name) constantValues:values error:&error];
     id<MTLComputePipelineState> p =
@@ -367,10 +392,12 @@ struct ulm_engine {
   // The arguments up to tables become function constants 0 to 6.
   id<MTLComputePipelineState> pipeline(const char* name, int in = 0, int out = 0, bool add = false,
                                        int sg_rows = 1, int sg_cols = 1, int parts = 1,
-                                       bool tables = false, bool router = false) {
+                                       bool tables = false, int variant = 0) {
+    const bool symmetric = variant & kSymmetric;
     std::string key = std::string(name) + ":" + std::to_string(in) + ":" + std::to_string(out) +
                       ":" + std::to_string(add) + ":" + std::to_string(tables) + ":" +
-                      std::to_string((sg_rows * 8 + sg_cols) * 32 + parts) + (router ? ":r" : "");
+                      std::to_string((sg_rows * 8 + sg_cols) * 32 + parts) + ":" +
+                      std::to_string(variant);
     auto it = pipelines.find(key);
     if (it != pipelines.end()) return it->second;
     MTLFunctionConstantValues* values = [MTLFunctionConstantValues new];
@@ -381,10 +408,11 @@ struct ulm_engine {
     [values setConstantValue:&sg_cols type:MTLDataTypeInt atIndex:4];
     [values setConstantValue:&parts type:MTLDataTypeInt atIndex:5];
     [values setConstantValue:&tables type:MTLDataTypeBool atIndex:6];
+    [values setConstantValue:&symmetric type:MTLDataTypeBool atIndex:9];
     id<MTLComputePipelineState> p =
-        build(router && router_library                                ? router_library
+        build(variant & kOtherBits                       ? other_library
               : expert_library && is_expert_kernel(name) ? expert_library
-                                                              : library,
+                                                         : library,
               name, values);
     if (p) pipelines[key] = p;
     return p;
@@ -401,12 +429,22 @@ struct ulm_engine {
     return true;
   }
 
-  bool find(const std::string& name, int in, int out, int bits, Linear& l) {
+  // The bits of a matrix with so many weights, which its size tells.
+  int bits_of(const std::string& name, uint64_t weights) {
+    auto it = tensors.find(name + ".weight");
+    const bool other = it != tensors.end() && it->second.size == weights * c.other_bits / 8;
+    return other ? c.other_bits : c.bits;
+  }
+
+  bool find(const std::string& name, int in, int out, Linear& l) {
+    const uint64_t rows = (uint64_t)l.count * out, scales = rows * (in / c.group) * 2;
     l.in = in;
     l.out = out;
-    const uint64_t rows = (uint64_t)l.count * out, scales = rows * (in / c.group) * 2;
-    return find(name + ".weight", rows * in * bits / 8, l.weight) &&
-           find(name + ".scales", scales, l.scales) && find(name + ".biases", scales, l.biases);
+    l.bits = bits_of(name, rows * in);
+    l.variant = (l.bits != c.bits ? kOtherBits : 0) | (symmetric.count(name) ? kSymmetric : 0);
+    return find(name + ".weight", rows * in * l.bits / 8, l.weight) &&
+           find(name + ".scales", scales, l.scales) &&
+           (l.variant & kSymmetric || find(name + ".biases", scales, l.biases));
   }
 
   // Reads numbers of the checkpoint on the CPU: 32-bit ones, or 16-bit ones of its own type.
@@ -428,13 +466,16 @@ struct ulm_engine {
   }
 
   // Unpacks a quantized matrix with a single row.
-  id<MTLBuffer> read_row(const std::string& name, int in, int bits) {
+  id<MTLBuffer> read_row(const std::string& name, int in) {
+    const int bits = bits_of(name, in);
     Span weight;
     std::vector<float> scales, biases;
     if (!find(name + ".weight", (uint64_t)in * bits / 8, weight) ||
         !read(name + ".scales", in / c.group, scales) ||
-        !read(name + ".biases", in / c.group, biases))
+        !(symmetric.count(name) || read(name + ".biases", in / c.group, biases)))
       return nil;
+    if (symmetric.count(name))
+      for (float scale : scales) biases.push_back(-(1 << (bits - 1)) * scale);
     id<MTLBuffer> row = allocate(in * sizeof(float));
     const uint8_t* from = (const uint8_t*)weight.buffer.contents + weight.offset;
     for (int i = 0; i < in; i++) {
@@ -444,10 +485,14 @@ struct ulm_engine {
     return row;
   }
 
+  id<MTLComputePipelineState> table_kernel(const Linear& l) {
+    return pipeline("int8_table", l.in, l.out, false, 1, 1, 1, false, l.variant);
+  }
+
   bool allocate_table(Linear& l) {
-    l.int8_table = allocate((uint64_t)l.count * l.out * (l.in / c.group) * 4);
+    l.int8_table = allocate((uint64_t)l.count * l.out * (l.in / c.group) * (l.variant & kSymmetric ? 2 : 4));
     if (!l.int8_table) fail("not enough memory for the 8-bit tables, load the model with int8 off");
-    return l.int8_table && pipeline("int8_table", l.in, l.out);
+    return l.int8_table && table_kernel(l);
   }
 
   // The same matrix of every expert in a layer.
@@ -455,22 +500,23 @@ struct ulm_engine {
     l.count = c.experts;
     if (c.gpt_oss) {  // MXFP4: a byte is the scale of a group, and every output has a bias
       const uint64_t rows = (uint64_t)l.count * out;
-      l.in = in, l.out = out;
+      l.in = in, l.out = out, l.bits = c.bits;
       return find(name + ".weight", rows * in / 2, l.weight) &&
              find(name + ".scales", rows * (in / kTinyGroup), l.scales) &&
              find(name + ".bias", rows * 2, l.biases);
     }
-    if (!find(name, in, out, c.bits, l)) return false;
+    if (!find(name, in, out, l)) return false;
     return !rounded || ((l.round_input = pipeline("round_tokens", in, out)) && allocate_table(l));
   }
 
-  bool find(const std::string& name, int in, int out, Linear& l, Int8 int8, bool router = false) {
-    if (!find(name, in, out, router ? c.router_bits : c.bits, l)) return false;
+  bool find(const std::string& name, int in, int out, Linear& l, Int8 int8) {
+    if (!find(name, in, out, l)) return false;
+    const bool other = l.bits != c.bits;
     if (out % 8) return true;  // the kernels cannot make it, so it only embeds tokens
     const auto build = [&](const char* kernel, int sgs = 1, int parts = 1) {
-      return pipeline(kernel, in, out, false, sgs, sgs, parts, false, router);
+      return pipeline(kernel, in, out, false, sgs, sgs, parts, false, l.variant);
     };
-    l.exact = exact;
+    l.exact = exact && !other;
     for (int i = 0; i < 6; i++) {
       l.qmv[i] = build(((l.exact ? "qmv_exact" : "qmv") + std::to_string(i + 1)).c_str());
       if (!l.qmv[i]) return false;
@@ -487,7 +533,7 @@ struct ulm_engine {
     if (out % 32 == 0 && out > 32 && tensor) {
       l.group_sums = build("group_sums");
       if (!l.group_sums) return false;
-      l.direct = direct && !(router && router_library);
+      l.direct = direct && !other;
       const char* names[] = {l.direct ? "qmm_direct8" : "qmm_tensor8",
                              l.direct ? "qmm_direct16" : "qmm_tensor16", "qmm_tensor32"};
       for (int i = 0; i < 3; i++) {
@@ -513,7 +559,7 @@ struct ulm_engine {
         if (!(l.block = build("qmm_tensor32", 2))) return false;
         if (max_threads(l.block) < 128) l.block = nil;
       }
-      if (rounded && int8 != kNever) {
+      if (rounded && int8 != kNever && !other) {
         l.round_input = build("round_input");
         if (int8 == kAlone && !(l.int8 = build("qmm_int8"))) return false;
         if (!l.round_input || !allocate_table(l)) return false;
@@ -617,6 +663,20 @@ bool encode_sums(ulm_engine* m, Encoder e, const Linear& l, id<MTLBuffer> in, in
   [e dispatchThreads:MTLSizeMake(l.in / m->c.group, n, 1)
       threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
   return true;
+}
+
+// The same for several matrices with one input. Those with other bits need the sums when the
+// others need the rounded input.
+bool encode_sums(ulm_engine* m, Encoder e, std::initializer_list<const Linear*> all,
+                 id<MTLBuffer> in, int n) {
+  const Linear *first[2] = {};
+  for (const Linear* l : all) {
+    const Linear*& same = first[l->int8 && uses_int8(m, n)];
+    if (!same && l->weight.buffer) same = l;
+  }
+  bool any = false;
+  for (const Linear* l : first) any = (l && encode_sums(m, e, *l, in, n)) || any;
+  return any;
 }
 
 // Dispatches tiles of 64 tokens x 64 outputs, for qmm_int8 and mlp_int8. The last tiles
@@ -761,7 +821,7 @@ void encode_after_mlps(ulm_engine* m, Encoder e, const Layer& l, const Span& nex
   [e setComputePipelineState:m->add_mlps];
   bind(e, 0, m->h);
   bind(e, 1, m->d);
-  bind(e, 2, l.after_mlps);
+  bind(e, 2, l.after_input.buffer ? l.after_input : l.after_mlps);
   bind(e, 3, next);
   bind(e, 4, m->x);
   if (l.scale.buffer) bind(e, 5, l.scale);
@@ -854,13 +914,37 @@ void encode_lookup(ulm_engine* m, Encoder e, const Slot& s, int n) {
   barrier(e);
 }
 
-// Copies rows of x.
-void encode_gather(ulm_engine* m, Encoder e, id<MTLBuffer> rows, id<MTLBuffer> out, int n) {
+// Copies rows of x, or of another buffer that is as wide.
+void encode_gather(ulm_engine* m, Encoder e, id<MTLBuffer> rows, id<MTLBuffer> out, int n,
+                   id<MTLBuffer> from = nil) {
   [e setComputePipelineState:m->gather];
-  bind(e, 0, m->x);
+  bind(e, 0, from ? from : m->x);
   bind(e, 1, rows);
   bind(e, 2, out);
   [e dispatchThreads:MTLSizeMake(m->c.dim, n, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+void swap_late(ulm_engine* m) {
+  std::swap(m->h, m->late_h);
+  std::swap(m->x, m->late_x);
+  std::swap(m->layer_inputs, m->late_inputs);
+}
+
+// Leaves only the tokens that something is read of, in the buffers that take the place of the
+// others until the step is encoded.
+void encode_cut(ulm_engine* m, Encoder e, const Slot& s) {
+  encode_gather(m, e, s.kept, m->late_h, s.n_kept, m->h);
+  encode_gather(m, e, s.kept, m->late_x, s.n_kept);
+  if (m->c.layer_input) {
+    [e setComputePipelineState:m->gather_inputs];
+    bind(e, 0, m->layer_inputs);
+    bind(e, 1, s.kept);
+    bind(e, 2, m->late_inputs);
+    [e dispatchThreads:MTLSizeMake(m->project_inputs.out, s.n_kept, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+  }
+  barrier(e);
+  swap_late(m);
 }
 
 // Whether the tokens of an image see those after them. In Gemma 4, only layers with a window do that.
@@ -869,13 +953,14 @@ bool sees_ahead(const ulm_engine* m, const Attention& a) { return a.c.window || 
 // The queries' part of attention: all tokens before them, from rotated to a.
 void encode_queries(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, id<MTLBuffer> ends) {
   const Attention& a = m->attention[l.kind];
+  const Layer& kv = l.source < 0 ? l : m->layers[l.source];
   const int heads = a.heads;
   bind(e, 0, m->rotated);
   bind(e, 2, ends);
   bind(e, 3, s.seq);
   bind(e, 4, s.tables);
-  bind(e, 5, l.keys);
-  bind(e, 6, l.values);
+  bind(e, 5, kv.keys);
+  bind(e, 6, kv.values);
   bind(e, 7, m->a);
   if (a.gated) bind(e, 8, m->q);
   if (s.chooses) bind(e, 9, m->chosen);
@@ -969,18 +1054,25 @@ void encode_index(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, int n
   }
 }
 
+// The parts of attention, which can see different tokens: writing the KV cache and reading it.
+enum Part { kWrite = 1, kRead = 2, kWhole = 3 };
+
 // Attention, from x to a. Tokens see the text up to ends, or up to themselves.
 void encode_attention(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, int n,
-                      id<MTLBuffer> ends = nil) {
+                      id<MTLBuffer> ends = nil, Part part = kWhole) {
   const Attention& a = m->attention[l.kind];
-  if (encode_sums(m, e, l.q, m->x, n)) barrier(e);
-  encode_linear(m, e, l.q, m->x, m->q, n);
-  encode_linear(m, e, l.k, m->x, m->k, n);
-  if (!a.c.shared_values) encode_linear(m, e, l.v, m->x, m->v, n);
+  const bool writes = part & kWrite && l.source < 0, reads = part & kRead;
+  if (encode_sums(m, e, {&l.q, &l.k, &l.v}, m->x, n)) barrier(e);
+  if (reads) encode_linear(m, e, l.q, m->x, m->q, n);
+  if (writes) {
+    encode_linear(m, e, l.k, m->x, m->k, n);
+    if (!a.c.shared_values) encode_linear(m, e, l.v, m->x, m->v, n);
+  }
   if (l.index.in) encode_linear(m, e, l.index, m->x, m->index_made, n);
   barrier(e);
 
-  encode_kv(m, e, l, s, n);
+  if (writes) encode_kv(m, e, l, s, n);
+  if (!reads) return;
   [e setComputePipelineState:s.placed ? a.rotate_placed : a.rotate];
   if (s.placed) bind(e, 10, s.places);
   bind(e, 0, m->q);
@@ -1024,7 +1116,7 @@ void encode_delta(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, int n
   const MTLSize simdgroup = MTLSizeMake(32, 1, 1);
   // Memory that this layer would need for ordinary attention.
   id<MTLBuffer> inputs = m->q, gate = m->v, keys = m->rotated, made = m->k;
-  if (encode_sums(m, e, l.inputs, m->x, n)) barrier(e);
+  if (encode_sums(m, e, {&l.inputs, &l.head_gate}, m->x, n)) barrier(e);
   encode_linear(m, e, l.inputs, m->x, inputs, n);
   encode_linear(m, e, l.head_gate, m->x, gate, n);
   encode_linear(m, e, l.fade, m->x, m->fades, n);
@@ -1138,7 +1230,7 @@ Stages expert_stages(ulm_engine* m, Encoder e, const Layer* l, int n) {
     [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
   });
   stages.push_back([=] {
-    [e setComputePipelineState:m->expert_in[size]];
+    [e setComputePipelineState:m->expert_in[l->expert_gate.variant][size]];
     if (int8) [e setThreadgroupMemoryLength:2 * 64 * 80 atIndex:0];
     bind_matrix(0, l->expert_gate);
     bind_matrix(3, l->expert_up);
@@ -1152,7 +1244,7 @@ Stages expert_stages(ulm_engine* m, Encoder e, const Layer* l, int n) {
                         threadsPerThreadgroup:group];
   });
   stages.push_back([=] {
-    [e setComputePipelineState:m->expert_out[size]];
+    [e setComputePipelineState:m->expert_out[l->expert_down.variant][size]];
     if (int8) [e setThreadgroupMemoryLength:2 * 64 * 80 atIndex:0];
     bind_matrix(0, l->expert_down);
     bind(e, 3, m->inner);
@@ -1176,11 +1268,11 @@ Stages expert_stages(ulm_engine* m, Encoder e, const Layer* l, int n) {
 
 // The plain MLP of a layer, from x to d.
 Stages plain_stages(ulm_engine* m, Encoder e, const Layer* l, int n) {
-  if (l->gate.int8_table && uses_int8(m, n))
+  if (l->gate.int8_table && l->up.int8_table && l->down.int8_table && uses_int8(m, n))
     return {
         [=] { encode_round(m, e, l->gate, m->x, m->rounded, m->steps, n); },
         [=] {
-          [e setComputePipelineState:m->mlp_int8];
+          [e setComputePipelineState:m->mlp_int8[l->source >= 0][l->gate.variant / kSymmetric]];
           bind(e, 0, l->gate.weight);
           bind(e, 1, l->gate.int8_table);
           bind(e, 2, m->rounded);
@@ -1189,7 +1281,7 @@ Stages plain_stages(ulm_engine* m, Encoder e, const Layer* l, int n) {
           bind(e, 6, m->mlp_steps);
           bind(e, 7, l->up.weight);
           bind(e, 8, l->up.int8_table);
-          dispatch_int8(e, m->c.hidden, n);
+          dispatch_int8(e, l->gate.out, n);
         },
         [=] { encode_int8(e, l->down, m->up, m->mlp_steps, m->d, n); },
     };
@@ -1220,6 +1312,51 @@ void encode_mlps(ulm_engine* m, Encoder e, const Layer& l, int n) {
     if (i < plain.size()) plain[i]();
     if (i < experts.size()) experts[i]();
   }
+}
+
+// Makes the inputs that the layers have of their own, from the tokens and h.
+void encode_layer_inputs(ulm_engine* m, Encoder e, id<MTLBuffer> tokens, id<MTLBuffer> previous,
+                         int n) {
+  if (encode_sums(m, e, m->project_inputs, m->h, n)) barrier(e);
+  encode_linear(m, e, m->project_inputs, m->h, m->layer_inputs, n);
+  barrier(e);
+  [e setComputePipelineState:m->make_inputs];
+  bind(e, 0, m->input_table.weight);
+  bind(e, 1, m->input_table.scales);
+  bind(e, 2, m->input_table.biases);
+  bind(e, 3, tokens);
+  bind(e, 4, previous);
+  bind(e, 5, m->layer_inputs);
+  bind(e, 6, m->inputs_norm);
+  [e dispatchThreadgroups:MTLSizeMake(m->c.layers, n, 1)
+      threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+  barrier(e);
+}
+
+// Adds what the MLP made to h, and lets h decide how much of the layer's own inputs counts.
+// encode_after_mlps then adds the result from d.
+void encode_layer_input(ulm_engine* m, Encoder e, const Layer& l, int layer, int n) {
+  barrier(e);
+  [e setComputePipelineState:m->add_attention];
+  bind(e, 0, m->h);
+  bind(e, 1, m->d);
+  bind(e, 2, l.after_mlps);
+  bind(e, 3, l.mlp_norm);  // nothing reads this second norm, in x
+  bind(e, 4, m->x);
+  [e setThreadgroupMemoryLength:2 * 8 * 4 atIndex:0];
+  [e dispatchThreadgroups:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(8 * 32, 1, 1)];
+  barrier(e);
+  if (encode_sums(m, e, l.input_gate, m->h, n)) barrier(e);
+  encode_linear(m, e, l.input_gate, m->h, m->gate, n);
+  barrier(e);
+  [e setComputePipelineState:m->gate_input];
+  bind(e, 0, m->gate);
+  bind(e, 1, Span{m->layer_inputs, (uint64_t)layer * m->c.layer_input * 2});
+  [e dispatchThreads:MTLSizeMake(m->c.layer_input, n, 1)
+      threadsPerThreadgroup:MTLSizeMake(MIN(m->c.layer_input, 256), 1, 1)];
+  barrier(e);
+  if (encode_sums(m, e, l.input_up, m->gate, n)) barrier(e);
+  encode_linear(m, e, l.input_up, m->gate, m->d, n);
 }
 
 // Copies h to its place in the trace, if there is one: before this layer, or after the last.
@@ -1349,9 +1486,12 @@ void encode_wait(ulm_engine* m, id<MTLCommandBuffer> commands, Encoder __strong&
   e = [commands computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
 }
 
+// If only some of the tokens matter in the end, the last layer with a KV cache of its own is the
+// last one that sees the others, and all that it does with them is to write their keys and values.
 void encode_step(ulm_engine* m, id<MTLCommandBuffer> commands, Encoder __strong& e, Slot& s,
                  id<MTLBuffer> previous, int n) {
   const ulm_config& c = m->c;
+  const Slot* rows = &s;  // the tokens that are left
   encode_embed(m, e, s.tokens, previous, n);
   if (s.n_given) {
     [e setComputePipelineState:m->place];
@@ -1362,6 +1502,7 @@ void encode_step(ulm_engine* m, id<MTLCommandBuffer> commands, Encoder __strong&
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     barrier(e);
   }
+  if (c.layer_input) encode_layer_inputs(m, e, s.tokens, previous, n);
   const Layer* before = nullptr;
   for (Layer& l : m->layers) {
     const int index = (int)(&l - m->layers.data());
@@ -1385,8 +1526,19 @@ void encode_step(ulm_engine* m, id<MTLCommandBuffer> commands, Encoder __strong&
     barrier(e);
     if (c.streams == 1) encode_trace(m, e, index, n);  // while attention reads x
     encode_seen(m, e, index, n);
-    if (l.kind < 0) encode_delta(m, e, l, s, n);
-    else encode_attention(m, e, l, s, n);
+    if (l.kind < 0) {
+      encode_delta(m, e, l, s, n);
+    } else if (s.n_kept >= 0 && index == c.layers - c.shared - 1) {
+      encode_attention(m, e, l, s, n, nil, kWrite);
+      if (!s.n_kept) return;
+      encode_cut(m, e, s);
+      rows = &m->late[&s - m->slots];
+      n = s.n_kept;
+      m->several = rows->several;
+      encode_attention(m, e, l, *rows, n, nil, kRead);
+    } else {
+      encode_attention(m, e, l, *rows, n);
+    }
     barrier(e);
 
     if (encode_sums(m, e, l.o, m->a, n)) barrier(e);
@@ -1400,6 +1552,7 @@ void encode_step(ulm_engine* m, id<MTLCommandBuffer> commands, Encoder __strong&
     }
     barrier(e);
     encode_mlps(m, e, l, n);
+    if (c.layer_input) encode_layer_input(m, e, l, index, n);
     barrier(e);
   }
   if (!s.n_out && !s.n_hidden && !m->trace) return;
@@ -1412,9 +1565,9 @@ void encode_step(ulm_engine* m, id<MTLCommandBuffer> commands, Encoder __strong&
   }
   barrier(e);
   encode_trace(m, e, c.layers, n);
-  if (s.n_hidden) encode_gather(m, e, s.hidden_rows, s.hidden, s.n_hidden);
+  if (s.n_hidden) encode_gather(m, e, rows->hidden_rows, s.hidden, s.n_hidden);
   if (!s.n_out) return;
-  encode_gather(m, e, s.out_rows, m->last, s.n_out);
+  encode_gather(m, e, rows->out_rows, m->last, s.n_out);
   barrier(e);
   if (encode_sums(m, e, m->head, m->last, s.n_out)) barrier(e);
   encode_linear(m, e, m->head, m->last, s.logits, s.n_out);
@@ -1519,7 +1672,7 @@ id<MTLBuffer> load(ulm_engine* m, const File& f, const std::vector<Tensor*>& run
 bool load_tensors(ulm_engine* m) {
   std::vector<std::pair<Tensor*, std::vector<id<MTLBuffer>>*>> all;  // and who keeps its buffer
   for (auto& [name, t] : m->tensors)
-    if (!is_table(name))
+    if (!is_table(name) && !t.span.buffer)
       all.push_back({&t, is_unrounded(name)         ? &m->unrounded
                        : only_for_tables(m, name) ? &m->loading
                                                   : &m->resident});
@@ -1561,7 +1714,7 @@ bool make_int8_tables(ulm_engine* m) {
                             l == &layer.expert_up});
   for (const auto& [l, mlp] : all) {
     if (!l->int8_table) continue;
-    [e setComputePipelineState:m->pipeline("int8_table", l->in, l->out)];
+    [e setComputePipelineState:m->table_kernel(*l)];
     bind(e, 0, l->scales);
     bind(e, 1, l->biases);
     bind(e, 2, l->int8_table);
@@ -1675,6 +1828,10 @@ bool find_attention(ulm_engine* m, const std::string& layer, Layer& l) {
   const ulm_attention& a = c.attention[l.kind];
   const std::string p = layer + "self_attn.";
   const int q_out = c.heads * a.head_dim, kv_out = a.kv_heads * a.head_dim;
+  if (l.source >= 0)
+    return m->find(p + "q_proj", c.dim, q_out, l.q, kAlone) &&
+           m->find(p + "o_proj", q_out, c.dim, l.o, kAlone) &&
+           m->find(p + "q_norm.weight", a.head_dim * 2, l.q_norm);
   return m->find(p + "q_proj", c.dim, c.gated ? 2 * q_out : q_out, l.q, kAlone) &&
          m->find(p + "k_proj", c.dim, kv_out, l.k, kAlone) &&
          (a.shared_values || m->find(p + "v_proj", c.dim, kv_out, l.v, kAlone)) &&
@@ -1876,7 +2033,8 @@ NSString* macros(const ulm_config& c, const Attention& a, int bits, bool attenti
                         "#define SCORE_SCALE %.9ef\n#define SOURCES %d\n#define BIAS %d\n"
                         "#define STREAMS %d\n#define LOW %d\n#define DOWN %d\n"
                         "#define LOOK_TABLES %d\n#define LOOK_WIDTH %d\n#define LOOK_STEP %d\n"
-                        "#define INDEX_HEADS %d\n#define INDEX_MOST %d\n",
+                        "#define INDEX_HEADS %d\n#define INDEX_MOST %d\n"
+                        "#define LAYERS %d\n#define LAYER_INPUT %d\n",
                        c.bfloat ? "bfloat" : "half", bits, tiny ? kTinyGroup : c.group, c.dim,
                        a.heads, a.c.kv_heads, a.c.head_dim, a.c.window, c.vocab, c.qk_norm,
                        c.eps, a.share, a.split,
@@ -1886,7 +2044,62 @@ NSString* macros(const ulm_config& c, const Attention& a, int bits, bool attenti
                        c.score_scale ? c.score_scale : 1 / sqrtf(a.c.head_dim), c.guesser.sources,
                        c.bias, c.streams, c.squeezed, (c.squeezed + c.streams + 63) / 64 * 64,
                        table_count(c.lookup), c.lookup.width, c.lookup.size, c.index_heads,
-                       c.index_most];
+                       c.index_most, c.layers, c.layer_input];
+}
+
+// Decides how attention reads for the n tokens of a step: stretches of consecutive ones go to the
+// prompt kernel, the rest one by one.
+void split_step(ulm_engine* m, Slot& s, int n) {
+  const int *pos = (const int*)s.pos.contents, *seq = (const int*)s.seq.contents;
+  int *singles = (int*)s.singles.contents, *runs = (int*)s.runs.contents;
+  s.n_singles = s.n_runs = 0;
+  for (int i = 0, end; i < n; i = end) {
+    for (end = i + 1;
+         end < n && end < i + kRun && seq[end] == seq[i] && pos[end] == pos[end - 1] + 1;)
+      end++;
+    if (m->prompt_attention && end - i >= (m->exact ? kExactTokens + 1 : kMinRun)) {
+      runs[2 * s.n_runs] = i;
+      runs[2 * s.n_runs++ + 1] = end - i;
+    } else {
+      for (int t = i; t < end; t++) singles[s.n_singles++] = t;
+    }
+  }
+  int64_t before = 0;
+  for (int i = 0; i < s.n_singles; i++) before += pos[singles[i]];
+  s.long_singles = before >= (int64_t)s.n_singles * kOpenLong;
+}
+
+// Finds the tokens that something is read of. If these are not all n, late becomes the step with
+// only them.
+void keep_rows(ulm_engine* m, Slot& s, Slot& late, int n) {
+  std::vector<int> place(n, -1);  // of every token among those that are kept
+  const std::pair<id<MTLBuffer>, int> wanted[] = {{s.out_rows, s.n_out},
+                                                  {s.hidden_rows, s.n_hidden}};
+  for (const auto& [rows, count] : wanted)
+    for (int i = 0; i < count; i++) place[((const int*)rows.contents)[i]] = 0;
+  const int *pos = (const int*)s.pos.contents, *seq = (const int*)s.seq.contents;
+  std::vector<int> kept;
+  late.several = false;
+  late.ahead = s.ahead;
+  std::set<int> seen;
+  for (int i = 0; i < n; i++) {
+    if (place[i] < 0) continue;
+    place[i] = (int)kept.size();
+    ((int*)late.pos.contents)[kept.size()] = pos[i];
+    ((int*)late.seq.contents)[kept.size()] = seq[i];
+    if (s.ahead)
+      ((int*)late.ahead_ends.contents)[kept.size()] = ((const int*)s.ahead_ends.contents)[i];
+    late.several |= !seen.insert(seq[i]).second;
+    kept.push_back(i);
+  }
+  if ((int)kept.size() == n) return;
+  s.n_kept = (int)kept.size();
+  memcpy(s.kept.contents, kept.data(), kept.size() * 4);
+  const id<MTLBuffer> to[] = {late.out_rows, late.hidden_rows};
+  for (int k = 0; k < 2; k++)
+    for (int i = 0; i < wanted[k].second; i++)
+      ((int*)to[k].contents)[i] = place[((const int*)wanted[k].first.contents)[i]];
+  split_step(m, late, s.n_kept);
 }
 
 }  // namespace
@@ -1910,6 +2123,8 @@ int ulm_multiply(ulm_engine* m, const char* name, const uint16_t* x, int n, uint
     else
       all.insert({{"q", &layer.q}, {"k", &layer.k}, {"v", &layer.v}});
     if (m->c.experts) all["router"] = &layer.router;
+    if (m->c.layer_input)
+      all.insert({{"input_gate", &layer.input_gate}, {"input_up", &layer.input_up}});
     if (m->c.hidden) all.insert({{"gate", &layer.gate}, {"up", &layer.up}, {"down", &layer.down}});
     if (n < 1 || n > m->c.max_tokens) return fail("bad number of tokens");
     const bool experts = m->c.experts && !strcmp(name, "experts");
@@ -1995,7 +2210,7 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
                          [device supportsFamily:(MTLGPUFamily)1010 /* Apple10 */];
       tensor = c.tensor && has_accelerators;
     }
-    id<MTLLibrary> router_library = nil, expert_library = nil;
+    id<MTLLibrary> other_library = nil, expert_library = nil;
     const auto compile = [&] {
       options.languageVersion = MTLLanguageVersion3_1;
       if (@available(macOS 26.4, *))
@@ -2013,8 +2228,8 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
       };
       for (int i : used)
         if (!(kinds[i].library = library(kinds[i], c.bits, i > 0))) return false;
-      if (c.experts && c.router_bits != c.bits)
-        if (!(router_library = library(kinds[0], c.router_bits, false))) return false;
+      if (c.other_bits != c.bits)
+        if (!(other_library = library(kinds[0], c.other_bits, false))) return false;
       if (c.gpt_oss && !(expert_library = library(kinds[0], 4, false, true))) return false;
       return true;
     };
@@ -2036,7 +2251,7 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
     m->device_name = device.name.UTF8String;
     m->queue = [device newCommandQueue];
     m->library = kinds[0].library;
-    m->router_library = router_library;
+    m->other_library = other_library;
     m->expert_library = expert_library;
     m->tensor = tensor;
     m->has_accelerators = has_accelerators;
@@ -2092,13 +2307,20 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
     }
     m->last = m->allocate(outputs * c.dim * two);
     const ulm_guesser& gc = c.guesser;
-    const uint64_t hidden = MAX(c.hidden, gc.hidden);
+    const uint64_t hidden = MAX(MAX(c.hidden, c.shared_hidden), MAX(gc.hidden, c.layer_input));
     const uint64_t widest = MAX(MAX((uint64_t)MAX(c.dim, gc.sources * c.dim), hidden),
                                 MAX(MAX(q_out, cells), MAX(streams, found)));
     m->sums = m->allocate(MAX(n, outputs) * (widest / c.group) * sizeof(float));
     if (hidden) {
       m->gate = m->allocate(n * hidden * two);
       m->up = m->allocate(n * hidden * two);
+    }
+    const uint64_t inputs = c.layers * c.layer_input;
+    if (inputs) m->layer_inputs = m->allocate(n * inputs * two);
+    if (c.shared) {
+      m->late_h = m->allocate(n * c.dim * two);
+      m->late_x = m->allocate(n * c.dim * two);
+      m->late_inputs = m->allocate(n * inputs * two);
     }
     // Rows of the experts' down products. The last tile of every expert may not be full.
     const uint64_t inner = n * c.chosen + c.experts * kPairs[2];
@@ -2122,7 +2344,7 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
     // q, k and v share one rounded input, so k and v must also have whole tiles of 64
     // outputs. The other matrices always do.
     const bool fits = c.bits == 4 && c.group == 64;
-    const bool slots = tensor && fits && (c.int8 || !c.experts) &&
+    const bool slots = tensor && c.bits == 4 && (fits || c.group == 32) && (c.int8 || !c.experts) &&
                        slots_match(m, "slot_check", "8-bit prompt", "16-bit ones");
     // Integers make steps of 2 to 5 tokens up to a sixth slower. That pays off with a trained
     // guesser, which is right about more tokens at a time, and those are for models with states.
@@ -2136,7 +2358,7 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
     if (slots && c.int8 && whole_tiles) {
       m->rounded = m->allocate(n * widest);
       m->steps = m->allocate(n * (widest / c.group) * 2 * sizeof(float));
-      m->mlp_steps = m->allocate(n * (c.hidden / c.group) * 2 * sizeof(float));
+      m->mlp_steps = m->allocate(n * (hidden / c.group) * 2 * sizeof(float));
       m->expert_rounded = unless_alone(m->rounded, n * c.dim);
       m->expert_steps = unless_alone(m->steps, n * (c.dim / c.group) * 2 * sizeof(float));
       m->inner_steps = m->allocate(inner * (c.expert_hidden / c.group) * 2 * sizeof(float));
@@ -2160,6 +2382,14 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
       s.samples = m->allocate(c.max_outputs * sizeof(ulm_sample));
       s.out = m->allocate(c.max_outputs * 4);
       s.logits = m->allocate(c.vocab % 8 ? 0 : outputs * c.vocab * two);
+      if (!c.shared) continue;
+      s.kept = m->allocate(n * 4);
+      Slot& late = m->late[&s - m->slots];
+      late.tables = s.tables;
+      late.runs = m->allocate(n * 8);
+      for (id<MTLBuffer> __strong* b :
+           {&late.pos, &late.seq, &late.singles, &late.out_rows, &late.hidden_rows})
+        *b = m->allocate(n * 4);
     }
     if (gc.layers) {
       Guesser& g = m->guesser;
@@ -2191,6 +2421,15 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
     m->whole.resize(c.states);
     m->ends.resize(c.states);
     for (Layer& l : m->layers) l.kind = *layer_kinds++;
+    for (int i = c.layers - c.shared; i < c.layers; i++) {
+      int& source = m->layers[i].source;
+      source = c.layers - c.shared - 1;
+      while (source >= 0 && m->layers[source].kind != m->layers[i].kind) source--;
+      if (source >= 0 && m->layers[i].kind >= 0) continue;
+      fail("layer " + std::to_string(i) + " has no KV cache to share");
+      delete m;
+      return nullptr;
+    }
     if (found) {
       const uint64_t kept = (kLookTaps - 1) * c.lookup.size + kFew;
       if (!(m->lookup.ring = m->allocate(c.states * kept * streams * two))) {
@@ -2201,6 +2440,7 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
     }
     for (Layer* i : m->all_layers()) {
       Layer& l = *i;
+      if (l.source >= 0) continue;
       bool enough;
       if (l.kind < 0) {
         l.states = m->allocate(c.states * cells * kCell * sizeof(float));
@@ -2272,6 +2512,45 @@ int ulm_set_tensor(ulm_engine* m, const char* name, int file, uint64_t offset, u
   return 0;
 }
 
+int ulm_set_data(ulm_engine* m, const char* name, const void* data, uint64_t size) {
+  @autoreleasepool {
+    id<MTLBuffer> b = m->allocate(size);
+    if (!b) return fail("not enough memory for the model");
+    memcpy(b.contents, data, size);
+    m->tensors[name] = Tensor{0, 0, size, {b, 0}};
+    return 0;
+  }
+}
+
+int ulm_set_ggml(ulm_engine* m, const char* name, int file, uint64_t offset, int type, int in,
+                 int rows, const int32_t* from_row, const int32_t* from_columns, int bits,
+                 int symmetric) {
+  @autoreleasepool {
+    if (file < 0 || file >= (int)m->files.size()) return fail("no such file");
+    if (m->c.group != ggml::kGroup || !m->c.bfloat) return fail("GGUF needs groups of 32");
+    const uint64_t row = ggml::row_bytes(type, in), groups = (uint64_t)rows * (in / ggml::kGroup);
+    if (!row || (bits != 8 && (bits != 4 || !ggml::has_four_bits(type))) ||
+        (symmetric && !ggml::is_symmetric(type)))
+      return fail(std::string("cannot read the type of ") + name);
+    // The weights, then the scales, then the biases, if there are any.
+    const uint64_t weights = (uint64_t)rows * in * bits / 8;
+    id<MTLBuffer> b = m->allocate(weights + groups * (symmetric ? 2 : 4));
+    if (!b) return fail("not enough memory for the model");
+    const File& f = m->files[file];
+    char* to = (char*)b.contents;
+    if (!ggml::convert(f.path.c_str(), f.data_start + offset, type, in, rows, from_row,
+                       from_columns, bits, (uint8_t*)to, (uint16_t*)(to + weights),
+                       symmetric ? nullptr : (uint16_t*)(to + weights) + groups))
+      return fail(std::string("cannot read ") + name + " from " + f.path);
+    const std::string n = name;
+    m->tensors[n + ".weight"] = Tensor{0, 0, weights, {b, 0}};
+    m->tensors[n + ".scales"] = Tensor{0, 0, groups * 2, {b, weights}};
+    if (symmetric) m->symmetric.insert(n);
+    else m->tensors[n + ".biases"] = Tensor{0, 0, groups * 2, {b, weights + groups * 2}};
+    return 0;
+  }
+}
+
 int ulm_finalize(ulm_engine* m) {
   @autoreleasepool {
     const ulm_config& c = m->c;
@@ -2281,6 +2560,12 @@ int ulm_finalize(ulm_engine* m) {
                       : !m->find("model.norm.weight", c.dim * 2, m->final_norm))
       return -1;
     if (c.lookup.size && !find_lookup(m)) return -1;
+    const int inputs = c.layers * c.layer_input;
+    if (inputs &&
+        (!m->find("model.embed_tokens_per_layer", inputs, c.vocab, m->input_table) ||
+         !m->find("model.per_layer_model_projection", c.dim, inputs, m->project_inputs, kNever) ||
+         !m->find("model.per_layer_projection_norm.weight", c.layer_input * 2, m->inputs_norm)))
+      return -1;
     if (m->tensors.count("lm_head.weight")) {
       if (!m->find("lm_head", c.dim, c.vocab, m->head, kNever)) return -1;
     } else {
@@ -2293,12 +2578,18 @@ int ulm_finalize(ulm_engine* m) {
       // One more expert, which every token goes through, is a plain MLP too.
       const bool shared = c.hidden && c.experts && !c.gemma;
       const std::string mlp = p + (shared ? "mlp.shared_expert." : "mlp.");
-      if (c.hidden && (!m->find(mlp + "gate_proj", c.dim, c.hidden, l.gate, kMlp) ||
-                       !m->find(mlp + "up_proj", c.dim, c.hidden, l.up, kMlp) ||
-                       !m->find(mlp + "down_proj", c.hidden, c.dim, l.down, kAlone)))
+      const int hidden = l.source < 0 ? c.hidden : c.shared_hidden;
+      if (hidden && (!m->find(mlp + "gate_proj", c.dim, hidden, l.gate, kMlp) ||
+                     !m->find(mlp + "up_proj", c.dim, hidden, l.up, kMlp) ||
+                     !m->find(mlp + "down_proj", hidden, c.dim, l.down, kAlone)))
+        return -1;
+      // These are small, so the 16-bit products cost little.
+      if (c.layer_input &&
+          (!m->find(p + "per_layer_input_gate", c.dim, c.layer_input, l.input_gate, kNever) ||
+           !m->find(p + "per_layer_projection", c.layer_input, c.dim, l.input_up, kNever)))
         return -1;
       if (shared &&
-          !(l.share = m->read_row(p + "mlp.shared_expert_gate", c.dim, c.router_bits)))
+          !(l.share = m->read_row(p + "mlp.shared_expert_gate", c.dim)))
         return -1;
       if (c.experts) {
         const std::string router = p + (c.gemma     ? "router.proj"
@@ -2311,7 +2602,7 @@ int ulm_finalize(ulm_engine* m) {
         const bool found_router =
             c.dense_router
                 ? m->find(router + ".weight", (uint64_t)c.dim * c.experts * 2, l.router.weight)
-                : m->find(router, c.dim, c.experts, l.router, kNever, true);
+                : m->find(router, c.dim, c.experts, l.router, kNever);
         if (!found_router ||
             (c.gpt_oss && !m->find(router + ".bias", c.experts * 2, l.router_bias)) ||
             !m->find_experts(experts + "gate_proj", c.dim, c.expert_hidden, l.expert_gate) ||
@@ -2337,6 +2628,8 @@ int ulm_finalize(ulm_engine* m) {
         found = found && vector("pre_feedforward_layernorm.weight", c.dim, l.mlp_norm) &&
                 vector("post_feedforward_layernorm.weight", c.dim, l.after_mlps);
       if (c.gemma == 4) found = found && vector("layer_scalar", 1, l.scale);
+      if (c.layer_input)
+        found = found && vector("post_per_layer_input_norm.weight", c.dim, l.after_input);
       if (c.gemma && c.experts)
         found = found && vector("pre_feedforward_layernorm_2.weight", c.dim, l.expert_norm) &&
                 vector("post_feedforward_layernorm_1.weight", c.dim, l.after_plain) &&
@@ -2347,23 +2640,31 @@ int ulm_finalize(ulm_engine* m) {
     }
     if (m->rounded) {
       bool enough = true;
-      const auto build = [&](const char* name, int in, int out) {
-        id<MTLComputePipelineState> p = m->pipeline(name, in, out);
+      const auto build = [&](const char* name, int in, int out, int variant) {
+        id<MTLComputePipelineState> p =
+            m->pipeline(name, in, out, false, 1, 1, 1, false, variant);
         enough = enough && (!p || max_threads(p) >= 128);
         return p;
       };
-      if (c.hidden && !(m->mlp_int8 = build("mlp_int8", c.dim, c.hidden))) return -1;
-      if (c.experts &&
-          (!(m->expert_in[2] = build("expert_in_int8", c.dim, c.expert_hidden)) ||
-           !(m->expert_out[2] = build("expert_out_int8", c.expert_hidden, c.dim))))
-        return -1;
+      for (const Layer& l : m->layers) {
+        const int inner = l.expert_gate.variant, outer = l.expert_down.variant;
+        const int hidden = l.source < 0 ? c.hidden : c.shared_hidden;
+        auto& mlp = m->mlp_int8[l.source >= 0][l.gate.variant / kSymmetric];
+        if (hidden && !(mlp = build("mlp_int8", c.dim, hidden, l.gate.variant & kSymmetric)))
+          return -1;
+        if (c.experts && (!(m->expert_in[inner][2] =
+                                build("expert_in_int8", c.dim, c.expert_hidden, inner)) ||
+                          !(m->expert_out[outer][2] =
+                                build("expert_out_int8", c.expert_hidden, c.dim, outer))))
+          return -1;
+      }
       for (const Linear* i : {&m->lookup.key, &m->lookup.value})
         enough = enough && (!i->int8 || max_threads(i->int8) >= 128);
       for (Layer& l : m->layers)
         for (const Linear* i : l.matrices()) {
           if (!i->int8_table) continue;
           enough = enough && (!i->int8 || max_threads(i->int8) >= 128);
-          enough = enough && max_threads(m->pipeline("int8_table", i->in, i->out)) >= 256;
+          enough = enough && max_threads(m->table_kernel(*i)) >= 256;
         }
       if (!report_threads(enough, "8-bit prompt", "16-bit ones")) m->rounded = nil;
     }
@@ -2381,19 +2682,26 @@ int ulm_finalize(ulm_engine* m) {
       const bool tables = m->rounded != nil;
       if (c.gpt_oss && m->tensor && c.dim % 64 == 0 && c.expert_hidden % 64 == 0 &&
           slots_match(m, "tiny_check", "large-step expert", "ones for small steps")) {
-        m->expert_in[2] = m->pipeline("expert_in_tiny", c.dim, c.expert_hidden);
-        m->expert_out[2] = m->pipeline("expert_out_tiny", c.expert_hidden, c.dim);
-        if (!m->expert_in[2] || !m->expert_out[2]) return -1;
+        m->expert_in[0][2] = m->pipeline("expert_in_tiny", c.dim, c.expert_hidden);
+        m->expert_out[0][2] = m->pipeline("expert_out_tiny", c.expert_hidden, c.dim);
+        if (!m->expert_in[0][2] || !m->expert_out[0][2]) return -1;
         m->tiny = report_threads(
-            MIN(max_threads(m->expert_in[2]), max_threads(m->expert_out[2])) >= 128,
+            MIN(max_threads(m->expert_in[0][2]), max_threads(m->expert_out[0][2])) >= 128,
             "large-step expert", "ones for small steps");
       }
-      for (int i = 0; i < 2; i++) {
-        m->expert_in[i] = m->pipeline(in[i], c.dim, c.expert_hidden, false, 1, 1, 1, tables);
-        m->expert_out[i] = m->pipeline(out[i], c.expert_hidden, c.dim, false, 1, 1, 1, tables);
-        if (!m->expert_in[i] || !m->expert_out[i]) return -1;
-        if (MIN(max_threads(m->expert_in[i]), max_threads(m->expert_out[i])) < 64)
-          return fail("this GPU runs too few threads per threadgroup");
+      for (const Layer& l : m->layers) {
+        const int inner = l.expert_gate.variant, outer = l.expert_down.variant;
+        if (inner != l.expert_up.variant)
+          return fail("the two matrices that an expert starts with need the same format");
+        for (int size = 0; size < 2; size++) {
+          const auto first = m->expert_in[inner][size] = m->pipeline(
+              in[size], c.dim, c.expert_hidden, false, 1, 1, 1, tables, inner);
+          const auto second = m->expert_out[outer][size] = m->pipeline(
+              out[size], c.expert_hidden, c.dim, false, 1, 1, 1, tables, outer);
+          if (!first || !second) return -1;
+          if (MIN(max_threads(first), max_threads(second)) < 64)
+            return fail("this GPU runs too few threads per threadgroup");
+        }
       }
       m->route = m->pipeline("route");
       m->expert_sum = m->pipeline("expert_sum");
@@ -2422,7 +2730,7 @@ int ulm_finalize(ulm_engine* m) {
       m->choose_groups = m->pipeline("choose_groups");
       if (!m->index_tokens || !m->choose_groups) return -1;
     }
-    m->embed = m->pipeline("embed");
+    m->embed = m->pipeline("embed", 0, 0, false, 1, 1, 1, false, m->embedding.variant);
     if (c.gpt_oss) {
       if (!(m->no_bias = m->allocate(c.dim * 2))) return -1;
       memset(m->no_bias.contents, 0, c.dim * 2);
@@ -2435,6 +2743,14 @@ int ulm_finalize(ulm_engine* m) {
       m->add_mlps = m->pipeline("add_mlps");
       if (!m->add_attention || !m->add_mlps) return -1;
       if (MIN(max_threads(m->add_attention), max_threads(m->add_mlps)) < 256)
+        return fail("this GPU runs too few threads per threadgroup");
+    }
+    if (c.layer_input) {
+      m->make_inputs = m->pipeline("make_layer_inputs");
+      m->gate_input = m->pipeline("gate_layer_input");
+      m->gather_inputs = m->pipeline("gather", inputs);
+      if (!m->make_inputs || !m->gate_input || !m->gather_inputs) return -1;
+      if (MIN(max_threads(m->gate_input), max_threads(m->gather_inputs)) < 256)
         return fail("this GPU runs too few threads per threadgroup");
     }
     if (c.experts && c.hidden && !c.gemma) {
@@ -2484,7 +2800,7 @@ int ulm_finalize(ulm_engine* m) {
     }
     if (!report_threads(enough, "prompt attention", "single-token ones"))
       m->prompt_attention = false;
-    m->gather = m->pipeline("gather");
+    m->gather = m->pipeline("gather", c.dim);
     m->sample = m->pipeline("sample");
     if (!m->embed || !m->norm || !m->add_norm || !m->swiglu || !m->gather || !m->sample)
       return -1;
@@ -2519,7 +2835,7 @@ int ulm_grow(ulm_engine* m, int blocks) {
     // One layer at a time, so that few of them are in memory twice.
     for (Layer* i : m->all_layers()) @autoreleasepool {
       Layer& l = *i;
-      if (l.kind < 0) continue;
+      if (l.kind < 0 || l.source >= 0) continue;
       const ulm_attention& a = m->attention[l.kind].c;
       const uint64_t block = (uint64_t)a.kv_heads * c.block_tokens * a.head_dim * 2;
       id<MTLCommandBuffer> commands = [m->queue commandBuffer];
@@ -2569,7 +2885,7 @@ int ulm_grow(ulm_engine* m, int blocks) {
 }
 
 // Makes what only steps with given vectors or ends need.
-bool prepare_given(ulm_engine* m, Slot& s, bool given, bool ahead, bool placed) {
+bool prepare_given(ulm_engine* m, Slot& s, Slot& late, bool given, bool ahead, bool placed) {
   const ulm_config& c = m->c;
   const auto make = [&](id<MTLBuffer> __strong& b, uint64_t bytes) {
     if (!b) b = [m->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
@@ -2594,6 +2910,7 @@ bool prepare_given(ulm_engine* m, Slot& s, bool given, bool ahead, bool placed) 
   if (!ahead) return true;
   // Kernels read whole runs, also past the last token.
   if (!make(s.ahead_ends, (c.max_tokens + kRun) * 4)) return false;
+  if (c.shared && !make(late.ahead_ends, (c.max_tokens + kRun) * 4)) return false;
   for (int i = 0; i < c.kinds; i++) {
     Attention& a = m->attention[i];
     if (!sees_ahead(m, a) || a.single_ahead) continue;
@@ -2643,7 +2960,8 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
     if (n_given < 0 || n_given > n) return fail("too many given vectors");
     for (int i = 0; i < n_given; i++)
       if (given_rows[i] < 0 || given_rows[i] >= n) return fail("given row out of range");
-    if (places && m->index_tokens) return fail("this model has no places for tokens of images");
+    if (places && (m->index_tokens || c.shared))
+      return fail("this model has no places for tokens of images");
     bool ahead = false;
     for (int i = 0; ends && i < n; i++) {
       if (ends[i] < pos[i]) return fail("a token must see itself");
@@ -2688,7 +3006,9 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
     const int index = m->next_slot;
     Slot& s = m->slots[index];
     if (s.commands) return fail("too many steps in flight");
-    if ((n_given || ahead || places) && !prepare_given(m, s, n_given, ahead, places)) return -1;
+    if ((n_given || ahead || places) &&
+        !prepare_given(m, s, m->late[index], n_given, ahead, places))
+      return -1;
     s.n_given = n_given;
     s.ahead = ahead;
     s.placed = places;
@@ -2727,23 +3047,10 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
     }
     s.n_out = n_out;
     s.n_hidden = n_hidden;
-    // Stretches of consecutive tokens go to the prompt kernel, the rest one by one.
-    int* singles = (int*)s.singles.contents;
-    int* runs = (int*)s.runs.contents;
-    s.n_singles = s.n_runs = 0;
-    for (int i = 0, end; i < n; i = end) {
-      for (end = i + 1; end < n && end < i + kRun && seq[end] == seq[i] && pos[end] == pos[end - 1] + 1;)
-        end++;
-      if (m->prompt_attention && end - i >= (m->exact ? kExactTokens + 1 : kMinRun)) {
-        runs[2 * s.n_runs] = i;
-        runs[2 * s.n_runs++ + 1] = end - i;
-      } else {
-        for (int t = i; t < end; t++) singles[s.n_singles++] = t;
-      }
-    }
-    int64_t before = 0;
-    for (int i = 0; i < s.n_singles; i++) before += pos[singles[i]];
-    s.long_singles = before >= (int64_t)s.n_singles * kOpenLong;
+    split_step(m, s, n);
+    s.several = n > n_seqs;
+    s.n_kept = -1;
+    if (c.shared && !m->trace) keep_rows(m, s, m->late[index], n);
     s.chooses = false;
     for (int i = 0; i < n && c.index_heads; i++)
       s.chooses |= (pos[i] + 1) / kPool > c.index_most;
@@ -2753,8 +3060,9 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
     id<MTLCommandBuffer> commands = [m->queue commandBufferWithUnretainedReferences];
     if (!copies.empty()) encode_copies(m, [commands blitCommandEncoder], copies);
     Encoder e = [commands computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-    m->several = n > n_seqs;
+    m->several = s.several;
     encode_step(m, commands, e, s, m->slots[m->previous_slot].out, n);
+    if (s.n_kept > 0) swap_late(m);
     if (c.guesser.layers) encode_context(m, e, s, n);
     [e endEncoding];
     [commands commit];

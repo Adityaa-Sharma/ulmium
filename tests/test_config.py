@@ -13,6 +13,7 @@ from ulmium.engine import (
     gpt_oss_config,
     inverse_frequencies,
     router_bits,
+    small_gemma_parts,
     state_bytes,
     yarn_scale,
 )
@@ -111,6 +112,36 @@ def test_rotary_frequencies():
     assert not part[32:].any()
     assert [attention_kinds(c)[1][0].rotary for c in (HYBRID, QWEN)] == [64, 128]
     assert [k.rotary for k in attention_kinds(GEMMA)[1]] == [256, 512]
+
+
+def test_small_gemma_parts():
+    """What the config of Gemma 4 E2B says, with fewer layers."""
+    cfg = {
+        "vocab_size": 512,
+        "intermediate_size": 6144,
+        "hidden_size_per_layer_input": 256,
+        "num_kv_shared_layers": 3,
+        "use_double_wide_mlp": True,
+    }
+    want = {"shared": 3, "shared_hidden": 12288, "layer_input": 256}
+    assert small_gemma_parts(cfg, [0, 1, 0, 1, 0]) == want
+    assert small_gemma_parts(cfg | {"use_double_wide_mlp": False}, [0, 1, 0, 1, 0]) == want | {
+        "shared_hidden": 6144
+    }
+    assert small_gemma_parts({"num_kv_shared_layers": 0}, [0, 1]) == {}
+    with pytest.raises(EngineError, match="share"):  # nobody has a cache of kind 1
+        small_gemma_parts(cfg, [0, 0, 0, 1, 0])
+    with pytest.raises(EngineError, match="share"):
+        small_gemma_parts(cfg, [0, 1, 0])
+    for change in (
+        {"enable_moe_block": True},
+        {"hidden_size_per_layer_input": 100},
+        {"hidden_size_per_layer_input": None},
+        {"num_kv_shared_layers": None},
+        {"vocab_size_per_layer_input": 256},
+    ):
+        with pytest.raises(EngineError, match="not supported"):
+            small_gemma_parts(cfg | change, [0, 1, 0, 1, 0])
 
 
 def test_gemma3_config():

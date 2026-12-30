@@ -11,6 +11,7 @@ from jinja2.ext import Extension, loopcontrols
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
+from . import gguf
 from .tools import CLOSE, OPEN, QUOTE, with_objects
 
 
@@ -45,14 +46,27 @@ CALL_MARKS += ("<|python_tag|>", "<|constrain|>")
 
 
 class Text:
-    def __init__(self, path: str | Path):
-        path = Path(path)
-        self.file = str(path / "tokenizer.json")
-        self.tokenizer = Tokenizer.from_file(self.file).compile()
-        cfg = self._read(path / "tokenizer_config.json")
-        generation = self._read(path / "generation_config.json")
-        eos = generation.get("eos_token_id") or self._read(path / "config.json").get("eos_token_id")
-        ids = set(eos if isinstance(eos, list) else [] if eos is None else [eos])
+    def __init__(self, path: str | Path | gguf.File):
+        lower = False
+        if isinstance(path, gguf.File) or str(path).endswith(".gguf"):
+            source = path if isinstance(path, gguf.File) else gguf.File(path)
+            self.json, cfg, ids = source.tokenizer()
+        else:
+            path = Path(path)
+            lower = self._read(path / "sentence_bert_config.json").get("do_lower_case")
+            self.json = (path / "tokenizer.json").read_text()
+            cfg = self._read(path / "tokenizer_config.json")
+            if (path / "chat_template.jinja").exists():
+                cfg["chat_template"] = (path / "chat_template.jinja").read_text()
+            generation = self._read(path / "generation_config.json")
+            eos = generation.get("eos_token_id")
+            eos = eos or self._read(path / "config.json").get("eos_token_id")
+            ids = set(eos if isinstance(eos, list) else [] if eos is None else [eos])
+        tokenizer = Tokenizer.from_str(self.json)
+        # Some files ask to cut or fill up every text. Too long ones get an error instead.
+        tokenizer.truncation = tokenizer.padding = None
+        self.tokenizer = tokenizer.compile()
+        self.lower = bool(lower)
         self.special = {}
         for name in ("bos_token", "eos_token"):
             token = cfg.get(name)
@@ -78,9 +92,7 @@ class Text:
         template = cfg.get("chat_template")
         if isinstance(template, list):
             template = {t["name"]: t["template"] for t in template}.get("default")
-        if (path / "chat_template.jinja").exists():
-            template = (path / "chat_template.jinja").read_text()
-        self.template = None
+        self.template, self.template_source = None, template or ""
         self.calls = self._call_format(template or "")  # how it writes tool calls, if it can
         found = {self.tokenizer.token_to_id(mark): mark for mark in CALL_MARKS}
         self.call_marks = {i: mark for i, mark in found.items() if i is not None}
@@ -116,7 +128,14 @@ class Text:
         return json.loads(path.read_text()) if path.exists() else {}
 
     def encode(self, text: str) -> list[int]:
-        return self.tokenizer.encode(text).ids
+        return self.tokenizer.encode(text.lower() if self.lower else text).ids
+
+    def encode_pair(self, query: str, document: str, instruction: str | None = None) -> tuple:
+        """Returns the tokens and their types. Language models replace this, see rerank.py."""
+        if instruction:
+            raise ValueError("this model does not take an instruction")
+        encoding = self.tokenizer.encode((query, document))
+        return encoding.ids, encoding.type_ids
 
     def decode(self, tokens: list[int]) -> str:
         return Detokenizer(self).add(tokens, True)
