@@ -267,7 +267,7 @@ Ulmium loads 4-bit and 8-bit MLX checkpoints of these families of language model
 | Qwen4 mixture of experts | Qwen4-35B-A3B |
 | Gemma 3 | 12B |
 | Gemma 4 | 26B-A4B |
-| Gemma 4 E2B and E4B, text only | tested with random weights only |
+| Gemma 4 E2B and E4B, text only | E2B, E4B |
 | gpt-oss, with experts in MXFP4 | gpt-oss-20b |
 | Qwen2 and 2.5 | Qwen2.5-0.5B, Qwen2.5-Coder-7B |
 | Mistral | Mistral-7B-Instruct-v0.3 |
