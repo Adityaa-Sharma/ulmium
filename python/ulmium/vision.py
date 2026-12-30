@@ -87,11 +87,13 @@ def near(width, height, unit, least, most):
     if w * h > most:
         factor = math.sqrt(width * height / most)
         w, h = (max(1, int(side / factor)) for side in (width, height))
-        # For very long images, one square on the short side can be too much for that.
-        w, h = min(w, max(1, most // h)), min(h, max(1, most // w))
     elif w * h < least:
         factor = math.sqrt(width * height / least)
         w, h = (math.ceil(side / factor) for side in (width, height))
+    # Very long images can still have too many, and so can small ones if most is not much more
+    # than least.
+    if w * h > most:
+        w, h = min(w, max(1, most // h)), min(h, max(1, most // w))
     return w * unit, h * unit
 
 
