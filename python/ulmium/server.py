@@ -17,7 +17,7 @@ from .guide import JSON, Guides
 from .scheduler import Request
 from .text import Detokenizer, StopStrings, Thinking
 from .tools import Calls, check_tools
-from .vision import take_images
+from .vision import take_media
 
 
 class Worker:
@@ -207,8 +207,8 @@ def _error(message: str, status: int):
     return JSONResponse({"error": {"message": message, "type": kind}}, status_code=status)
 
 
-def create_app(scheduler, text, name: str, eyes=None) -> Starlette:
-    """eyes is what reads images, see vision.py."""
+def create_app(scheduler, text, name: str, senses=None) -> Starlette:
+    """senses is what reads images and sounds, see vision.py."""
     worker = Worker(scheduler)
     guides = Guides(text, scheduler.model.config.vocab)
     started = int(time.time())
@@ -240,7 +240,7 @@ def create_app(scheduler, text, name: str, eyes=None) -> Starlette:
             await tokens.aclose()
 
     async def complete(http, chat: bool):
-        images = []
+        inserts = []
         try:
             body = await http.json()
             if not isinstance(body, dict):
@@ -253,14 +253,14 @@ def create_app(scheduler, text, name: str, eyes=None) -> Starlette:
                 tools = parse_tools(body, text)
                 if tools.shown:
                     extra = {**extra, "tools": tools.shown}
-                messages, sources = take_images(messages)
-                if not sources:
+                messages, media = take_media(messages)
+                if not media:
                     prompt = text.encode_chat(messages, **extra)
-                elif eyes is None:
-                    raise ValueError("this model cannot see images")
+                elif senses is None:
+                    raise ValueError("this model only reads text")
                 else:  # which takes a while, and others should not wait for it
-                    prompt, images = await asyncio.to_thread(
-                        eyes.read, text, messages, sources, **extra
+                    prompt, inserts = await asyncio.to_thread(
+                        senses.read, text, messages, media, **extra
                     )
             else:
                 tools = Tools()
@@ -276,7 +276,7 @@ def create_app(scheduler, text, name: str, eyes=None) -> Starlette:
             if not isinstance(stops, list) or not all(isinstance(s, str) for s in stops):
                 raise ValueError("stop must be a string or a list of strings")
             request = parse_request(body, prompt, text.stop_ids, 2**31 - 1 if chat else 16)
-            request.images = images
+            request.inserts = inserts
             schema, split = parse_format(body), None
             if schema is not None or tools.strict:
                 # A large schema takes a while, and others should not wait for it.

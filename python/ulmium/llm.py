@@ -11,7 +11,7 @@ from .guess import ALWAYS, GUESSES, MOST_GUESSES, Draft, Guesser, Trained
 from .guide import Guides
 from .scheduler import Request, Scheduler
 from .text import Text
-from .vision import Eyes, take_images
+from .vision import Senses, take_media
 
 
 def resolve(model: str) -> Path:
@@ -108,7 +108,7 @@ class LLM:
             guesses = MOST_GUESSES if guesser and self.model.config.exact else GUESSES
         self.scheduler = Scheduler(self.model, guesser=Guesser(helper, guesses) if helper else None)
         self.guides = Guides(self.text, self.model.config.vocab)
-        self.eyes = Eyes(path, self.model)
+        self.senses = Senses(path, self.model)
 
     def _load_draft(self, draft: str, options: dict) -> Model:
         if options.get("max_seqs", ALWAYS + 1) <= ALWAYS:
@@ -145,16 +145,17 @@ class LLM:
     def chat(self, messages: list[dict], schema: dict | None = None, **sampling) -> str:
         """Answers a chat, whose messages look like those of the OpenAI API.
 
-        Models that can see also take images, as parts of a message's content like
-        {"type": "image", "image": "photo.jpg"}. An image can be a path, the bytes of a file or
-        a PIL image.
+        Some models also take images and sounds, as parts of a message's content like
+        {"type": "image", "image": "photo.jpg"} and {"type": "audio", "audio": "voice.wav"}.
+        Both can be a path or the bytes of a file. An image can also be a PIL image, and a sound
+        a float array with 16,000 samples per second.
         """
-        messages, sources = take_images(messages, local=True)
-        if sources:
-            prompt, images = self.eyes.read(self.text, messages, sources)
+        messages, media = take_media(messages, local=True)
+        if media:
+            prompt, inserts = self.senses.read(self.text, messages, media)
         else:
-            prompt, images = self.text.encode_chat(messages), []
-        request = Request(prompt, stop_ids=self.text.stop_ids, images=images, **sampling)
+            prompt, inserts = self.text.encode_chat(messages), []
+        request = Request(prompt, stop_ids=self.text.stop_ids, inserts=inserts, **sampling)
         if schema is not None:
             request.guide = self.guides.make(schema, prompt)
         return self.text.decode(self.run([request])[0].output)

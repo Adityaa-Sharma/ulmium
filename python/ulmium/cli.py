@@ -16,7 +16,7 @@ def serve(args, llm):
 
     from .server import create_app
 
-    app = create_app(llm.scheduler, llm.text, args.name or args.model, llm.eyes)
+    app = create_app(llm.scheduler, llm.text, args.name or args.model, llm.senses)
     print(f"serving {args.model} on {llm.model.device}: http://{args.host}:{args.port}/v1")
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     app.state.worker.stop()
