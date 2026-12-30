@@ -23,6 +23,8 @@ settings and rests. **Bold** marks the best in a row.
   request to Qwen3.8-27B it is a tie with mlx-lm. All of them mostly wait for memory.
 - Qwen3.6-35B-A3B and Qwen3.8-27B take 21 to 24 GB of memory in Ulmium, which is close to the limit
   of a Mac with 32 GB.
+- In a steady stream with 16 requests to Qwen3.6-35B-A3B at a time, the slowest 1% take about as long
+  as with mlx-lm.
 - With a draft model, Ulmium is about 10% faster than mlx-lm at its best setting over all our
   prompts, but slower for maths and, with Qwen3-32B, for changing given code.
 - With a trained guesser for Qwen3.8-27B, Ulmium is only about 3% faster than mlx-dspark over all
@@ -195,6 +197,41 @@ The first three models in tokens per second, as prompt reading / generation:
 - **Quality.** Perplexity on 8,176 tokens of English text, Ulmium against MLX: 4.896 and 4.895
   for Qwen3-30B-A3B, 3.135 and 3.141 for Qwen3.6-35B-A3B, 3.626 and 3.622 for Qwen3.8-27B. For
   Gemma 4 on text in its chat format it was 7.29 and 7.33.
+
+### A stream of requests
+
+Averages hide the slowest requests. This test sent a steady stream to `ulmium serve` 0.2.0 and to
+`mlx_lm.server`, with the same client over HTTP on 30 December 2026. As soon as one request was
+done, the next one started, so 16 were always running. Each percentile comes from 320 requests, in
+two streams of 160 with the order of the servers swapped. p95 is the time that 95% of the requests
+stayed within.
+
+| Model | Server | First token, s: p50 | p95 | p99 | Whole request, s: p50 | p95 | p99 |
+|---|---|---|---|---|---|---|---|
+| Gemma 4 26B-A4B | Ulmium | **1.1** | **3.6** | **6.4** | **15.0** | **17.4** | **20.5** |
+| | mlx-lm | 9.1 | 10.2 | 11.3 | 21.2 | 26.4 | 28.3 |
+| Qwen3.6-35B-A3B | Ulmium | **1.3** | **4.1** | **7.4** | **15.5** | **17.9** | 21.0 |
+| | mlx-lm | 9.0 | 9.7 | 9.8 | 19.1 | 20.2 | **20.8** |
+
+| Model | Server | Generation, tok/s | Peak memory, GB | Growth of swap in use, GB |
+|---|---|---|---|---|
+| Gemma 4 26B-A4B | Ulmium | **132, 137** | **17.9, 18.0** | 0, 0 |
+| | mlx-lm | 96, 93 | 24.6, 24.5 | 0.7, 1.0 |
+| Qwen3.6-35B-A3B | Ulmium | **131, 132** | **22.7, 22.8** | 0, 0 |
+| | mlx-lm | 104, 107 | 25.5, 25.3 | 1.0, 0.9 |
+
+- **Where Ulmium is behind.** The slowest 1% of the requests to Qwen3.6-35B-A3B took about as long
+  as with mlx-lm. After its first token, an answer was usually done sooner with mlx-lm: the median
+  was 10.2 seconds against 14.1 for Qwen3.6-35B-A3B, and 12.3 against 13.8 for Gemma 4.
+- **Settings.** Ulmium ran at its defaults. With its own defaults, mlx-lm's server ran out of GPU
+  memory with both models in every try, so it ran with `--prompt-cache-size 1` instead of 10, and
+  with 8-bit prompts.
+- **Swap.** The second table lists both streams. Swap was measured for the whole Mac. Other apps
+  were open, and 5 to 8.5 GB of swap was in use before the streams started. The little that was
+  added for mlx-lm caused no long tail: its p95 was within 25% of its median.
+- **Prompts** were different pieces of English manuals with 1024 tokens, and answers had up to 128
+  tokens. The table above uses random tokens and rests, so don't compare the two. No response
+  reported cached tokens.
 
 ### gpt-oss, Mistral, Qwen2.5, Llama and Qwen4
 
@@ -613,6 +650,10 @@ vllm bench serve --model mlx-community/Qwen3-$M-4bit --served-model-name bench \
     --random-input-len $PROMPT --random-output-len 128 --random-range-ratio 0 \
     --num-prompts $N --max-concurrency $N --request-rate inf --ignore-eos --temperature 0 \
     --num-warmups 0 --ready-check-timeout-sec 0 --seed $SEED
+
+# A stream of requests, 16 at a time
+ulmium serve $MODEL
+MLX_ENABLE_INT8_QMM=1 mlx_lm.server --model $MODEL --prompt-cache-size 1
 
 # Embeddings
 ulmium serve mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ --max-tokens-per-step 1024
