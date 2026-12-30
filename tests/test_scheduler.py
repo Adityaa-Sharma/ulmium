@@ -820,6 +820,15 @@ def test_memory_plan():
     # Every request needs a state, and more of them share what one context leaves.
     assert plan(1000, 100, 3200, 4, state=50) == (400, 3200, True, 8)
     assert plan(3000, 100, 3200, 4, state=50) == (400, 3200, True, 8)
+
+    # Room for images comes from the states too, but not from a whole context or the tables.
+    def with_tower(room, tower, kv=None):
+        return plan_memory(room * mb, 100 * mb, mb, 3200, 32, kv, 50 * mb, None, tower * mb)
+
+    assert with_tower(1250, 0) == (600, 3200, True, 11)
+    assert with_tower(1250, 400) == (400, 3200, True, 7)
+    assert with_tower(1250, 1000) == with_tower(1250, 0)
+    assert with_tower(1250, 1000, 200 * mb) == with_tower(1250, 0, 200 * mb)
     assert plan(650, 100, 3200, 32, state=50) == (300, 3200, True, 5)
     assert plan(250, 100, 3200, 4, state=50) == (100, 3200, True, 1)
     assert plan(240, 100, 3200, 4, state=50) == (190, 3200, False, 1)

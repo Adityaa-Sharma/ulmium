@@ -688,7 +688,11 @@ def senses(tmp_path, monkeypatch):
 
     monkeypatch.setattr(vision, "Tower", FakeTower)
     model = SimpleNamespace(
-        max_context=64, can_see=True, stored=lambda v: v, config=SimpleNamespace(tensor=True)
+        max_context=64,
+        can_see=True,
+        image_tokens=1024,
+        stored=lambda v: v,
+        config=SimpleNamespace(tensor=True),
     )
     result = Senses(tmp_path, model)
     result.worked, result.text = worked, Text(tmp_path)
@@ -808,7 +812,7 @@ def test_images_of_qwen(senses, tmp_path, monkeypatch):
             made.append(most)
 
     monkeypatch.setattr(vision, "Grid", FakeGrid)
-    model = SimpleNamespace(**vars(senses.model) | {"max_context": 99}, image_tokens=80)
+    model = SimpleNamespace(**vars(senses.model) | {"max_context": 99, "image_tokens": 80})
     qwen, seen = Senses(tmp_path, model), []
     monkeypatch.setattr(FakeGrid, "encode", lambda self, p: np.zeros((p.tokens, 96)))
     text = SimpleNamespace(
@@ -847,6 +851,9 @@ def test_many_images(senses):
 def test_little_memory_for_images(senses, tmp_path):
     senses.model.can_see = False
     with pytest.raises(ValueError, match="--max-context"):
+        Senses(tmp_path, senses.model).read(senses.text, [], [("image", png(gray(1)))])
+    senses.model.image_tokens = 0
+    with pytest.raises(ValueError, match="turned off"):
         Senses(tmp_path, senses.model).read(senses.text, [], [("image", png(gray(1)))])
 
 

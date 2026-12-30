@@ -771,11 +771,13 @@ class Senses:
             self.reasons = {"image": unsupported(self.config), "audio": deaf(self.config)}
         self.qwen = self.config.get("model_type") in QWEN
         if not model.can_see:
-            for kind, reason in self.reasons.items():
-                self.reasons[kind] = reason or (
-                    "there is not enough memory for images and sound: lower the context "
-                    "(--max-context) or the size of the KV cache (--kv-gb)"
-                )
+            why = (
+                "there is not enough memory for images and sound: lower the context "
+                "(--max-context) or the size of the KV cache (--kv-gb)"
+            )
+            if not model.image_tokens:
+                why = "images and sound are turned off (--image-tokens 0)"
+            self.reasons = {kind: reason or why for kind, reason in self.reasons.items()}
         self._tower = None
         self._lock = threading.Lock()
         self._known = OrderedDict()  # digest -> vectors, last used last
