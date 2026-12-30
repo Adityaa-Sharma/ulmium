@@ -202,6 +202,15 @@ def parse_input(value, encode, vocab: int) -> list[list[int]]:
     return prompts
 
 
+def parse_documents(value) -> list[str]:
+    """Reads the documents to rank: texts, or objects with a text."""
+    items = value if isinstance(value, list) else [value]
+    texts = [d.get("text") if isinstance(d, dict) else d for d in items]
+    if not texts or not all(isinstance(t, str) for t in texts):
+        raise ValueError("documents must be a list of strings, or of objects with a text")
+    return texts
+
+
 def _error(message: str, status: int):
     kind = "invalid_request_error" if status < 500 else "server_error"
     return JSONResponse({"error": {"message": message, "type": kind}}, status_code=status)
@@ -240,6 +249,10 @@ def create_app(scheduler, text, name: str, senses=None) -> Starlette:
             await tokens.aclose()
 
     async def complete(http, chat: bool):
+        model = scheduler.model
+        if not model.can_generate:
+            does = "ranks documents" if model.can_rank else "makes embeddings"
+            return _error(f"this model only {does}", 400)
         inserts = []
         try:
             body = await http.json()
@@ -416,6 +429,44 @@ def create_app(scheduler, text, name: str, senses=None) -> Starlette:
         usage = {"prompt_tokens": count, "total_tokens": count}
         return JSONResponse({"object": "list", "data": data, "model": name, "usage": usage})
 
+    async def rerank(http):
+        """In the format that Jina and vLLM share, and Cohere for the most part."""
+        try:
+            body = await http.json()
+            if not isinstance(body, dict):
+                raise ValueError("the body must be a JSON object")
+            if not scheduler.model.can_rank:
+                raise ValueError("this model cannot rank documents")
+            query, instruction = body.get("query"), body.get("instruction")
+            if not isinstance(query, str) or not query:
+                raise ValueError("query must be a non-empty string")
+            if not isinstance(instruction, str | None):
+                raise ValueError("instruction must be a string")
+            documents = parse_documents(body.get("documents"))
+            top = _number(body, "top_n", 0, 0, 2**31 - 1, int) or len(documents)
+            prompts = [text.encode_pair(query, d, instruction) for d in documents]
+            requests = [Request(p, rank=True) for p in prompts]
+            async for _ in worker.stream(*requests):
+                pass
+        except (ValueError, TypeError) as error:
+            return _error(str(error), 400)
+        except RuntimeError as error:
+            return _error(str(error), 500)
+        results = [{"index": i, "relevance_score": r.score} for i, r in enumerate(requests)]
+        if body.get("return_documents") is not False:
+            for result, document in zip(results, documents):
+                result["document"] = {"text": document}
+        results.sort(key=lambda r: -r["relevance_score"])
+        count = sum(len(p) for p in prompts)
+        return JSONResponse(
+            {
+                "id": f"rerank-{uuid.uuid4().hex}",
+                "model": name,
+                "usage": {"prompt_tokens": count, "total_tokens": count},
+                "results": results[:top],
+            }
+        )
+
     async def models(http):
         entry = {"id": name, "object": "model", "created": started, "owned_by": "ulmium"}
         return JSONResponse({"object": "list", "data": [entry]})
@@ -430,6 +481,9 @@ def create_app(scheduler, text, name: str, senses=None) -> Starlette:
             Route("/v1/chat/completions", chat_completions, methods=["POST"]),
             Route("/v1/completions", completions, methods=["POST"]),
             Route("/v1/embeddings", embeddings, methods=["POST"]),
+            Route("/v1/rerank", rerank, methods=["POST"]),
+            Route("/v2/rerank", rerank, methods=["POST"]),
+            Route("/rerank", rerank, methods=["POST"]),
             Route("/v1/models", models),
             Route("/health", health),
         ]

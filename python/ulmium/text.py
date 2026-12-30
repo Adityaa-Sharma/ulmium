@@ -86,7 +86,9 @@ class Text:
         template = cfg.get("chat_template")
         if isinstance(template, list):
             template = {t["name"]: t["template"] for t in template}.get("default")
-        self.template = None
+        self.template, self.template_source = None, template or ""
+        # Models that rank documents replace this, see rerank.py.
+        self.encode_pair = None
         self.calls = self._call_format(template or "")  # how it writes tool calls, if it can
         found = {self.tokenizer.token_to_id(mark): mark for mark in CALL_MARKS}
         self.call_marks = {i: mark for i, mark in found.items() if i is not None}

@@ -11,6 +11,8 @@
 - Messages with images, videos or sound that a model cannot use are now an error. Before, some chat
   templates left them out without a word.
 - Pillow is a new dependency.
+- Reranking with Qwen3-Reranker, through `/v1/rerank` or `LLM.rerank`
+- Chat and completion requests to a model that only makes embeddings get a clearer error.
 
 ## 0.2.0
 

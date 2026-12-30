@@ -1574,6 +1574,35 @@ def test_odd_vocabulary_can_only_embed(tmp_path, path):
     model.close()
 
 
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("tied", [True, False])
+def test_scores(tmp_path, path, tied, bits):
+    """P(yes) against no, for texts with a common start and an odd vocabulary."""
+    checkpoint = Checkpoint(tmp_path, bits, True, "BF16", tied, vocab=VOCAB + 5)
+    yes, no = VOCAB + 4, 9
+    options = {"max_context": 256, "max_seqs": 8, "max_tokens": 128, "kv_gb": 0.05}
+    model = Model(tmp_path, answers=(yes, no), **options, **path)
+    rng = np.random.default_rng(5)
+    start = rng.integers(0, VOCAB, 70).tolist()
+    prompts = [start + rng.integers(0, VOCAB, n).tolist() for n in (1, 5, 40, 100, 186)]
+    requests = [Request(p, rank=True) for p in prompts]
+    scheduler = Scheduler(model)
+    for r in requests:
+        scheduler.add(r)
+    while scheduler.busy:
+        scheduler.step()
+    w = checkpoint.w.get("lm_head", checkpoint.w["model.embed_tokens"])
+    np.testing.assert_allclose(model.verdict, w[yes] - w[no], atol=1e-6)
+    for r in requests:
+        hidden = checkpoint.hidden(np.array(r.prompt))[-1]
+        got = np.log(r.score / (1 - r.score))
+        off = 0.1 if model.uses_int8 else 0.03
+        assert abs(got - hidden @ (w[yes] - w[no])) < off * np.linalg.norm(hidden) * np.linalg.norm(
+            model.verdict
+        )
+    model.close()
+
+
 def test_scheduler_matches_single_step_runs(loaded):
     _, model = loaded
     rng = np.random.default_rng(3)

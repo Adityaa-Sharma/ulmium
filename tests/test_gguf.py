@@ -426,6 +426,8 @@ def test_answers(tmp_path, on, monkeypatch):
     assert plain.generate(prompts[:1], {"type": "boolean"}, max_tokens=9)[0] in ("true", "false")
     with pytest.raises(ValueError, match="images and sound need an MLX checkpoint"):
         plain.chat([{"role": "user", "content": [{"type": "image", "image": b""}]}])
+    with pytest.raises(EngineError, match="ranking documents needs an MLX checkpoint"):
+        LLM(path, rerank=True, **options)
 
 
 @needs_metal
