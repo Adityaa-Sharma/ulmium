@@ -131,7 +131,8 @@ Sound works the same way, with `{"type": "input_audio", "input_audio": {"data": 
   first picture.
 - The server does not fetch addresses or open files that a request names.
 - Sound must be a WAV file of up to 30 seconds. Its channels are mixed into one.
-- An image takes up to 280 tokens, and a second of sound takes 25. Another question about the same image does not read it again.
+- An image takes up to 280 tokens, and a second of sound takes 25. Another question about the same
+  image does not read it again.
 - What the 26B needs for images takes 1.3 GB, and is loaded with the first one. If there is no room
   for it, a smaller `--max-context` helps. The 12B needs only 0.2 GB.
 - Requests with images or sound do not use `--draft`.
