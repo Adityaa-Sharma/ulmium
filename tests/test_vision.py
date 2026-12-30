@@ -526,6 +526,7 @@ def test_sizes_for_qwen():
     for width, height in [(20000, 100), (100, 20000), *rng.integers(30, 5000, (500, 2)).tolist()]:
         w, h = near(width, height, 32, 64, 1024)
         assert w % 32 == h % 32 == 0 and 64 <= w * h // 1024 <= 1024
+    assert near(30, 5190, 32, 64, 64) == (32, 2048) and near(5190, 30, 32, 64, 64) == (2048, 32)
     with pytest.raises(ImageError, match="200 times"):
         near(2010, 10, 32, 64, 1024)
 
