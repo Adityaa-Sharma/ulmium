@@ -16,7 +16,7 @@ import pytest
 from ulmium.blocks import BlockPool
 from ulmium.engine import FEW, EngineError, plan_memory
 from ulmium.guess import Draft, Guesser, Repeats
-from ulmium.scheduler import Request, Scheduler, sample_cpu
+from ulmium.scheduler import Image, Request, Scheduler, sample_cpu
 
 VOCAB, DIM = 1000, 8
 
@@ -84,7 +84,9 @@ class FakeModel:
         self.kv = np.concatenate([self.kv, more])
         c.blocks = blocks
 
-    def submit(self, tokens, pos, seq, tables, rows, temps, seeds, hidden_rows=(), states=()):
+    def submit(
+        self, tokens, pos, seq, tables, rows, temps, seeds, hidden_rows=(), states=(), given=None
+    ):
         c = self.config
         assert len(rows) == len(temps) == len(seeds)
         self.seeds += [int(s) for s in seeds]
@@ -102,6 +104,13 @@ class FakeModel:
         assert len(self.flight) < 3
         self.fed += len(tokens)
         tokens = [self.previous[-1 - t] if t < 0 else int(t) for t in tokens]
+        if given:
+            places = {(s, p) for s, p in zip(seq, pos)}
+            for row, vector in zip(given[0], given[1], strict=True):
+                tokens[row] = int(vector[0])
+            for row, (s, p, end) in enumerate(zip(seq, pos, given[2], strict=True)):
+                assert end == p if row not in given[0] else end >= p
+                assert all((s, i) in places for i in range(p, end + 1))
         for t, p, s in zip(tokens, pos, seq):
             self.kv[tables[s][p // c.block_tokens], p % c.block_tokens] = t
             if c.states:
@@ -302,6 +311,103 @@ def test_prefix_is_reused():
     assert again.cached_tokens == 32
     assert model.fed == 2
     assert again.output == expected(again.prompt, 1)
+
+
+def with_images(parts, max_tokens=1):
+    """A request from tokens and from lists of tokens that stand for the vectors of an image, and
+    all of the tokens."""
+    prompt, real, images = [], [], []
+    for part in parts:
+        if isinstance(part, list):
+            vectors = np.array(part)[:, None].repeat(DIM, 1)
+            images.append(Image(len(prompt), vectors, repr(part).encode()))
+            prompt += [0] * len(part)
+            real += part
+        else:
+            prompt.append(part)
+            real.append(part)
+    return Request(prompt, max_tokens, images=images), real
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_images_stay_whole(seed):
+    """FakeModel checks that every token of an image is in one step with those after it."""
+    rng = random.Random(seed)
+    model = FakeModel(
+        blocks=rng.choice([17, 64]), max_tokens=rng.choice([12, 16, 64]), max_outputs=4
+    )
+    scheduler = Scheduler(model, rng.choice([1, 2, 3]))
+    known = [[rng.randrange(VOCAB) for _ in range(rng.choice([1, 5, 8]))] for _ in range(3)]
+    requests = []
+    for _ in range(15):
+        parts = []
+        for _ in range(rng.randint(1, 4)):
+            parts += range(rng.randint(0, 7))
+            if rng.random() < 0.6:
+                parts.append(rng.choice(known))
+        requests.append(with_images([*parts, 1], rng.randint(1, 12)))
+    for some in (requests[:8], requests[8:]):
+        run(scheduler, [r for r, _ in some])
+    for r, real in requests:
+        assert r.output == expected(real, r.max_tokens)
+    assert_no_leak(scheduler)
+
+
+def test_images_are_reused():
+    model = FakeModel()
+    scheduler = Scheduler(model)
+    image = [500, 501, 502, 503, 504, 505, 506]
+    first, real = with_images([1, 2, image, 3, 4, 5])
+    run(scheduler, [first])
+    assert first.output == expected(real, 1)
+    # With another question, this ends inside the image.
+    again, real = with_images([1, 2, image, 7, 8, 9])
+    run(scheduler, [again])
+    assert again.cached_tokens == 8 and again.output == expected(real, 1)
+    # Another image of this size, the same one further on, and only its tokens
+    for parts in ([1, 2, image[::-1], 3], [1, 2, 0, image, 3], [1, 2, *[0] * 7, 3]):
+        other, real = with_images(parts)
+        run(scheduler, [other])
+        assert other.cached_tokens == 0 and other.output == expected(real, 1)
+    assert_no_leak(scheduler)
+
+
+def test_images_do_not_wait_for_ever():
+    """Next to requests that generate, a step has less room for prompts than an image needs."""
+    scheduler = Scheduler(FakeModel(blocks=256, max_tokens=16, max_outputs=4))
+    others = [Request([i], 60) for i in range(3)]
+    for r in others:
+        scheduler.add(r)
+    scheduler.step()
+    request, real = with_images([1, list(range(100, 112)), 2])
+    scheduler.add(request)
+    for _ in range(8):
+        scheduler.step()
+    assert request.output == expected(real, 1)
+    assert not any(r.finish_reason for r in others)
+
+
+def test_bad_images():
+    scheduler = Scheduler(FakeModel(max_tokens=16, max_outputs=8))
+    with pytest.raises(ValueError, match="takes 9 tokens"):
+        scheduler.add(with_images([1, [5] * 9, 2])[0])
+    vectors = np.zeros((3, DIM))
+    for starts in ([2], [-1], [0, 1]):
+        images = [Image(start, vectors, b"") for start in starts]
+        with pytest.raises(ValueError, match="do not fit"):
+            scheduler.add(Request([1] * 4, images=images))
+
+
+def test_no_guesses_after_images():
+    class Never:
+        ahead = 0
+
+        def guess(self, *_):
+            raise AssertionError("it cannot see")
+
+    request, real = with_images([1, [5, 6, 7], 2], 6)
+    run(Scheduler(FakeModel(), guesser=Never()), [request])
+    assert request.output == expected(real, 6)
 
 
 def test_stop_token_ends_the_request():

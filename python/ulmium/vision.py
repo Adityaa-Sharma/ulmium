@@ -1,12 +1,16 @@
-"""Turns images into vectors that a language model reads in place of tokens.
+"""Takes images out of messages, and turns them into vectors that a language model reads in
+place of tokens.
 
 csrc/vision.metal has the kernels and says how things lie in memory.
 """
 
+import base64
 import hashlib
 import io
 import json
 import math
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 import numpy as np
@@ -14,11 +18,13 @@ import numpy as np
 from .diffusion import Checkpoint, turns
 from .engine import EngineError
 from .gpu import Gpu, Program
+from .scheduler import Image
 
 HERE = Path(__file__).parent
 FORMATS = ("JPEG", "PNG", "WEBP", "GIF")
 MOST_PIXELS = 64 << 20  # of an image that is still to be decoded
 MOST_BYTES = 32 << 20  # of its file
+KEPT = 32  # images whose vectors are remembered
 TOGETHER = 4  # layers per command buffer, so that text can go on between them
 
 
@@ -304,3 +310,127 @@ def unsupported(config):
         and not v.get("attention_bias")
     )
     return None if simple else "this vision tower has a shape that is not supported"
+
+
+def tower_bytes(path) -> int:
+    """About how much memory the images of a model take, or 0 if they cannot be used."""
+    config = json.loads((Path(path) / "config.json").read_text())
+    return 0 if unsupported(config) else Tower.bytes_needed(path)
+
+
+# ---------------------------------------------------------------- messages
+
+
+def take_images(messages, local=False):
+    """Replaces the images in the messages of a chat with parts that chat templates know.
+
+    Returns the messages and the images, as open_image reads them. local is whether the
+    messages may name files. Those of a server's clients may not.
+    """
+    images = []
+
+    def part_of(part):
+        kind = part.get("type") if isinstance(part, dict) else None
+        if kind in ("input_audio", "audio", "audio_url"):
+            raise ValueError("sound is not supported yet")
+        if kind in ("video", "video_url"):
+            raise ValueError("videos are not supported in messages")
+        if kind not in ("image", "image_url"):
+            return part
+        source = part.get(kind)
+        if kind == "image_url" and isinstance(source, dict):
+            source = source.get("url")
+        images.append(_source(source, local))
+        return {"type": "image"}
+
+    def message_of(message):
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, list):
+            return message
+        return message | {"content": [part_of(part) for part in content]}
+
+    return [message_of(m) for m in messages], images
+
+
+def _source(source, local):
+    if isinstance(source, str):
+        head, comma, data = source.partition(",")
+        if head[:11].lower() == "data:image/" and head.lower().endswith(";base64") and comma:
+            if len(data) > MOST_BYTES * 4 // 3 + 4:
+                raise ImageError(f"images can have at most {MOST_BYTES >> 20} MB")
+            try:
+                return base64.b64decode(data, validate=True)
+            except ValueError:
+                raise ImageError("the base64 data of an image is broken") from None
+        if head[:5].lower() == "data:" or "://" in source[:16] or not local:
+            raise ImageError(
+                "images must be sent in the message itself, as data:image/png;base64,... or "
+                "another format. Addresses are not fetched"
+            )
+    elif not local or source is None:
+        raise ImageError("an image needs a url with its data")
+    return source
+
+
+class Eyes:
+    """Encodes images for a language model. Its tower is loaded when the first one comes."""
+
+    def __init__(self, path, model):
+        self.path, self.model = Path(path), model
+        self.config = json.loads((self.path / "config.json").read_text())
+        self.reason = unsupported(self.config)
+        if not self.reason and not model.can_see:
+            self.reason = (
+                "there is not enough memory for images: lower the context (--max-context) or the "
+                "size of the KV cache (--kv-gb)"
+            )
+        self._tower = None
+        self._lock = threading.Lock()
+        self._known = OrderedDict()  # digest -> vectors, last used last
+
+    def _picture(self, source) -> Picture:
+        v = self.config["vision_config"]
+        return Picture(
+            open_image(source),
+            v["patch_size"],
+            v["pooling_kernel_size"],
+            v["default_output_length"],
+        )
+
+    def _encode(self, picture) -> np.ndarray:
+        with self._lock:
+            vectors = self._known.pop(picture.digest, None)
+            if vectors is None:
+                if self._tower is None:
+                    self._tower = Tower(self.path, self.model.config.tensor)
+                vectors = self.model.stored(self._tower.encode(picture))
+            self._known[picture.digest] = vectors
+            if len(self._known) > KEPT:
+                self._known.popitem(last=False)
+            return vectors
+
+    def read(self, text, messages, sources, **kwargs) -> tuple[list[int], list[Image]]:
+        """The tokens and images of a chat, from what take_images returned."""
+        if self.reason:
+            raise ValueError(self.reason)
+        limit = self.model.max_context
+        pictures, count = [], 0
+        for source in sources:
+            pictures.append(self._picture(source))
+            count += pictures[-1].tokens + 2
+            if count >= limit:
+                raise ValueError(
+                    f"the images have more than {limit - 1} tokens, which is the limit"
+                )
+        c = self.config
+        begin, one, end = (c[f"{name}_token_id"] for name in ("boi", "image", "eoi"))
+        tokens, starts = text.encode_seen(
+            messages,
+            [[begin, *[one] * p.tokens, end] for p in pictures],
+            text.tokenizer.id_to_token(one),
+            **kwargs,
+        )
+        if len(tokens) >= limit:  # before the work is done
+            raise ValueError(f"the prompt has {len(tokens)} tokens, the limit is {limit - 1}")
+        images = [Image(start + 1, self._encode(p), p.digest) for start, p in zip(starts, pictures)]
+        return tokens, images

@@ -1134,13 +1134,18 @@ def test_images(tmp_path, path, case, cuts):
         images = rows - start, model.stored(vectors[rows]), seen[pos]
         # Another sequence in the same step, which has no images
         n = min(5, 128 - len(pos))
+        # The first tokens of images see the most that others do not.
+        firsts = [a + i for a, _ in checkpoint.images for i in (0, 3) if start <= a < end]
+        read = [*firsts, end - 1]
         slot = model.submit(
             [*tokens[pos], *tokens[:n]], [*pos, *range(n)], [0] * len(pos) + [1] * n,
-            np.concatenate([table(model, 5, 2, 9, 0), table(model, 7)]), [len(pos) - 1], [0], [0],
+            np.concatenate([table(model, 5, 2, 9, 0), table(model, 7)]), [i - start for i in read],
+            [0] * len(read), [0] * len(read),
             given=(images[0], images[1], [*images[2], *range(n)]),
         )  # fmt: skip
-        model.wait(slot, 1)
-        close(model.logits(slot, 0), want[end - 1], None if near is None else near[end - 1])
+        model.wait(slot, len(read))
+        for row, i in enumerate(read):
+            close(model.logits(slot, row), want[i], None if near is None else near[i])
     # Text steps after that are what they always were.
     text = rng.integers(0, VOCAB, 40)
     slot = model.submit(text, range(40), [0] * 40, table(model, 3, 4), [39], [0], [0])

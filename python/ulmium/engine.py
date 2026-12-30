@@ -721,6 +721,10 @@ class Model:
                 and k.endswith(("_proj.scales", ".in_proj_qkv.scales", ".in_proj_z.scales"))
                 and ".switch_" not in k
             )
+        from .vision import tower_bytes  # which needs this module
+
+        # What images take, or 0 if this model cannot see any.
+        self.tower_bytes = tower_bytes(path)
         self._plan(weights, tables, block_bytes, max_seqs, kv_gb, layer_kinds.count(-1), reserved)
         source = (HERE / "kernels.metal").read_bytes()
         freq = np.concatenate(
@@ -765,11 +769,21 @@ class Model:
         # The KV cache starts small, and the scheduler lets it grow. It is usually this large
         # at most, and the largest only if so many tokens are in use at the same time.
         self.usual_blocks = self.most_blocks = c.blocks
+        left = room - tables * fits - state * states
+        # The part for images is loaded with the first one. Until then the KV cache leaves room
+        # for it, unless one full context needs that.
+        rest = (left - self.tower_bytes) // block_bytes
+        self.can_see = rest >= (
+            math.ceil(self.max_context / BLOCK_TOKENS) if kv is None else c.blocks
+        )
+        self.can_see = self.can_see and self.tower_bytes > 0
         if kv is None:
-            left = room - tables * fits - state * states
             context = math.ceil(self.max_context / BLOCK_TOKENS)
             most = min(left // 2 // block_bytes, context * max_seqs)
             self.most_blocks = max(c.blocks, most)
+            if self.can_see:
+                self.usual_blocks = min(self.usual_blocks, rest)
+                self.most_blocks = min(self.most_blocks, rest)
             c.blocks = min(c.blocks, FIRST_BLOCKS)
         if kv is None and self.max_context < min(asked, MIN_CONTEXT):
             raise EngineError(

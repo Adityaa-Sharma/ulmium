@@ -1,16 +1,34 @@
 """Checks the image tower against a plain NumPy version of it."""
 
+import base64
 import io
 import json
 import math
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 from PIL import Image
+from starlette.testclient import TestClient
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 
+from test_scheduler import DIM, FakeModel, expected
+from ulmium import vision
 from ulmium.gpu import Gpu, GpuError
-from ulmium.vision import ImageError, Picture, Tower, fit, open_image, unsupported
+from ulmium.scheduler import Scheduler
+from ulmium.server import create_app
+from ulmium.text import Text
+from ulmium.vision import (
+    Eyes,
+    ImageError,
+    Picture,
+    Tower,
+    fit,
+    open_image,
+    take_images,
+    unsupported,
+)
 
 mac = pytest.mark.skipif(sys.platform != "darwin", reason="needs Metal")
 EPS = 1e-6
@@ -256,3 +274,165 @@ def test_tower(tmp_path, heads, head, mlp, kind, tensor):
 def test_models_without_a_tower():
     assert "cannot see" in unsupported({"model_type": "llama"})
     assert "yet" in unsupported({"model_type": "gemma3", "vision_config": {"model_type": "siglip"}})
+
+
+# ---------------------------------------------------------------- chats
+
+TEMPLATE = """{% for m in messages %}{% if m.content is string %}{{ m.content }}{% else %}
+{% for part in m.content %}{% if part.type == 'image' %}<|image|>{% else %}{{ part.text }}{% endif %}
+{% endfor %}{% endif %} . {% endfor %}"""
+BEGIN, ONE, END = 901, 902, 903
+CONFIG = {
+    "model_type": "gemma4", "boi_token_id": BEGIN, "image_token_id": ONE, "eoi_token_id": END,
+    "vision_config": {
+        "model_type": "gemma4_vision", "hidden_size": 64, "num_attention_heads": 1,
+        "patch_size": 16, "pooling_kernel_size": 3, "default_output_length": 6,
+    },
+}  # fmt: skip
+
+
+def url_of(image, kind="PNG"):
+    return f"data:image/{kind.lower()};base64," + base64.b64encode(png(image, kind)).decode()
+
+
+def image_part(url):
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+@pytest.fixture
+def eyes(tmp_path, monkeypatch):
+    """With a tower whose vectors have the mean color of a patch, and that counts its work."""
+    vocab = {f"w{i}": i for i in range(900)} | {".": 900}
+    tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="."))
+    tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tokenizer.decoder = decoders.Fuse()
+    tokenizer.add_special_tokens(["<|image>", "<|image|>", "<image|>"])
+    tokenizer.save(str(tmp_path / "tokenizer.json"))
+    (tmp_path / "chat_template.jinja").write_text(TEMPLATE.replace("\n", ""))
+    (tmp_path / "config.json").write_text(json.dumps(CONFIG))
+    worked = []
+
+    class FakeTower:
+        def __init__(self, path, tensor):
+            pass
+
+        def encode(self, picture):
+            worked.append(picture.tokens)
+            color = int(picture.pixels.mean())
+            return np.arange(picture.tokens)[:, None].repeat(DIM, 1) + color
+
+    monkeypatch.setattr(vision, "Tower", FakeTower)
+    model = SimpleNamespace(
+        max_context=64, can_see=True, stored=lambda v: v, config=SimpleNamespace(tensor=True)
+    )
+    result = Eyes(tmp_path, model)
+    result.worked, result.text = worked, Text(tmp_path)
+    return result
+
+
+def gray(level, width=300, height=200):
+    return Image.new("RGB", (width, height), (level,) * 3)
+
+
+def test_chats_with_images(eyes):
+    a, b = gray(10, 300, 200), gray(20, 480, 48)
+    messages = [
+        {"role": "system", "content": "w1"},
+        {"role": "user", "content": [{"type": "text", "text": "w2"}, image_part(url_of(a))]},
+        {"role": "user", "content": [image_part(url_of(b)), {"type": "text", "text": "w3"}]},
+    ]
+    asked, sources = take_images(messages)
+    assert messages[1]["content"][1]["type"] == "image_url"  # not changed
+    tokens, images = eyes.read(eyes.text, asked, sources)
+    first, second = [BEGIN, *[ONE] * 6, END], [BEGIN, *[ONE] * 6, END]
+    assert tokens == [1, 900, 2, *first, 900, *second, 3, 900]
+    assert [i.start for i in images] == [4, 13]
+    assert [i.vectors[0, 0] for i in images] == [10, 20]
+    # Images that it has seen need no work.
+    eyes.read(eyes.text, asked, [*sources[1:], png(a, "PNG")])
+    assert len(eyes.worked) == 2
+
+
+def test_typed_marks_are_no_images(eyes):
+    parts = [{"type": "text", "text": "w5 <|image|> w6"}, {"type": "image", "image": gray(9)}]
+    asked, sources = take_images([{"role": "user", "content": parts}], local=True)
+    tokens, images = eyes.read(eyes.text, asked, sources)
+    assert len(images) == 1 and tokens[images[0].start - 1] == BEGIN
+    assert tokens[:4] == [5, ONE, 6, BEGIN]
+
+
+def test_images_that_a_template_leaves_out(eyes):
+    eyes.text.template = eyes.text.template.environment.from_string("{{ messages[0].content }}")
+    asked, sources = take_images([{"role": "user", "content": [image_part(url_of(gray(1)))]}])
+    with pytest.raises(ValueError, match="shows 0 of the 1 images"):
+        eyes.read(eyes.text, asked, sources)
+
+
+def test_many_images(eyes):
+    with pytest.raises(ValueError, match="limit"):
+        eyes.read(eyes.text, [], [png(gray(i)) for i in range(20)])
+    assert not eyes.worked
+
+
+def test_little_memory_for_images(eyes, tmp_path):
+    eyes.model.can_see = False
+    with pytest.raises(ValueError, match="--max-context"):
+        Eyes(tmp_path, eyes.model).read(eyes.text, [], [png(gray(1))])
+
+
+def test_sources(tmp_path):
+    def take(part, local=False):
+        return take_images([{"role": "user", "content": [part]}], local)[1][0]
+
+    raw, path = png(gray(3)), tmp_path / "a.png"
+    path.write_bytes(raw)
+    assert take(image_part(url_of(gray(3)))) == raw
+    assert take({"type": "image_url", "image_url": url_of(gray(3))}) == raw
+    for source in (path, str(path), raw, gray(3)):
+        assert take({"type": "image", "image": source}, True) is source
+        with pytest.raises(ImageError):
+            take({"type": "image", "image": source})
+    # Neither the server nor Python fetches anything.
+    for url in (
+        "http://a/b.png",
+        "https://a/b.png",
+        "file:///etc/hosts",
+        "data:text/plain,hi",
+        None,
+    ):
+        for local in (True, False):
+            with pytest.raises(ImageError):
+                take(image_part(url), local)
+    with pytest.raises(ImageError, match="broken"):
+        take(image_part("data:image/png;base64,!!!!"))
+    for kind, reason in [("input_audio", "sound"), ("video_url", "videos")]:
+        with pytest.raises(ValueError, match=reason):
+            take({"type": kind})
+
+
+def test_server(eyes):
+    scheduler = Scheduler(FakeModel())
+    app = create_app(scheduler, eyes.text, "fake", eyes)
+    client = TestClient(app)
+
+    def ask(*parts, question="w7"):
+        content = [*parts, {"type": "text", "text": question}]
+        body = {"messages": [{"role": "user", "content": content}], "max_tokens": 3}
+        return client.post("/v1/chat/completions", json=body)
+
+    r = ask(image_part(url_of(gray(50)))).json()
+    real = [BEGIN, *range(50, 56), END, 7, 900]
+    assert r["choices"][0]["message"]["content"] == eyes.text.decode(expected(real, 3))
+    assert r["usage"]["prompt_tokens"] == len(real)
+    again = ask(image_part(url_of(gray(50))), question="w8").json()
+    assert again["usage"]["prompt_tokens_details"]["cached_tokens"] == 8
+    for url in ("https://example.com/a.png", "/etc/hosts", url_of(gray(1), "BMP"), None, 5):
+        r = ask(image_part(url))
+        assert r.status_code == 400 and r.json()["error"]["message"]
+    app.state.worker.stop()
+
+    blind = create_app(Scheduler(FakeModel()), eyes.text, "fake")
+    body = {"messages": [{"role": "user", "content": [image_part(url_of(gray(1)))]}]}
+    r = TestClient(blind).post("/v1/chat/completions", json=body)
+    assert r.status_code == 400 and "cannot see" in r.json()["error"]["message"]
+    blind.state.worker.stop()
