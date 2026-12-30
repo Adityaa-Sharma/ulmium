@@ -84,6 +84,111 @@ class Upscaler(Maps):
         return x
 
 
+class FrameEncoder(Maps):
+    """Makes the latents of the first frame of a video.
+
+    The encoder of videos repeats the first frame for those that it wants to see before it, so
+    alone it only sees frames that are the same.
+    """
+
+    # By how much each second block divides the frames, and the height and width.
+    SHRINKS = (1, 2), (2, 1), (2, 2), (2, 2)
+    # After the last of these, values reach 200000, which is too much for 16 bits. All that follows
+    # looks at them through a norm, so they can be smaller.
+    SMALLER = 1 / 64
+
+    def __init__(self, kernels: Kernels, checkpoint: Checkpoint):
+        super().__init__(kernels, kernels.exact)  # every step sees what this makes
+        k, c = kernels, checkpoint
+        root = _prefix(c, "conv_in.conv.weight")
+        self.mean, self.deviation = (
+            c.read(f"{root}per_channel_statistics._{x}_of_means") for x in ("mean", "std")
+        )
+
+        def convolution(name, times=1.0):
+            return Convolution(k, c, f"{root}{name}.conv", still=True, times=times)
+
+        self.first = convolution("conv_in")
+        self.stages = []
+        for i, shrinks in enumerate((*self.SHRINKS, None)):
+            times = self.SMALLER if i == len(self.SHRINKS) else 1.0
+            at, blocks = f"down_blocks.{2 * i}.res_blocks.", []
+            while f"{root}{at}{len(blocks)}.conv1.conv.weight" in c:
+                name = f"{at}{len(blocks)}."
+                blocks.append([convolution(name + "conv1"), convolution(name + "conv2", times)])
+            times = self.SMALLER if i == len(self.SHRINKS) - 1 else 1.0
+            down = convolution(f"down_blocks.{2 * i + 1}.conv", times) if shrinks else None
+            self.stages.append((blocks, down, shrinks))
+        self.last = convolution("conv_out")
+
+    def _map(self, memory, channels):
+        return memory.array(np.float16, self.height, self.room, channels)
+
+    @staticmethod
+    def _fold(x, by):
+        """Moves pixels that are next to each other into channels."""
+        height, width, channels = x.shape
+        x = x.reshape(height // by, by, width // by, by, channels).transpose(0, 2, 4, 1, 3)
+        return x.reshape(height // by, width // by, channels, by * by)
+
+    def __call__(self, pixels: np.ndarray) -> np.ndarray:
+        """Makes [height / 32][width / 32][channels] of [height][width][3] from -1 to 1."""
+        height, width, _ = pixels.shape
+        x = pixels.reshape(height // 4, 4, width // 4, 4, 3).transpose(0, 2, 4, 3, 1)
+        x = x.reshape(height // 4, width // 4, 48)
+        self.resize(1, *x.shape[:2])
+        most = codes = 0
+        for blocks, _, shrinks in self.stages:
+            channels = blocks[0][0].inputs
+            count, inner, _ = self.count()
+            most, codes = max(most, count * channels), max(codes, inner * channels)
+            if shrinks:
+                self.resize(1, self.height // shrinks[1], self.width // shrinks[1])
+        self.resize(1, *x.shape[:2])
+        outputs = max(self.first.inputs, self.first.outputs)
+        self.allocate(most, max(most, self.count()[0] * outputs), codes, 64, 1)
+        p = self.p = Program()
+        first = self._map(self.b, self.first.inputs)
+        first[:] = 0
+        first[:, : self.width, :48] = x
+        self._activate(self.first.inputs, self.b)
+        self._convolve(self.first, self.a, SUMMED=0)
+        self.seconds = 0
+        for i, (blocks, down, shrinks) in enumerate(self.stages):
+            for conv1, conv2 in blocks:
+                self._activate_pixels(conv1.inputs, self.a)
+                self._convolve(conv1, self.b, SUMMED=0)
+                self._activate_pixels(conv2.inputs, self.b)
+                self._convolve(conv2, self.a, adds=True, SUMMED=0)
+                p.split()
+            if not down:
+                break
+            self._activate(down.inputs, self.a)
+            self._convolve(down, self.b, SUMMED=0)
+            self.seconds += sum(self.k.gpu.run(p))
+            p = self.p = Program()
+            frames, by = shrinks
+            made = self._map(self.b, down.outputs)[:, : self.width, : down.real_outputs]
+            before = self._map(self.a, down.inputs)[:, : self.width]
+            # Both frames of a pair are the same, and what was there before is averaged.
+            made, before = (
+                self._fold(m.astype(np.float32), by).repeat(frames, -2) for m in (made, before)
+            )
+            made = made.reshape(*made.shape[:2], -1)
+            before = before.reshape(*made.shape, -1).mean(-1)
+            if i == len(self.SHRINKS) - 1:
+                before *= self.SMALLER
+            self.resize(1, *made.shape[:2])
+            self._map(self.a, made.shape[2])[:, : self.width] = made + before
+        self._activate_pixels(self.last.inputs, self.a)
+        self._convolve(self.last, self.b, SUMMED=0)
+        self.seconds += sum(self.k.gpu.run(p))
+        made = self._map(self.b, self.last.outputs)[:, : self.width, : len(self.mean)]
+        made = (made.astype(np.float32) - self.mean) / self.deviation
+        self.free()
+        return made
+
+
 class VideoDecoder(Maps):
     """Makes the frames, with 32 times the height and width."""
 

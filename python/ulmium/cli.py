@@ -128,7 +128,7 @@ def video(args):
     model = VideoModel(args.model, args.text_encoder, args.int8, args.lora)
     width, height = size(args)
     frames, samples = model.generate(
-        args.prompt, height, width, args.frames, args.frame_rate, args.seed
+        args.prompt, height, width, args.frames, args.frame_rate, args.seed, image=args.image
     )
     write_mp4(args.output, frames, args.frame_rate, samples)
     print(f"{args.output}: {model.seconds['total']:.1f} s")
@@ -230,9 +230,10 @@ def main():
     )
     p.add_argument("--steps", type=int, help="default: what the model was made for")
 
-    p = maker("video", video, "make a video with sound from text", "LTX-2.3", "video.mp4",
+    p = maker("video", video, "make a video with sound from text, or from an image too", "LTX-2.3", "video.mp4",
               "768x512", 64)  # fmt: skip
     p.add_argument("--frames", type=int, default=97, help="8 times any number, plus 1")
+    p.add_argument("--image", metavar="FILE", help="an image to start the video from")
     p.add_argument("--frame-rate", type=float, default=24.0)
     p.add_argument(
         "--text-encoder",

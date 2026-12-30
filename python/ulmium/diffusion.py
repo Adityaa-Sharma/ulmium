@@ -18,7 +18,7 @@ STRIP = 5  # at most this many times 64 outputs before the next tokens
 CONSTANTS = (
     "IN OUT GOAL STRIDE TOKENS TO_GROUPS TO_FIRST SPLIT NORM ADDS WIDTH PAIRED NORMED CAUSAL SHARE "
     "TAPS UP LOUD WHOLE STILL GATED REPEAT WIDER LONGER SUMMED DILATION "
-    "CHANGED HALVED"
+    "CHANGED HALVED OTHERS"
 ).split()
 # These are 1 if nobody sets them, and the others 0.
 ONE = "SPLIT", "SHARE", "UP", "WIDER", "LONGER", "SUMMED", "STRIDE", "DILATION"
@@ -288,11 +288,15 @@ class Kernels:
 
     def prepare(
         self, p, lib, width, tokens, stream, scale, shift, codes, norm=0, eps=0.0, made=None,
-        gate=None, first=0, wait=True,
+        gate=None, first=0, wait=True, others=0,
     ):  # fmt: skip
-        """codes = norm(stream) * scale + shift. Before that, stream += norm(made) * gate."""
+        """codes = norm(stream) * scale + shift. Before that, stream += norm(made) * gate.
+
+        The first tokens, as many as `others`, use the second row of scale and shift.
+        """
         sgs = -(-width // 512)
-        pipeline = self._pipeline(lib, "prepare", IN=width, NORM=norm, ADDS=int(made is not None))
+        pipeline = self._pipeline(lib, "prepare", IN=width, NORM=norm,
+                                  ADDS=int(made is not None), OTHERS=int(others > 0))  # fmt: skip
         code, step = codes
         memory = [
             stream[first * width * 4 :],
@@ -304,7 +308,7 @@ class Kernels:
             gate if gate else self.zeros,
         ]
         bits = int(np.array(eps, np.float32).view(np.int32))
-        p.add(pipeline, memory, [bits], (tokens,), 32 * sgs, (max(16, sgs * 4),), wait)
+        p.add(pipeline, memory, [bits, others], (tokens,), 32 * sgs, (max(16, sgs * 4),), wait)
 
     @staticmethod
     def _tiles(tokens, outputs):
@@ -324,15 +328,18 @@ class Kernels:
         ]
 
     def product(self, p, lib, linear, tokens, codes, to, goal, gate=None, more=None, first=0,
-                wait=True, **k):  # fmt: skip
+                wait=True, others=0, **k):  # fmt: skip
         """Multiplies codes by a matrix.
 
         For HEADS, `to` gets heads of STRIDE elements with room for TOKENS tokens. For STREAM,
-        the result times gate plus more is added to `to`. For the others gate is a bias.
+        the result times gate plus more is added to `to`, and the first tokens, as many as
+        `others`, use the second row of these. For the other goals gate is a bias.
         """
         width, outputs = linear.inputs, linear.outputs
-        pipeline = self._pipeline(lib, "product", IN=width, OUT=outputs, GOAL=goal, **k)
+        pipeline = self._pipeline(lib, "product", IN=width, OUT=outputs, GOAL=goal,
+                                  OTHERS=int(others > 0), **k)  # fmt: skip
         constants, groups, threads = self._tiles(tokens, outputs)
+        constants.append(others)
         offset = first * (k["STRIDE"] * 2 if goal == HEADS else outputs * 4)
         gate = gate or (self.ones if goal == STREAM else self.zeros)
         memory = [*self._inputs(lib, codes, width, first), linear.weights, linear.table]

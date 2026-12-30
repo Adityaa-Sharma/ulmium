@@ -7,12 +7,20 @@ from .gpu import Program
 
 
 class Convolution:
-    def __init__(self, k: Kernels, checkpoint: Checkpoint, name, inputs_last=None):
-        """The shape tells where the inputs are, but not if there are 3 and the kernel is 3 x 3."""
+    def __init__(self, k: Kernels, checkpoint: Checkpoint, name, inputs_last=None, still=False,
+                 times=1.0):  # fmt: skip
+        """The shape tells where the inputs are, but not if there are 3 and the kernel is 3 x 3.
+
+        still is for the kernel of a video that only ever sees frames that are the same. What it
+        makes is multiplied by times.
+        """
         shape, kind = checkpoint.shape(name + ".weight"), checkpoint.kind(name + ".weight")
         if inputs_last is None:
             inputs_last = shape[1] == shape[2]
-        if not inputs_last:
+        if still:
+            w = checkpoint.read(name + ".weight").sum(1) * np.float32(times)
+            shape, kind, source = w.shape, "F32", k.floats(w)
+        elif not inputs_last:
             # The inputs come second, and the kernels want them last.
             w = checkpoint.read(name + ".weight").transpose(0, 2, 3, 1)
             shape, kind, source = w.shape, "F32", k.floats(w)
@@ -36,7 +44,7 @@ class Convolution:
         k.gpu.run(p)
         source.free()
         bias = np.zeros(self.outputs, np.float32)
-        bias[: self.real_outputs] = checkpoint.read(name + ".bias")
+        bias[: self.real_outputs] = checkpoint.read(name + ".bias") * times
         self.bias = k.floats(bias)
 
 
