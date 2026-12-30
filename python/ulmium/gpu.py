@@ -27,6 +27,7 @@ def _library():
         ("error", s, []),
         ("create", p, []),
         ("destroy", None, [p]),
+        ("name", s, [p]),
         ("has_accelerators", i, [p]),
         ("library", i, [p, s, i]),
         ("pipeline", i, [p, i, s, p, i]),
@@ -70,6 +71,7 @@ class Gpu:
         if not self._handle:
             raise GpuError(self._error())
         self.has_accelerators = bool(self._lib.ulm_gpu_has_accelerators(self._handle))
+        self.name = self._lib.ulm_gpu_name(self._handle).decode()
         self._pipelines = {}
 
     def _error(self):

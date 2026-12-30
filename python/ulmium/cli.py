@@ -17,7 +17,7 @@ def serve(args, llm):
 
     from .server import create_app
 
-    app = create_app(llm.scheduler, llm.text, args.name or args.model, llm.eyes)
+    app = create_app(llm.scheduler, llm.text, args.name or args.model, llm.senses)
     print(f"serving {args.model} on {llm.model.device}: http://{args.host}:{args.port}/v1")
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     app.state.worker.stop()
@@ -140,7 +140,11 @@ def main():
     def command(name, run, help):
         p = commands.add_parser(name, help=help)
         p.set_defaults(run=run)
-        p.add_argument("model", help="checkpoint folder or Hugging Face id")
+        p.add_argument(
+            "model",
+            help="checkpoint folder, GGUF file or Hugging Face id. With GGUF, a file can be picked "
+            "after a colon, as in unsloth/Qwen3-14B-GGUF:Q4_0",
+        )
         p.add_argument("--max-context", type=int, default=8192, help="tokens per request")
         p.add_argument("--max-seqs", type=int, default=32, help="requests generating at once")
         p.add_argument(
@@ -174,6 +178,12 @@ def main():
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--name", help="model name to report")
+    p.add_argument(
+        "--rerank",
+        action="store_true",
+        default=None,
+        help="the model is a Qwen3-Reranker, if its files and name do not say so",
+    )
 
     p = command("generate", generate, "answer one prompt")
     p.add_argument("prompt")
@@ -242,6 +252,7 @@ def main():
             int8=args.int8,
             draft=args.draft,
             guesses=args.guesses,
+            rerank=getattr(args, "rerank", None),
         )
     except EngineError as error:
         sys.exit(f"error: {error}")
