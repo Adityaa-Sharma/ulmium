@@ -102,6 +102,43 @@ llm = LLM("mlx-community/Qwen3-0.6B-4bit")
 print(llm.generate(["The capital of France is"], max_tokens=16))
 ```
 
+### Questions about images and sound
+
+Gemma 4 12B and 26B-A4B can see, and the 12B can also hear. In the server, images are part of a
+message, as in the OpenAI API:
+
+```sh
+echo '{"messages": [{"role": "user", "content": [
+  {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,'"$(base64 -i photo.jpg)"'"}},
+  {"type": "text", "text": "What is in this picture?"}
+]}]}' | curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/json" -d @-
+```
+
+In Python, an image can also be a path, bytes or a PIL image:
+
+```python
+llm = LLM("mlx-community/gemma-4-26b-a4b-it-4bit")
+print(llm.chat([{"role": "user", "content": [
+    {"type": "image", "image": "photo.jpg"},
+    {"type": "text", "text": "What is in this picture?"},
+]}], max_tokens=200))
+```
+
+Sound works the same way, with `{"type": "input_audio", "input_audio": {"data": "...", "format":
+"wav"}}` in the server and `{"type": "audio", "audio": "voice.wav"}` in Python.
+
+- JPEG, PNG, WebP and GIF work, up to 32 MB and 64 megapixels. Of animations, the model sees the
+  first picture.
+- The server does not fetch addresses or open files that a request names.
+- Sound must be a WAV file of up to 30 seconds. Its channels are mixed into one.
+- Google recommends to put images before the text, and sound after it. Its [model
+  card](https://ai.google.dev/gemma/docs/core/model_card_4) also has a prompt for transcripts.
+- An image takes up to 280 tokens, and a second of sound takes 25. Another question about the same
+  image does not read it again.
+- What the 26B needs for images takes 1.3 GB, and is loaded with the first one. If there is no room
+  for it, a smaller `--max-context` helps. The 12B needs only 0.2 GB.
+- Requests with images or sound do not use `--draft`.
+
 ### Faster single answers
 
 A large model can answer one person faster with the help of a small one:
@@ -263,7 +300,8 @@ turns in memory, as they don't fit in 32 GB together.
 
 ## Models
 
-Ulmium loads 4-bit and 8-bit MLX checkpoints of these families of language models.
+Ulmium loads 4-bit and 8-bit MLX checkpoints of these families of language models, and
+[GGUF files](#gguf-files) of most of them.
 
 | Family | Run on our Mac |
 |---|---|
@@ -272,7 +310,7 @@ Ulmium loads 4-bit and 8-bit MLX checkpoints of these families of language model
 | Qwen3.5, 3.6 and 3.8 | Qwen3.8-27B, Qwen3.6-35B-A3B |
 | Qwen4 mixture of experts | Qwen4-35B-A3B |
 | Gemma 3 | 12B |
-| Gemma 4 | 26B-A4B |
+| Gemma 4 | 12B, 26B-A4B |
 | gpt-oss, with experts in MXFP4 | gpt-oss-20b |
 | Qwen2 and 2.5 | Qwen2.5-0.5B, Qwen2.5-Coder-7B |
 | Mistral | Mistral-7B-Instruct-v0.3 |
@@ -299,6 +337,30 @@ And these models for images and videos:
 | LTX-2.3, distilled | `dgrauet/ltx-2.3-mlx-q8` | videos with sound |
 
 Read the licenses of the models before you use them: that of LTX-2.3 has conditions for companies.
+
+### GGUF files
+
+Give the path of a file, or a repository on Hugging Face with the file you want after a colon:
+
+```sh
+ulmium serve unsloth/Qwen3-14B-GGUF:Q4_0
+ulmium generate ~/models/Qwen3-14B-Q4_K_M.gguf "Why is the sky blue?"
+```
+
+Without the colon, Ulmium takes Q4_K_M, or else Q4_0. The settings, the tokenizer and the chat
+template come from the file. If a model is split into several files, give any of them.
+
+- **Models:** Llama, Mistral 7B, Qwen2 and 2.5, Qwen3, Qwen3.5 to 3.8, Gemma 3 and Gemma 4, with
+  their mixtures of experts. gpt-oss, Qwen4 and Mistral Small 3 work only as MLX checkpoints, and
+  so do questions about images and sound.
+- **Weights:** Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0, F16, BF16 and F32, in any mix.
+  Files with 2-bit or 3-bit weights, or with the IQ types, are refused.
+- **Memory:** weights are converted while they load. In Q4_0 files they take 4.5 bits each with
+  their scales, and in Q8_0 files 8.5. Q4_1 and Q4_K take 5 bits. Q5_1 and Q5_K take 9, and
+  Q5_0 8.5. Q6_K and the types without quantization are rounded to 8 bits, and take 8.5.
+- **Speed:** Q4_0 is the fastest. Qwen3-14B in Q4_0 reads a prompt of 1024 tokens 1.9 times as
+  fast as in llama.cpp, and generates about as fast (17.4 and 17.2 tokens per second). The 4-bit
+  MLX checkpoint is a bit faster still: 6% for prompts, 5% for one answer, and 17% for 8 at once.
 
 ## How it works
 
@@ -329,8 +391,9 @@ Read the licenses of the models before you use them: that of LTX-2.3 has conditi
 
 Ulmium is young and changes quickly. These are missing:
 
-- GGUF files. For those, use llama.cpp.
-- Prompts with images or sound
+- GGUF files with 2-bit or 3-bit weights, or of gpt-oss, Qwen4 and Mistral Small 3
+- Prompts with images for models other than Gemma 4 12B and 26B-A4B, prompts with sound for
+  models other than the 12B, and either of them with GGUF files
 - Changing images, starting videos from an image, and LoRAs
 - Images and videos through the server
 - The smallest Gemma 4 models (E2B and E4B)
@@ -348,8 +411,8 @@ ulmium bench mlx-community/Qwen3-0.6B-4bit      # speed at batch 1, 8 and 16
 ```
 
 `csrc/` holds the kernels and the Objective-C++ core. `python/ulmium/` holds the scheduler, the
-block pool, the tokenizer and the server. Run the install again after changing anything in
-`csrc/`. The Metal tests compare logits with a plain NumPy version of the model.
+block pool, the tokenizer, the server and the parts that read images. Run the install again after
+changing anything in `csrc/`. The Metal tests compare logits with a plain NumPy version of the model.
 `python docs/charts.py` draws the charts again, and `python docs/recording.py` records the
 terminal.
 

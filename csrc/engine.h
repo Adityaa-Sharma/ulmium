@@ -65,7 +65,7 @@ typedef struct {
   int32_t experts;       // experts per layer, or 0
   int32_t chosen;        // experts that each token goes through
   int32_t expert_hidden; // hidden is the size of the plain MLP, or 0 if there are only experts
-  int32_t router_bits;   // weight bits of the matrix that picks the experts
+  int32_t other_bits;    // weight bits of the matrices that do not have `bits`, or the same
   int32_t gemma;         // which generation of Gemma this is, 3 or 4, or 0 for other models
   int32_t gpt_oss;       // biases everywhere, attention sinks, and experts in MXFP4
   int32_t gated;         // queries come with a gate for what attention makes of them
@@ -116,6 +116,15 @@ int ulm_add_file(ulm_engine* e, const char* path, uint64_t data_start);
 // Names a tensor of size bytes at an offset from data_start. Those of the guesser start with
 // "guesser.". Its matrices are not quantized yet, but bfloat. Tables for lookups stay in the file.
 int ulm_set_tensor(ulm_engine* e, const char* name, int file, uint64_t offset, uint64_t size);
+// Names a tensor whose size bytes are at data, which are copied.
+int ulm_set_data(ulm_engine* e, const char* name, const void* data, uint64_t size);
+// Makes the matrix name of [rows][in] with bits per weight from one in a GGUF file, which is at
+// offset from data_start. type is its ggml_type. Row i was from_row[i] in the file, and the 32
+// columns from i * 32 on were those from from_columns[i] * 32 on. Null is for the same order.
+// symmetric is for types whose code in the middle is always 0. The matrix gets no biases then.
+int ulm_set_ggml(ulm_engine* e, const char* name, int file, uint64_t offset, int type, int in,
+                 int rows, const int32_t* from_row, const int32_t* from_columns, int bits,
+                 int symmetric);
 // Loads the tensors, checks that every weight is present and compiles the pipelines.
 int ulm_finalize(ulm_engine* e);
 
@@ -130,12 +139,17 @@ int ulm_grow(ulm_engine* e, int blocks);
 // With linear attention, a sequence's tokens must follow each other, and there is one of
 // states for every sequence. A step can use a state for one purpose only, but copy from the
 // same one several times.
+// given has vectors [n_given][dim] in the model's type, which take the place of the embeddings
+// of the tokens in given_rows. ends has the last position that every token sees in layers with a
+// window, or is null if that is its own. A token that sees others after it must be in one step
+// with them, and may not see further than they do.
 // Returns a slot for ulm_wait, or -1.
 #define ULM_SLOTS 3
 int ulm_submit(ulm_engine* e, int n, const int32_t* tokens, const int32_t* pos, const int32_t* seq,
               int n_seqs, const int32_t* tables, int n_out, const int32_t* out_rows,
               const ulm_sample* samples, int n_hidden, const int32_t* hidden_rows,
-              const ulm_state* states);
+              const ulm_state* states, int n_given, const int32_t* given_rows,
+              const uint16_t* given, const int32_t* ends);
 // Waits for a step and copies its sampled tokens. gpu_seconds may be null.
 int ulm_wait(ulm_engine* e, int slot, int32_t* out, double* gpu_seconds);
 // Raw logits of a finished step, [n_out][vocab] in the model's type, before the softcap.

@@ -22,6 +22,7 @@ VOCAB, DIM, HIDDEN, LAYERS, HEAD_DIM = 256, 128, 320, 2, 64
 GEMMA3_SCALAR = 168  # its attention scores are divided by the root of this
 SOFTCAP = 100.0  # of Gemma's logits, which come to 100 without it
 CELL = 128  # elements of a head in linear attention
+NEAR = 0.01  # how far a product may be from the reference
 
 
 def bfloat(a):
@@ -33,9 +34,9 @@ def from_bfloat(a):
     return (a.astype(np.uint32) << 16).view(np.float32)
 
 
-def to_int8(x):
-    """Rounds every group of 64 values to 127 steps either side of zero."""
-    groups = x.reshape(len(x), -1, 64)
+def to_int8(x, group):
+    """Rounds every group of values to 127 steps either side of zero."""
+    groups = x.reshape(len(x), -1, group)
     step = np.abs(groups).max(-1, keepdims=True) / 127
     return (np.rint(groups / np.where(step > 0, step, 1)) * step).reshape(x.shape)
 
@@ -52,7 +53,9 @@ class Checkpoint:
     """Writes a random checkpoint and keeps the dequantized weights."""
 
     stretch = 1.0  # how much longer YaRN makes queries and keys
+    unrounded = frozenset()  # matrices whose input always keeps 16 bits
     swap = False  # whether experts that are a close call go the other way
+    images = ()  # the first token and the vectors of every image
 
     def swapped(self, tokens, what="forward"):
         """What comes out if every close call between experts goes the other way, or None if that
@@ -204,6 +207,7 @@ class Checkpoint:
         del text["rope_theta"]
         text |= {
             "model_type": "gemma4_text",
+            "use_bidirectional_attention": "vision",
             "final_logit_softcapping": SOFTCAP,
             "rope_parameters": {
                 "sliding_attention": {"rope_type": "default", "rope_theta": 1e4},
@@ -290,10 +294,12 @@ class Checkpoint:
 
         def linear(x, name, rows=slice(None), expert=...):
             if rounded is not None:
-                x = np.where(np.asarray(rounded)[rows, None], to_int8(x), x)
+                x = np.where(np.asarray(rounded)[rows, None], to_int8(x, self.group), x)
             return x @ w[name][expert].T
 
         h = w["model.embed_tokens"][tokens] * (np.sqrt(DIM) if self.gemma else 1)
+        for start, vectors in self.images:
+            h[start : start + len(vectors)] = vectors
         self.trace = [h]  # what went into every layer, and what came out of the last
         self.settled = [np.ones(len(h), bool)]  # tokens whose experts so far were no close call
         for i in range(len(self.attention)):
@@ -347,7 +353,12 @@ class Checkpoint:
         scale = {0: head_dim, 3: GEMMA3_SCALAR, 4: 1}[self.gemma] ** -0.5 * self.stretch**2
         score = np.einsum("ihd,jhd->hij", q, k) * scale
         behind = np.arange(n)[:, None] - np.arange(n)
-        hidden = (behind < 0) | (behind >= (window or n)) | self.unseen(x, layer, linear)
+        ahead = behind < 0
+        # The tokens of an image see all of it, but only in layers with a window. transformers
+        # says so in create_masks_for_vision_model, while mlx-vlm lets them in all layers.
+        for start, vectors in self.images if window else ():
+            ahead[(part := slice(start, start + len(vectors))), part] = False
+        hidden = ahead | (behind >= (window or n)) | self.unseen(x, layer, linear)
         score[:, hidden] = -np.inf
         # In gpt-oss, a head's sink has a share of the softmax too, but no value.
         sink = w[p + "sinks"][:, None, None] if p + "sinks" in w else np.full((1, 1, 1), -np.inf)
@@ -842,7 +853,7 @@ class Qwen4(Hybrid):
 
         def linear(x, name, rows=slice(None), expert=...):
             if rounded is not None:
-                x = np.where(np.asarray(rounded)[rows, None], to_int8(x), x)
+                x = np.where(np.asarray(rounded)[rows, None], to_int8(x, self.group), x)
             return x @ w[name][expert].T
 
         h = np.repeat(w["model.embed_tokens"][tokens][:, None], self.STREAMS, 1)
@@ -892,6 +903,14 @@ def two_kinds(attention, gemma=0, heads=4, sharpness=1.0, kind="BF16", mlp=(HIDD
     return (4, True, kind, True, 64, heads, 2, sharpness, VOCAB, *mlp, attention, gemma)
 
 
+def rename(path, checkpoint, kind):
+    """Gives a model another type."""
+    text = checkpoint.cfg["text_config"] | {"model_type": kind + "_text"}
+    checkpoint.cfg |= {"model_type": kind, "text_config": text}
+    (path / "config.json").write_text(json.dumps(checkpoint.cfg))
+    return checkpoint
+
+
 # Windows shorter than a KV block of 32, of one more, and longer than every prompt, next to
 # layers without one. Then Gemma 4, whose heads of 256 and 512 elements take several
 # simdgroups. Its scores are not scaled down, so its queries are smaller here. Most are in
@@ -914,6 +933,9 @@ CASES |= {
     ),
     "gemma-128-experts": two_kinds(
         [(1, 512, 0, True), (2, 256, 40, False)], 4, 4, 0.1, "F16", (64, 128, 8)
+    ),
+    "gemma-unified": lambda path: rename(
+        path, Checkpoint(path, *CASES["gemma-window-20"]), "gemma4_unified"
     ),
     "gpt-oss": GptOss,
     "gpt-oss-f16": lambda path: GptOss(path, 4, "F16", heads=4, window=20, sink=4.0),
@@ -969,7 +991,9 @@ def loaded(request, tmp_path, path):
         model.close()
         pytest.skip("this GPU or macOS version has no neural accelerators")
     assert model.uses_tensor == path["tensor"], "the neural accelerator kernels did not build"
-    fits = checkpoint.bits == 4 and checkpoint.group == 64 and not isinstance(checkpoint, GptOss)
+    fits = (
+        checkpoint.bits == 4 and checkpoint.group in (32, 64) and not isinstance(checkpoint, GptOss)
+    )
     assert model.uses_int8 == (path["int8"] and fits), "the 8-bit kernels are off"
     yield checkpoint, model
     model.close()
@@ -1018,13 +1042,16 @@ def test_multiply(loaded, n):
         got = run(model, checkpoint.kind, name, stored, len(w))
         want = x @ w.T
         exact = name in ("gate", "up", "router", "fade", "rate")  # see test_mlp for the first two
+        exact = exact or f"model.layers.0.{full}" in checkpoint.unrounded
         rows = None if exact else rounded(model, n)
         if rows is not None and rows.any():
             # The rounding error only meets the part of a weight above the 8th level.
-            middle = np.repeat(checkpoint.middle[f"model.layers.0.{full}"], 64, axis=1)
-            want = want + ((to_int8(x) - x) * rows[:, None]) @ (w - middle).T
+            middle = np.repeat(
+                checkpoint.middle[f"model.layers.0.{full}"], checkpoint.group, axis=1
+            )
+            want = want + ((to_int8(x, checkpoint.group) - x) * rows[:, None]) @ (w - middle).T
         error = np.abs(got - want).max(1) / np.abs(want).max(1)
-        assert error.max() < 0.01, f"{name}: relative error {error.max():.4f}"
+        assert error.max() < NEAR, f"{name}: relative error {error.max():.4f}"
 
 
 def run(model, kind, name, x, out):
@@ -1041,7 +1068,7 @@ def test_mlp(loaded, n):
     x = np.random.default_rng(n).normal(size=(n, DIM))
     _, x = checkpoint.small(x.astype(np.float32))
     # Leave out values halfway between two integers, which may round either way.
-    groups = x.reshape(n, -1, 64)
+    groups = x.reshape(n, -1, checkpoint.group)
     codes = groups * 127 / np.abs(groups).max(-1, keepdims=True)
     x[(np.abs(codes % 1 - 0.5) < 1e-4).reshape(x.shape)] = 0
     stored, x = checkpoint.small(x)
@@ -1050,9 +1077,9 @@ def test_mlp(loaded, n):
     # The engine rounds with exact sums, which adds back the error's share of the bias.
     def linear(x, name, rows, expert):
         w = checkpoint.w[name][expert].T
-        if mask is None:
+        if mask is None or name in checkpoint.unrounded:
             return x @ w
-        near = np.where(mask[rows, None], to_int8(x), x)
+        near = np.where(mask[rows, None], to_int8(x, checkpoint.group), x)
         middle = np.repeat(checkpoint.middle[name][expert], checkpoint.group, axis=-1).T
         return x @ w + (near - x) @ (w - middle)
 
@@ -1064,7 +1091,7 @@ def test_mlp(loaded, n):
     for name, want in wants.items():
         got = run(model, checkpoint.kind, name, stored, DIM)
         error = np.abs(got - want).max(1) / np.abs(want).max(1)
-        assert error.max() < 0.01, f"{name}: relative error {error.max():.4f}"
+        assert error.max() < NEAR, f"{name}: relative error {error.max():.4f}"
 
 
 def table(model, *blocks):
@@ -1092,6 +1119,79 @@ def test_logits(loaded, chunk):
         got = model.logits(slot, 0)
         close(got, want[pos[-1]], None if near is None else near[pos[-1]])
         assert out[0] == got.argmax()
+
+
+GEMMA4 = [case for case in CASES if case.startswith("gemma-")]
+
+
+@pytest.mark.parametrize("cuts", [(), (10, 47), (3, 60, 61, 70), (47, 90), (9, 48, 53, 80)])
+@pytest.mark.parametrize("case", GEMMA4)
+def test_images(tmp_path, path, case, cuts):
+    """Vectors take the place of tokens, which then also see what follows in their image."""
+    checkpoint = make(tmp_path, case)
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05, **path)
+    assert model.uses_tensor or not path["tensor"] or not model.has_accelerators
+    rng = np.random.default_rng(3)
+    tokens = rng.integers(0, VOCAB, 100)
+    size = np.sqrt((checkpoint.w["model.embed_tokens"] ** 2).mean() * DIM)
+    checkpoint.images = [(a, rng.normal(0, size, (n, DIM))) for a, n in [(10, 37), (61, 9)]]
+    seen, vectors = np.arange(100), np.zeros((100, DIM))
+    for start, image in checkpoint.images:
+        seen[start : start + len(image)] = start + len(image) - 1
+        vectors[start : start + len(image)] = image
+    given = np.array([i for a, image in checkpoint.images for i in range(a, a + len(image))])
+    # What the token of an image is called must not matter.
+    tokens[given] = 0
+    spans = list(zip((0, *cuts), (*cuts, 100)))
+    want = checkpoint.forward(tokens)
+    masks = [rounded(model, end - start) for start, end in spans]
+    near = None if masks[0] is None else checkpoint.forward(tokens, np.concatenate(masks))
+    for start, end in spans:
+        pos = np.arange(start, end)
+        rows = given[(given >= start) & (given < end)]
+        images = rows - start, model.stored(vectors[rows]), seen[pos]
+        # Another sequence in the same step, which has no images
+        n = min(5, 128 - len(pos))
+        # The first tokens of images see the most that others do not.
+        firsts = [a + i for a, _ in checkpoint.images for i in (0, 3) if start <= a < end]
+        read = [*firsts, end - 1]
+        slot = model.submit(
+            [*tokens[pos], *tokens[:n]], [*pos, *range(n)], [0] * len(pos) + [1] * n,
+            np.concatenate([table(model, 5, 2, 9, 0), table(model, 7)]), [i - start for i in read],
+            [0] * len(read), [0] * len(read),
+            given=(images[0], images[1], [*images[2], *range(n)]),
+        )  # fmt: skip
+        model.wait(slot, len(read))
+        for row, i in enumerate(read):
+            close(model.logits(slot, row), want[i], None if near is None else near[i])
+    # Text steps after that are what they always were.
+    text = rng.integers(0, VOCAB, 40)
+    slot = model.submit(text, range(40), [0] * 40, table(model, 3, 4), [39], [0], [0])
+    model.wait(slot, 1)
+    checkpoint.images = ()
+    near = None if masks[0] is None else checkpoint.forward(text, rounded(model, 40))[-1]
+    close(model.logits(slot, 0), checkpoint.forward(text)[-1], near)
+    model.close()
+
+
+def test_bad_images_are_refused(tmp_path):
+    make(tmp_path, "gemma-window-20")
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05)
+    vectors = model.stored(np.zeros((1, DIM)))
+
+    def step(rows, ends, seq=(0, 0, 0)):
+        tables = np.concatenate([table(model, 0), table(model, 1)])
+        given = rows, vectors[[0] * len(rows)], ends
+        return model.submit([0] * 3, [0, 1, 2], seq, tables, [2], [0], [0], given=given)
+
+    for rows, ends in [([3], [0, 1, 2]), ([-1], [0, 1, 2]), ([0], [0, 0, 2]), ([0], [0, 3, 3]),
+                       ([0], [0, 1, 3]), ([0], [2, 1, 2])]:  # fmt: skip
+        with pytest.raises(RuntimeError):
+            step(rows, ends)
+    with pytest.raises(RuntimeError):
+        step([0], [1, 1, 2], seq=[0, 1, 1])
+    model.wait(step([0], [2, 2, 2]), 1)
+    model.close()
 
 
 @pytest.mark.parametrize("lengths", [(3, 40, 17), (3, 99, 26)], ids=["short", "full"])

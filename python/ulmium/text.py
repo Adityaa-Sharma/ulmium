@@ -2,6 +2,7 @@
 
 import json
 import re
+import secrets
 from datetime import datetime
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from jinja2.ext import Extension, loopcontrols
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
+from . import gguf
 from .tools import CLOSE, OPEN, QUOTE, with_objects
 
 
@@ -44,18 +46,27 @@ CALL_MARKS += ("<|python_tag|>", "<|constrain|>")
 
 
 class Text:
-    def __init__(self, path: str | Path):
-        path = Path(path)
-        self.file = str(path / "tokenizer.json")
-        tokenizer = Tokenizer.from_file(self.file)
+    def __init__(self, path: str | Path | gguf.File):
+        lower = False
+        if isinstance(path, gguf.File) or str(path).endswith(".gguf"):
+            source = path if isinstance(path, gguf.File) else gguf.File(path)
+            self.json, cfg, ids = source.tokenizer()
+        else:
+            path = Path(path)
+            lower = self._read(path / "sentence_bert_config.json").get("do_lower_case")
+            self.json = (path / "tokenizer.json").read_text()
+            cfg = self._read(path / "tokenizer_config.json")
+            if (path / "chat_template.jinja").exists():
+                cfg["chat_template"] = (path / "chat_template.jinja").read_text()
+            generation = self._read(path / "generation_config.json")
+            eos = generation.get("eos_token_id")
+            eos = eos or self._read(path / "config.json").get("eos_token_id")
+            ids = set(eos if isinstance(eos, list) else [] if eos is None else [eos])
+        tokenizer = Tokenizer.from_str(self.json)
         # Some files ask to cut or fill up every text. Too long ones get an error instead.
         tokenizer.truncation = tokenizer.padding = None
         self.tokenizer = tokenizer.compile()
-        self.lower = bool(self._read(path / "sentence_bert_config.json").get("do_lower_case"))
-        cfg = self._read(path / "tokenizer_config.json")
-        generation = self._read(path / "generation_config.json")
-        eos = generation.get("eos_token_id") or self._read(path / "config.json").get("eos_token_id")
-        ids = set(eos if isinstance(eos, list) else [] if eos is None else [eos])
+        self.lower = bool(lower)
         self.special = {}
         for name in ("bos_token", "eos_token"):
             token = cfg.get(name)
@@ -81,8 +92,6 @@ class Text:
         template = cfg.get("chat_template")
         if isinstance(template, list):
             template = {t["name"]: t["template"] for t in template}.get("default")
-        if (path / "chat_template.jinja").exists():
-            template = (path / "chat_template.jinja").read_text()
         self.template, self.template_source = None, template or ""
         self.calls = self._call_format(template or "")  # how it writes tool calls, if it can
         found = {self.tokenizer.token_to_id(mark): mark for mark in CALL_MARKS}
@@ -132,19 +141,57 @@ class Text:
         return Detokenizer(self).add(tokens, True)
 
     def encode_chat(self, messages: list[dict], **kwargs) -> list[int]:
+        # The template already wrote the special tokens.
+        return self._encode_part(self._render(messages, kwargs))
+
+    def _encode_part(self, text: str) -> list[int]:
+        return self.tokenizer.encode(text, add_special_tokens=False).ids
+
+    def encode_media(self, messages: list[dict], media: list[tuple[str, list[int]]], **kwargs):
+        """Like encode_chat, for messages with images and sounds. The template writes a mark for
+        every one, and its tokens take the place of that. media has both. Also returns where
+        the tokens start."""
+        # Someone may have typed a mark, and that is no image.
+        typed = {mark: f"\ue000{secrets.token_hex(16)}\ue000" for mark, _ in media}
+
+        def hide(value):
+            if isinstance(value, str):
+                for mark, hidden in typed.items():
+                    value = value.replace(mark, hidden)
+                return value
+            if isinstance(value, dict):
+                return {hide(k): hide(v) for k, v in value.items()}
+            return [hide(v) for v in value] if isinstance(value, list) else value
+
+        found = "|".join(re.escape(mark) for mark in typed)
+        parts = re.split(f"({found})", self._render(hide(messages), hide(kwargs)))
+        if parts[1::2] != [mark for mark, _ in media]:
+            raise ValueError(
+                f"the chat template of this model shows {len(parts) // 2} of the {len(media)} "
+                "images and sounds, or in another order"
+            )
+        tokens, starts = [], []
+        for i, part in enumerate(parts[::2]):
+            for mark, hidden in typed.items():
+                part = part.replace(hidden, mark)
+            tokens += self._encode_part(part)
+            if i < len(media):
+                starts.append(len(tokens))
+                tokens += media[i][1]
+        return tokens, starts
+
+    def _render(self, messages: list[dict], kwargs: dict) -> str:
         if self.template is None:
             raise ValueError("this model has no chat template")
         if self.channels or self.thought:
             messages = [self._without_thinking(m) for m in messages]
         messages = [with_objects(m) for m in messages]
         try:
-            text = self.template.render(
+            return self.template.render(
                 messages=messages, add_generation_prompt=True, **self.special, **kwargs
             )
         except jinja2.TemplateError as error:
             raise ValueError(f"the chat template rejected the messages: {error}") from error
-        # The template already wrote the special tokens.
-        return self.tokenizer.encode(text, add_special_tokens=False).ids
 
     def is_thinking(self, prompt: list[int]) -> bool | None:
         """Whether a prompt ends in the thinking of the model, or after it. None if it has not

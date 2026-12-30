@@ -34,6 +34,21 @@ STATE_GAP = 4  # keep a state if that can save a later request this many blocks 
 
 
 @dataclass(eq=False)
+class Insert:
+    """Tokens of a prompt that stand for an image or a sound."""
+
+    start: int  # the first one
+    vectors: np.ndarray  # of every token, as Model.stored() makes them
+    digest: bytes  # the same for the same vectors only
+    # The tokens of an image see each other, so all that are still to be computed go into one step.
+    whole: bool = True
+
+    @property
+    def end(self) -> int:
+        return self.start + len(self.vectors)
+
+
+@dataclass(eq=False)
 class Request:
     prompt: list[int]
     max_tokens: int = 256
@@ -44,6 +59,7 @@ class Request:
     stop_ids: frozenset[int] = frozenset()
     embed: int = 0  # make a vector with this many dimensions instead of text
     guide: Guide | None = None  # makes the answer follow a schema
+    inserts: list[Insert] = field(default_factory=list)  # images and sounds in the prompt, in order
     rank: bool = False  # say how well a document fits a query instead, both are in the prompt
     types: list[int] | None = None  # of the tokens, for encoders that tell two texts apart
 
@@ -173,9 +189,22 @@ class Scheduler:
             raise ValueError(
                 f"the prompt has {len(request.prompt)} tokens, the limit is {limit - 1}"
             )
+        self._check_inserts(request)
         room = 1 if request.embed else limit - len(request.prompt)
         request.max_tokens = min(request.max_tokens, room)
         self.waiting.append(request)
+
+    def _check_inserts(self, request: Request):
+        at = 0
+        for part in request.inserts:
+            if not at <= part.start < part.end <= len(request.prompt):
+                raise ValueError("the images and sounds do not fit into the prompt")
+            at = part.end
+            if part.whole and len(part.vectors) + self.max_outputs > self.max_tokens:
+                raise ValueError(
+                    f"an image takes {len(part.vectors)} tokens, too many for steps of "
+                    f"{self.max_tokens} with {self.max_outputs} requests"
+                )
 
     def cancel(self, request: Request):
         if request.finish_reason is None:
@@ -208,16 +237,19 @@ class Scheduler:
         ready.sort(key=lambda item: item[1] > 1)
         room = self.max_tokens
         prompt = self._prompt_budget([n for _, n in ready])
+        fed = False  # whether there are prompt tokens in this step
         for request, n in ready:
             one = n == 1
-            n = self._until_kept(request, min(n, room if one else min(room, prompt)))
+            n = self._until_kept(request, min(n, room if one else max(0, min(room, prompt))))
+            n = self._whole_images(request, n, prompt if fed else room)
             if n and request in self.running and self._reserve(request, n, batch):
                 batch.append((request, n))
                 room -= n
                 prompt -= 0 if one else n
+                fed |= not one
         budget = min(room, prompt)
         generating = sum(not r.embed for r in self.running)
-        while budget and self.waiting:
+        while budget > 0 and self.waiting:
             request = self.waiting[0]
             if request.pending or (not request.embed and generating >= self.max_outputs):
                 break
@@ -227,6 +259,10 @@ class Scheduler:
                     break
             self._reuse_prefix(request)
             n = self._until_kept(request, min(self._remaining(request), budget))
+            n = self._whole_images(request, n, budget if fed else room)
+            if not n:
+                self._drop_kv(request)
+                break
             needed = self._blocks_for(len(request.tokens)) - len(request.blocks)
             # Leave each running request room to grow, or it would be preempted.
             self.make_room(needed + len(self.running), alone=not self.running)
@@ -240,10 +276,22 @@ class Scheduler:
                 break
             batch.append((request, n))
             budget -= n
+            fed = True
         if not batch:
             return False
         self._launch(batch)
         return True
+
+    def _whole_images(self, request: Request, n: int, most: int) -> int:
+        """How many of the next n tokens to take so that no image is split. An image that comes
+        first is taken whole, if it has at most `most` tokens."""
+        for part in request.inserts:
+            if part.whole and part.start < request.pos + n < part.end:
+                if part.start > request.pos:
+                    return part.start - request.pos
+                left = part.end - request.pos
+                return left if left <= most else 0
+        return n
 
     def _prompt_budget(self, ready: list[int]) -> int:
         """Prompt tokens for the next step, given what each running request can feed."""
@@ -362,13 +410,15 @@ class Scheduler:
         return self.states.pop() if self.states else -1
 
     def _reuse_prefix(self, request: Request):
+        """This may end inside an image. What is there was computed with all of the image, and the
+        rest of it can see that."""
         size, tokens = self.block_tokens, request.tokens
         blocks, prefix = [], 0
         usable = 0  # blocks
         # At least one token must run to produce logits.
         while (len(blocks) + 1) * size < len(tokens):
             start = len(blocks) * size
-            found = self.pool.lookup(prefix, tuple(tokens[start : start + size]))
+            found = self.pool.lookup(prefix, self._key(request, start))
             if found is None:
                 break
             block, prefix = found
@@ -382,6 +432,15 @@ class Scheduler:
             self._plan_states(request, len(blocks), prefix)
         if not request.output:
             request.cached_tokens = request.pos
+
+    def _key(self, request: Request, start: int) -> tuple:
+        """What the KV block from this token on depends on, besides those before it."""
+        end = start + self.block_tokens
+        key = request.tokens[start:end]
+        for part in request.inserts:
+            for i in range(max(start, part.start), min(end, part.end)):
+                key[i - start] = part.digest, i - part.start
+        return tuple(key)
 
     def _plan_states(self, request: Request, known: int, prefix: int):
         """Decides where a request's state comes from and where to keep it.
@@ -411,8 +470,8 @@ class Scheduler:
         size = self.block_tokens
         while (request.published + 1) * size <= min(request.pos, len(request.tokens)):
             i = request.published
-            tokens = tuple(request.tokens[i * size : (i + 1) * size])
-            request.prefix = self.pool.publish(request.blocks[i], request.prefix, tokens)
+            key = self._key(request, i * size)
+            request.prefix = self.pool.publish(request.blocks[i], request.prefix, key)
             request.published += 1
             if request.published * size == keep_at:
                 if request.prefix in self.kept:  # another request was as fast
@@ -436,6 +495,8 @@ class Scheduler:
         tables = np.zeros((len(batch), self.max_blocks), np.int32)
         rows, temperatures, seeds, outputs = [], [], [], []
         hidden_rows, embeds = [], []
+        given_rows, vectors = [], []  # those of images
+        ends = np.empty(total, np.int32)  # the last position that each token sees
         states = [self._use_state(r, n) for r, n in batch]
         at = 0
         for i, (r, n) in enumerate(batch):
@@ -443,9 +504,16 @@ class Scheduler:
             tokens[at:end] = (
                 r.tokens[r.pos : r.pos + n] if r.pos < len(r.tokens) else -1 - r.source[1]
             )
-            pos[at:end] = np.arange(r.pos, r.pos + n)
+            pos[at:end] = ends[at:end] = np.arange(r.pos, r.pos + n)
             seq[at:end] = i
             tables[i, : len(r.blocks)] = r.blocks
+            for part in r.inserts:
+                first, last = max(r.pos, part.start), min(r.pos + n, part.end)
+                if first < last:
+                    given_rows += range(at + first - r.pos, at + last - r.pos)
+                    if part.whole:
+                        ends[given_rows[first - last :]] = part.end - 1
+                    vectors.append(part.vectors[first - part.start : last - part.start])
             r.pos += n
             if r.pos >= len(r.tokens) and r.embed:
                 r.pending += 1
@@ -460,8 +528,11 @@ class Scheduler:
                 r.seeds.popleft()
                 outputs.append(r)
             at = end
+        more = {}
+        if given_rows:
+            more["given"] = given_rows, np.concatenate(vectors), ends
         slot = self.model.submit(
-            tokens, pos, seq, tables, rows, temperatures, seeds, hidden_rows, states
+            tokens, pos, seq, tables, rows, temperatures, seeds, hidden_rows, states, **more
         )
         self.steps.append(Step(slot, outputs, seeds, embeds, total))
         self.step_id += 1
@@ -478,7 +549,7 @@ class Scheduler:
         if not self.guesser or self.waiting or len(self.running) != 1:
             return False
         r = self.running[0]
-        return not r.embed and r.pos >= len(r.tokens) - bool(r.output)
+        return not r.embed and not r.inserts and r.pos >= len(r.tokens) - bool(r.output)
 
     def _guess(self) -> list[tuple[Request, list[int]]]:
         """Runs a step with the last token of the only request and guesses of the next ones.
