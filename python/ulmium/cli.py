@@ -4,6 +4,7 @@ import argparse
 import json
 import sys
 import time
+from pathlib import Path
 
 from .engine import EngineError
 from .llm import LLM
@@ -12,15 +13,53 @@ from .scheduler import Request
 from .text import Detokenizer
 
 
-def serve(args, llm):
+def run_server(args, app, where=""):
     import uvicorn
 
+    print(f"serving {args.model}{where}: http://{args.host}:{args.port}/v1")
+    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
+    app.state.worker.stop()
+
+
+def serve(args, llm):
     from .server import create_app
 
     app = create_app(llm.scheduler, llm.text, args.name or args.model, llm.eyes)
-    print(f"serving {args.model} on {llm.model.device}: http://{args.host}:{args.port}/v1")
-    uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
-    app.state.worker.stop()
+    run_server(args, app, f" on {llm.model.device}")
+
+
+def kind_of(model: str) -> str:
+    """Whether a folder or Hugging Face id has a model for images, for videos or for text."""
+    from huggingface_hub import constants, list_repo_files
+
+    from .videos import FILES
+
+    path = Path(model).expanduser()
+    if not path.is_dir():
+        # What was downloaded before answers this without a network.
+        cached = Path(constants.HF_HUB_CACHE, "models--" + model.replace("/", "--"))
+        main = cached / "refs" / "main"
+        path = cached / "snapshots" / (main.read_text().strip() if main.exists() else "main")
+    names = [x.name for x in path.iterdir()] if path.is_dir() else list_repo_files(model)
+    names = {name.partition("/")[0] for name in names}
+    if {"transformer", "vae"} <= names:
+        return "image"
+    return "video" if set(FILES.values()) <= names else "text"
+
+
+def serve_media(args, kind):
+    from . import media
+    from .images import ImageModel
+    from .videos import VideoModel
+
+    name = args.name or args.model
+    if kind == "image":
+        model = ImageModel(args.model, args.int8, args.lora)
+        app = media.create_image_app(model, name)
+    else:
+        model = VideoModel(args.model, args.text_encoder, args.int8, args.lora)
+        app = media.create_video_app(model, name)
+    run_server(args, app)
 
 
 def generate(args, llm):
@@ -171,7 +210,27 @@ def main():
         )
         return p
 
-    p = command("serve", serve, "start an OpenAI-compatible server")
+    def add_loras(p):
+        p.add_argument(
+            "--lora",
+            type=parse,
+            action="append",
+            default=[],
+            metavar="FILE[:STRENGTH]",
+            help="a LoRA for an image or video model, as in style.safetensors:0.8. "
+            "Can be given several times",
+        )
+
+    def add_text_encoder(p):
+        p.add_argument(
+            "--text-encoder",
+            default="mlx-community/gemma-3-12b-it-4bit",
+            help="for LTX-2.3: a folder or Hugging Face id of Gemma 3 12B",
+        )
+
+    p = command("serve", serve, "start an OpenAI-compatible server for text, images or videos")
+    add_loras(p)
+    add_text_encoder(p)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--name", help="model name to report")
@@ -197,14 +256,7 @@ def main():
         p.add_argument("-o", "--output", default=output, help="the file to write")
         p.add_argument("--size", default=size, help=f"width x height, in multiples of {multiple}")
         p.add_argument("--seed", type=int, default=0)
-        p.add_argument(
-            "--lora",
-            type=parse,
-            action="append",
-            default=[],
-            metavar="FILE[:STRENGTH]",
-            help="a LoRA for this model, as in style.safetensors:0.8. Can be given several times",
-        )
+        add_loras(p)
         p.add_argument(
             "--no-int8",
             dest="int8",
@@ -235,11 +287,7 @@ def main():
     p.add_argument("--frames", type=int, default=97, help="8 times any number, plus 1")
     p.add_argument("--image", metavar="FILE", help="an image to start the video from")
     p.add_argument("--frame-rate", type=float, default=24.0)
-    p.add_argument(
-        "--text-encoder",
-        default="mlx-community/gemma-3-12b-it-4bit",
-        help="Gemma 3 12B: a folder or Hugging Face id",
-    )
+    add_text_encoder(p)
 
     args = parser.parse_args()
     if hasattr(args, "make"):
@@ -247,6 +295,15 @@ def main():
             return args.make(args)
         except (EngineError, ValueError) as error:
             sys.exit(f"error: {error}")
+    if args.run is serve:
+        try:
+            kind = kind_of(args.model)
+            if kind != "text":
+                return serve_media(args, kind)
+        except (EngineError, ValueError, OSError) as error:
+            sys.exit(f"error: {error}")
+        if args.lora:
+            sys.exit("error: --lora is for image and video models")
     try:
         llm = LLM(
             args.model,

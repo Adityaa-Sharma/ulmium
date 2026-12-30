@@ -109,6 +109,7 @@ class VideoModel:
         self.model, self.path = model, path
         lora.add(loras, [self.checkpoints[x] for x in ("transformer", "connector")], lora.LTX)
         self.seconds = {}
+        self.progress = 0.0  # of the steps of the video that is being made, up to 1
 
     def _part(self, name, kind):
         # Every part has its own Kernels, so its memory goes when it does.
@@ -138,14 +139,14 @@ class VideoModel:
         del llm
         return self._part("connector", Connector)(states, TOKENS)
 
-    @staticmethod
-    def _steps(transformer, x, levels, first):
+    def _steps(self, transformer, x, levels, first):
         """first are the latents that the video starts with, and that stay as they are."""
         x[0][: len(first)] = first
         for i, (level, following) in enumerate(pairwise(levels)):
             moves = transformer.step(i, x)
             x = [a + np.float32(following - level) * b for a, b in zip(x, moves, strict=True)]
             x[0][: len(first)] = first
+            self.progress += 1 / (len(LEVELS) + len(LAST_LEVELS) - 2)
         return x
 
     def generate(self, prompt: str, height=512, width=768, frames=97, rate=24.0, seed=0,
@@ -165,7 +166,7 @@ class VideoModel:
         if image is not None:
             image = like_a_frame(as_image(image))
             self._find_encoder()
-        clock = [time.perf_counter()]
+        clock, self.progress = [time.perf_counter()], 0.0
 
         def lap(name):
             clock.append(time.perf_counter())

@@ -187,5 +187,7 @@ def test_first_frame_stays():
 
     first = np.full((4, 128), 7, np.float32)
     x = [np.zeros((12, 128), np.float32), np.zeros((5, 128), np.float32)]
-    video, audio = VideoModel._steps(Still(), x, (1.0, 0.5, 0.0), first)
+    model = VideoModel.__new__(VideoModel)
+    model.progress = 0.0
+    video, audio = model._steps(Still(), x, (1.0, 0.5, 0.0), first)
     assert (video[:4] == 7).all() and (video[4:] == -1).all() and (audio == -1).all()

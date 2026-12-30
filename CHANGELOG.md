@@ -8,12 +8,14 @@
   looks at one or more images, and Z-Image-Turbo starts from one, with a `--strength`.
 - Videos that start from an image: `--image` for `ulmium video`, and `image` in
   `VideoModel.generate`
+- `ulmium serve` for image and video models: `/v1/images/generations`, `/v1/images/edits` and jobs
+  at `/v1/videos`, in the shape of OpenAI's API
 - FLUX.2 klein lets go of the memory for an image when it makes the next one.
 - Gemma 4 26B-A4B answers questions about images, in `/v1/chat/completions` and with the new
   `LLM.chat`.
 - Messages with images, videos or sound that a model cannot use are now an error. Before, some chat
   templates left them out without a word.
-- Pillow is a new dependency.
+- Pillow and python-multipart are new dependencies. They read images and uploads.
 
 ## 0.2.0
 
