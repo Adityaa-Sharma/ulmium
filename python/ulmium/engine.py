@@ -93,7 +93,7 @@ def _library():
         ("ulm_set_ggml", i, [p, s, i, C.c_uint64, i, i, i, p, p, i, i]),
         ("ulm_finalize", i, [p]),
         ("ulm_grow", i, [p, i]),
-        ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p, i, p, p, i, p, p, p]),
+        ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p, i, p, p, i, p, p, p, p]),
         ("ulm_wait", i, [p, i, p, C.POINTER(C.c_double)]),
         ("ulm_guess", i, [p, i, i, p, i, i, p, p, p, C.POINTER(C.c_double)]),
         ("ulm_logits", p, [p, i]),
@@ -400,6 +400,7 @@ def plan_memory(
     kv: int | None,
     state: int = 0,
     least: int | None = None,
+    tower: int = 0,
 ):
     """Splits what the weights leave free between the KV cache, the 8-bit tables and the
     states of linear attention.
@@ -408,7 +409,17 @@ def plan_memory(
     are in bytes. The tables may take context until only least is left, which is normally all
     of it. Returns the KV blocks, the context they leave, whether the tables fit, and
     the number of states.
+    tower is what images take. With states, it is set aside before the rest is split, so that the
+    KV cache does not pay for it alone. But it takes neither context nor the tables, and at most
+    half of the states.
     """
+    if tower and state:
+        whole, apart = (
+            plan_memory(left, tables, block, context, seqs, kv, state, least)
+            for left in (room, room - tower)
+        )
+        fair = apart[1:3] == whole[1:3] and 2 * apart[3] >= whole[3]
+        return apart if fair else whole
     most = math.ceil(context / BLOCK_TOKENS)
     room -= state  # nothing runs without one
     needed = block * math.ceil((least or context) / BLOCK_TOKENS) if kv is None else kv
@@ -594,6 +605,7 @@ class Model:
         reserved: int = 0,
         guesser: str | Path | None = None,
         answers: tuple[int, int] | None = None,
+        image_tokens: int = 1024,
     ):
         """tensor=False keeps to the kernels for GPUs without neural accelerators.
 
@@ -602,6 +614,9 @@ class Model:
         reserved is memory in bytes that another model takes. guesser is a small model that was
         trained to guess what this one says, see guess.py. answers are the tokens for yes and no
         of a model that only ranks documents, see rerank.py.
+        image_tokens is how many an image can have with Qwen3.5 and later. Larger ones are scaled
+        down. Other models have a limit of their own. With 0, no model takes images or sound, and
+        the memory for that is free for the KV cache.
         """
         self._handle = None
         source = weights = None
@@ -814,10 +829,15 @@ class Model:
                 and k.endswith(("_proj.scales", ".in_proj_qkv.scales", ".in_proj_z.scales"))
                 and ".switch_" not in k
             )
-        from .vision import tower_bytes  # which needs this module
+        from .vision import LEAST_TOKENS, MOST_TOKENS, tower_bytes  # which need this module
 
         # What images and sound take, or 0 if this model can use neither.
-        self.tower_bytes = 0 if source else tower_bytes(path)
+        if image_tokens and not LEAST_TOKENS <= image_tokens <= MOST_TOKENS:
+            raise EngineError(
+                f"an image can have {LEAST_TOKENS} to {MOST_TOKENS} tokens, or 0 for no images"
+            )
+        self.image_tokens = image_tokens
+        self.tower_bytes = 0 if source or not image_tokens else tower_bytes(path, image_tokens)
         self._plan(size, tables, block_bytes, max_seqs, kv_gb, layer_kinds.count(-1), reserved)
         kernels = (HERE / "kernels.metal").read_bytes()
         freq = np.concatenate(
@@ -915,7 +935,7 @@ class Model:
         # Next to another model, a little less context is better than losing the 8-bit prompts.
         least = asked * 3 // 4 if reserved else asked
         c.blocks, self.max_context, fits, states = plan_memory(
-            room, tables, block_bytes, asked, max_seqs, kv, state, least
+            room, tables, block_bytes, asked, max_seqs, kv, state, least, self.tower_bytes
         )
         c.states = states if state else 0
         # The KV cache starts small, and the scheduler lets it grow. It is usually this large
@@ -981,14 +1001,15 @@ class Model:
 
     def submit(
         self, tokens, pos, seq, tables, out_rows, temperatures, seeds, hidden_rows=(), states=None,
-        given=None,
+        given=None, places=None,
     ) -> int:  # fmt: skip
         """Submits a step and returns its slot. See ulm_submit for the arguments.
 
         states has a tuple like ulm_state for every sequence. Without it, each uses the
         state with its own number. given has the rows of tokens that are parts of images, their
         vectors from stored(), and for all tokens the last position that they see. The last is
-        only used if images of this model are read in both directions.
+        only used if images of this model are read in both directions. places has the time, height
+        and width of every token, if they are not just its position.
         """
         arrays = [np.ascontiguousarray(a, dtype=np.int32) for a in (tokens, pos, seq, tables)]
         rows = np.asarray(out_rows, dtype=np.int32)
@@ -1015,6 +1036,10 @@ class Model:
                 raise ValueError("step arrays do not match")
         else:
             ends = None
+        if places is not None:
+            places = np.ascontiguousarray(places, dtype=np.int32)
+            if places.shape != (len(tokens), 3):
+                raise ValueError("step arrays do not match")
         return self._check(
             self._lib.ulm_submit(
                 self._handle,
@@ -1034,6 +1059,7 @@ class Model:
                 given_rows.ctypes.data,
                 vectors.ctypes.data,
                 None if ends is None else ends.ctypes.data,
+                None if places is None else places.ctypes.data,
             )
         )
 

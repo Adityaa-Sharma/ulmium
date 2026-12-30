@@ -28,7 +28,12 @@ MOST_PIXELS = 64_000_000  # of an image that is still to be decoded
 MOST_BYTES = 32 << 20  # of its file
 KEPT = 32  # images and sounds whose vectors are remembered
 WB = "weight", "bias"
-TOGETHER = 4  # layers per command buffer, so that text can go on between them
+QWEN = "qwen3_5", "qwen3_5_moe"
+# Tokens of an image with Qwen: the least, how many a user can allow, and how many are usual.
+LEAST_TOKENS, MOST_TOKENS, USUAL_TOKENS = 64, 16384, 1024
+# Layers per command buffer, so that text can go on between them, and with how many patches each
+# gets its own.
+TOGETHER, LARGE = 4, 4096
 
 
 class ImageError(ValueError):
@@ -74,21 +79,46 @@ def fit(width, height, unit, most):
     return w * unit, h * unit
 
 
+def near(width, height, unit, least, most):
+    """The size with whole squares of `unit` pixels that is closest, with `least` to `most` of
+    them. This is how Qwen does it."""
+    if max(width, height) > 200 * min(width, height):
+        raise ImageError("an image can be at most 200 times as long as it is wide")
+    w, h = round(width / unit), round(height / unit)
+    if w * h > most:
+        factor = math.sqrt(width * height / most)
+        w, h = (max(1, int(side / factor)) for side in (width, height))
+    elif w * h < least:
+        factor = math.sqrt(width * height / least)
+        w, h = (math.ceil(side / factor) for side in (width, height))
+    # Very long images can still have too many, and so can small ones if most is not much more
+    # than least.
+    if w * h > most:
+        w, h = min(w, max(1, most // h)), min(h, max(1, most // w))
+    return w * unit, h * unit
+
+
 class Picture:
     """An image cut into patches, whose rows hold y, x and then the color, from 0 to 1."""
 
-    def __init__(self, image, patch, pool, most, side=None):
+    def __init__(self, image, patch, pool, most, side=None, least=0):
         """most is how many tokens it can have. With side, it gets this width and height, whatever
-        its shape."""
+        its shape. With least, it keeps its size if that makes at least so many tokens."""
         from PIL import Image
 
-        size = (side, side) if side else fit(image.width, image.height, patch * pool, most)
+        if side:
+            size = side, side
+        elif least:
+            size = near(image.width, image.height, patch * pool, least, most)
+        else:
+            size = fit(image.width, image.height, patch * pool, most)
         if image.size != size:
             how = Image.Resampling.BILINEAR if side else Image.Resampling.BICUBIC
             image = image.resize(size, how)
         pixels = np.asarray(image, np.uint8)
         self.columns, self.rows = size[0] // patch, size[1] // patch
-        self.tokens = self.columns * self.rows // pool**2
+        self.grid = self.rows // pool, self.columns // pool
+        self.tokens = math.prod(self.grid)
         self.pixels = pixels.reshape(self.rows, patch, self.columns, patch, 3).swapaxes(1, 2)
         self.digest = hashlib.sha256(repr(size).encode() + pixels.tobytes()).digest()
 
@@ -118,12 +148,25 @@ def layer_norm(x, weight, bias, eps=1e-5):
     return x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * weight + bias
 
 
+def gelu(x):
+    """Without the usual approximation. That of erf() here is from Abramowitz and Stegun, 7.1.26,
+    and has an error below 2e-7."""
+    z = np.abs(x) * math.sqrt(0.5)
+    t = 1 / (1 + 0.3275911 * z)
+    series = 0.0
+    for factor in (1.061405429, -1.453152027, 1.421413741, -0.284496736, 0.254829592):
+        series = (series + factor) * t
+    small = 0.5 * series * np.exp(-z * z)  # what of the normal distribution is beyond |x|
+    return x * np.where(x < 0, small, 1 - small)
+
+
 class Tower:
     """The vision transformer of Gemma 4."""
 
     biases = False  # and LayerNorm in place of RMSNorm
     names = "vision_tower.encoder.layers.{}."
     linear = ".linear.weight"  # the end of the names of matrices
+    first = "self_attn.q_proj"
 
     def __init__(self, path, tensor=True):
         """path is the folder of the whole model."""
@@ -151,9 +194,10 @@ class Tower:
         self.room = -(-self.most * self.pool**2 // 64) * 64
 
     @classmethod
-    def bytes_needed(cls, path):
+    def bytes_needed(cls, path, **options):
         """About how much memory the tower of a model takes."""
         t = cls.__new__(cls)
+        vars(t).update(options)
         t.read_config(path)
         products = 2 if t.biases else 3
         weights = t.layers * 2 * t.dim * (4 * t.dim + products * t.wide)
@@ -162,7 +206,7 @@ class Tower:
 
     def _compile(self):
         c = self.checkpoint
-        kind = c.kind(self.names.format(0) + "self_attn.q_proj" + self.linear)
+        kind = c.kind(self.names.format(0) + self.first + self.linear)
         if kind not in ("BF16", "F16"):
             raise EngineError(f"cannot run a vision tower whose weights are {kind}")
         self.bfloat = kind == "BF16"
@@ -186,18 +230,20 @@ class Tower:
         if not self.tensor:
             self.library = self.gpu.compile(f"{head}#define TENSOR 0\n#line 1\n{source}", False)
 
-    def _put(self, name, outputs, inputs):
-        """Puts a matrix into GPU memory, with zeros up to a multiple of 64 on both sides."""
+    def _put(self, name, outputs, inputs, part=0, parts=1):
+        """Puts a matrix into GPU memory, with zeros up to a multiple of 64 on both sides. It can be
+        one of several parts with as many rows each."""
         file, start, size, _, shape = self.checkpoint._find(name + self.linear)
-        if list(shape) != [outputs, inputs]:
+        if list(shape) != [outputs * parts, inputs]:
             raise EngineError(f"{name} has the shape {shape}, not {[outputs, inputs]}")
-        rows, columns = (-(-n // 64) * 64 for n in shape)
+        rows, columns = (-(-n // 64) * 64 for n in (outputs, inputs))
+        size //= parts
         memory = self.gpu.memory(rows * columns * 2)
-        stored = np.fromfile(file, np.uint16, size // 2, offset=start)
+        stored = np.fromfile(file, np.uint16, size // 2, offset=start + part * size)
         if self.bfloat and self.type == "half":
             stored = (stored.astype(np.uint32) << 16).view(np.float32).astype(np.float16)
             stored = stored.view(np.uint16)
-        memory.array(np.uint16, rows, columns)[:outputs, :inputs] = stored.reshape(shape)
+        memory.array(np.uint16, rows, columns)[:outputs, :inputs] = stored.reshape(outputs, -1)
         return memory
 
     def _floats(self, name, size=None):
@@ -414,7 +460,7 @@ class Siglip(Tower):
             self._prepare(p, n, self.q, layer["o_bias"], layer, "2")
             self._mlp(p, n, layer)
             made, bias = self.q, layer["down_bias"]
-            if i % TOGETHER == TOGETHER - 1:
+            if i % TOGETHER == TOGETHER - 1 or n > LARGE:
                 p.split()
         self._prepare(p, n, made, bias, layer, "1")
         self.gpu.run(p)
@@ -426,6 +472,93 @@ class Siglip(Tower):
         k, m = self.pool, self.side // self.pool
         h = h.reshape(m, k, m, k, self.dim).mean((1, 3)).reshape(-1, self.dim)
         return (rms_norm(h, self.eps) * self.soft @ self.project).astype(np.float32)
+
+
+class Grid(Siglip):
+    """The vision transformer of Qwen3.5 and later. Images keep their shape, and four patches make
+    a token."""
+
+    names = "vision_tower.blocks.{}."
+    first = "attn.qkv"
+    eps, theta = 1e-6, 10000.0
+
+    def __init__(self, path, tensor=True, most=USUAL_TOKENS):
+        """most is how many tokens an image can have."""
+        self.most = most
+        super().__init__(path, tensor)
+
+    def read_config(self, path):
+        c = json.loads((Path(path) / "config.json").read_text())
+        reason = unsupported(c)
+        if reason:
+            raise EngineError(reason)
+        v = c["vision_config"]
+        self.dim, self.heads, self.layers = v["hidden_size"], v["num_heads"], v["depth"]
+        self.head, self.mlp = self.dim // self.heads, v["intermediate_size"]
+        self.wide = -(-self.mlp // 64) * 64
+        self.pool, self.side = v["spatial_merge_size"], math.isqrt(v["num_position_embeddings"])
+        self.room = -(-self.most * self.pool**2 // 64) * 64
+
+    def _load_layers(self):
+        dim, mlp = self.dim, self.mlp
+        self.weights = []
+        for i in range(self.layers):
+            p = self.names.format(i)
+            bias = np.split(self.checkpoint.read(p + "attn.qkv.bias").astype(np.float32), 3)
+            layer = {}
+            for j, x in enumerate("qkv"):
+                layer[x] = self._put(p + "attn.qkv", dim, dim, j, 3)
+                layer[x + "_bias"] = self.gpu.put(bias[j])
+            layer["o"] = self._put(p + "attn.proj", dim, dim)
+            layer["o_bias"] = self._floats(p + "attn.proj.bias")
+            layer["up"] = self._put(p + "mlp.linear_fc1", mlp, dim)
+            layer["up_bias"] = self._floats(p + "mlp.linear_fc1.bias", self.wide)
+            layer["down"] = self._put(p + "mlp.linear_fc2", dim, mlp)
+            layer["down_bias"] = self._floats(p + "mlp.linear_fc2.bias")
+            for x in ("1", "2"):
+                layer["scale" + x] = self._floats(f"{p}norm{x}.weight")
+                layer["shift" + x] = self._floats(f"{p}norm{x}.bias")
+            self.weights.append(layer)
+
+    def _load_ends(self):
+        c, p = self.checkpoint, "vision_tower."
+        embed = c.read(p + "patch_embed.proj.weight")
+        if embed.shape[-1] != 3:  # only MLX has the colors last
+            embed = embed.transpose(0, 2, 3, 4, 1)
+        # It is made for two frames of a video, and an image is both of them.
+        self.embed = embed.sum(1).reshape(self.dim, -1).T
+        self.bias = c.read(p + "patch_embed.proj.bias")
+        self.places = c.read(p + "pos_embed.weight").reshape(self.side, self.side, -1)
+        self.norm = [c.read(f"{p}merger.norm.{x}") for x in WB]
+        self.merge = [c.read(f"{p}merger.linear_fc{i}.{x}") for i in (1, 2) for x in WB]
+
+    def _between(self, count):
+        """For count places in a row over the whole table: the two next to each, and how far it is
+        from the first to the second."""
+        at = np.arange(count) * ((self.side - 1) / max(count - 1, 1))
+        first = at.astype(int)
+        return first, np.minimum(first + 1, self.side - 1), (at - first).astype(np.float32)
+
+    def encode(self, picture) -> np.ndarray:
+        rows, columns, k = picture.rows, picture.columns, self.pool
+        n = rows * columns
+        first, second, far = self._between(rows)
+        far = far[:, None, None]
+        table = self.places[first] * (1 - far) + self.places[second] * far
+        first, second, far = self._between(columns)
+        far = far[:, None]
+        places = table[:, first] * (1 - far) + table[:, second] * far
+        y, x = np.divmod(np.arange(n), columns)
+        half = self.head // 2
+        self.turns.array(np.float32, n, half, 2)[:] = turns(
+            np.stack([y, x], 1), (half, half), self.theta
+        )
+        h = (2 * picture.patches() - 1) @ self.embed + self.bias + places.reshape(n, -1)
+        h = layer_norm(self._run(h), *self.norm, self.eps)
+        h = h.reshape(rows // k, k, columns // k, k, -1).swapaxes(1, 2)
+        first, first_bias, second, second_bias = self.merge
+        h = gelu(h.reshape(picture.tokens, -1) @ first.T + first_bias)
+        return (h @ second.T + second_bias).astype(np.float32)
 
 
 class Patches:
@@ -491,6 +624,19 @@ def unsupported(config):
             and side % math.isqrt(config.get("mm_tokens_per_image", 256)) == 0
         )
         return None if simple else "this vision tower has a shape that is not supported"
+    if config.get("model_type") in QWEN and v.get("model_type") in QWEN:
+        rope = config["text_config"].get("rope_parameters") or {}
+        dim, heads = v["hidden_size"], v["num_heads"]
+        simple = (
+            v.get("hidden_act", "gelu_pytorch_tanh") == "gelu_pytorch_tanh"
+            and not v.get("deepstack_visual_indexes")
+            and v.get("temporal_patch_size", 2) == 2
+            and dim % 64 == 0
+            and dim // heads % 8 == 0
+            and rope.get("mrope_interleaved")
+            and rope.get("mrope_section") == [11, 11, 10]
+        )
+        return None if simple else "this vision tower has a shape that is not supported"
     if v.get("model_type") != "gemma4_vision" or config.get("model_type") != "gemma4":
         return "images are not supported with this model yet"
     if v.get("use_clipped_linears"):
@@ -520,15 +666,18 @@ def deaf(config):
 
 def tower_of(config):
     """The class that encodes the images and sounds of a model."""
+    if config["model_type"] in QWEN:
+        return Grid
     return {"gemma4_unified": Patches, "gemma3": Siglip}.get(config["model_type"], Tower)
 
 
-def tower_bytes(path) -> int:
+def tower_bytes(path, image_tokens=USUAL_TOKENS) -> int:
     """About how much memory the images and sounds of a model take, or 0 without any."""
     config = json.loads((Path(path) / "config.json").read_text())
     if unsupported(config) and deaf(config):
         return 0
-    return tower_of(config).bytes_needed(path)
+    options = {"most": image_tokens} if config["model_type"] in QWEN else {}
+    return tower_of(config).bytes_needed(path, **options)
 
 
 # ---------------------------------------------------------------- messages
@@ -620,12 +769,15 @@ class Senses:
         else:
             self.config = json.loads((Path(path) / "config.json").read_text())
             self.reasons = {"image": unsupported(self.config), "audio": deaf(self.config)}
+        self.qwen = self.config.get("model_type") in QWEN
         if not model.can_see:
-            for kind, reason in self.reasons.items():
-                self.reasons[kind] = reason or (
-                    "there is not enough memory for images and sound: lower the context "
-                    "(--max-context) or the size of the KV cache (--kv-gb)"
-                )
+            why = (
+                "there is not enough memory for images and sound: lower the context "
+                "(--max-context) or the size of the KV cache (--kv-gb)"
+            )
+            if not model.image_tokens:
+                why = "images and sound are turned off (--image-tokens 0)"
+            self.reasons = {kind: reason or why for kind, reason in self.reasons.items()}
         self._tower = None
         self._lock = threading.Lock()
         self._known = OrderedDict()  # digest -> vectors, last used last
@@ -638,7 +790,10 @@ class Senses:
             piece = self.config["audio_config"]["audio_samples_per_token"]
             return Sound(self._samples(source), piece)
         v = self.config["vision_config"]
-        if "model_patch_size" in v:
+        if self.qwen:
+            most = self.model.image_tokens
+            sizes = v["patch_size"], v["spatial_merge_size"], most, None, LEAST_TOKENS
+        elif "model_patch_size" in v:
             sizes = v["model_patch_size"], 1, v["num_soft_tokens"]
         elif "image_size" in v:
             tokens = self.config.get("mm_tokens_per_image", 256)
@@ -670,8 +825,9 @@ class Senses:
             vectors = self._known.pop(item.digest, None)
             if vectors is None:
                 if self._tower is None:
+                    options = {"most": self.model.image_tokens} if self.qwen else {}
                     make = tower_of(self.config)
-                    self._tower = make(self.path, self.model.config.tensor)
+                    self._tower = make(self.path, self.model.config.tensor, **options)
                 make = self._tower.hear if isinstance(item, Sound) else self._tower.encode
                 vectors = self.model.stored(make(item))
             self._known[item.digest] = vectors
@@ -698,6 +854,9 @@ class Senses:
         parts = []
         for (kind, _), item in zip(media, items):
             begin, one, end = tokens_of[kind]
+            if self.qwen:  # the template has the tokens around it
+                parts.append((text.tokenizer.id_to_token(one), "", [one] * item.tokens))
+                continue
             # In Gemma 3, the template writes the first token, and newlines belong around it all.
             old = self.config["model_type"] == "gemma3"
             mark = text.tokenizer.id_to_token(begin if old else one)
@@ -706,8 +865,11 @@ class Senses:
         tokens, starts = text.encode_media(messages, parts, **kwargs)
         if len(tokens) >= limit:  # before the work is done
             raise ValueError(f"the prompt has {len(tokens)} tokens, the limit is {limit - 1}")
-        inserts = [
-            Insert(start + 1, self._encode(item), item.digest, not isinstance(item, Sound))
-            for start, item in zip(starts, items)
-        ]
+        inserts = []
+        for start, item in zip(starts, items):
+            vectors = self._encode(item)
+            if self.qwen:
+                inserts.append(Insert(start, vectors, item.digest, False, item.grid))
+            else:
+                inserts.append(Insert(start + 1, vectors, item.digest, not isinstance(item, Sound)))
         return tokens, inserts
