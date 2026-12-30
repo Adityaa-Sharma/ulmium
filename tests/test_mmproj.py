@@ -510,6 +510,18 @@ def test_find(tmp_path, monkeypatch):
     with pytest.raises(EngineError, match="like 'F64'"):
         mmproj.find("a/b:F64", model)
 
+    def offline(self, name):
+        raise ConnectionError("offline")
+
+    monkeypatch.setattr(Api, "list_repo_files", offline)
+    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_CACHE", str(tmp_path))
+    with pytest.raises(ConnectionError):
+        mmproj.find("a/b", model)
+    here = tmp_path / "models--a--b" / "snapshots" / "2b" / "mmproj-F16.gguf"
+    here.parent.mkdir(parents=True)
+    here.touch()
+    assert mmproj.find("a/b", model) == here
+
 
 @mac
 def test_chat(tmp_path, monkeypatch):

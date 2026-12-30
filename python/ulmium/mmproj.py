@@ -523,10 +523,21 @@ def find(wanted: str | None, model: Path) -> Path | None:
         return path / name
     if path.suffix == ".gguf" and ":" not in wanted:
         raise EngineError(f"there is no file {wanted}")
-    from huggingface_hub import HfApi, hf_hub_download
+    from huggingface_hub import HfApi, constants, hf_hub_download
+    from huggingface_hub.errors import HfHubHTTPError
 
     repository, _, part = wanted.partition(":")
-    name = choose(HfApi().list_repo_files(repository), part)
+    try:
+        name = choose(HfApi().list_repo_files(repository), part)
+    except (HfHubHTTPError, ValueError):
+        raise
+    except Exception:  # there are many ways to be offline. It may be here already
+        cached = Path(constants.HF_HUB_CACHE, f"models--{repository.replace('/', '--')}")
+        found = {f.name: f for f in cached.glob("snapshots/*/*.gguf")}
+        name = choose(list(found), part)
+        if name:
+            return found[name]
+        raise
     if not name:
         raise EngineError(f"{repository} has no mmproj file" + (f" like {part!r}" if part else ""))
     return Path(hf_hub_download(repository, name))

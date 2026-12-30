@@ -150,7 +150,7 @@ Sound works the same way, with `{"type": "input_audio", "input_audio": {"data": 
   takes about 1 second with 1,024 tokens, 4 with 2,048 and 19 with 4,096 on an M6.
 - With Mistral, it is one for every 28 by 28 pixels, with the same limit, and larger images than
   1,540 pixels are always scaled down.
-- Images with Mistral Small and Qwen4 were tested only with small random models yet. Some MLX files
+- With Mistral Small, we ran only the vision part on its own yet, not whole answers. Some MLX files
   have no vision part, such as those of Mistral Small 3.2 from mlx-community, and then only text
   works.
 - What a model needs for images is loaded with the first one: 1.1 GB for Gemma 3 and Qwen,
