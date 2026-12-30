@@ -265,7 +265,8 @@ turns in memory, as they don't fit in 32 GB together.
 
 ## Models
 
-Ulmium loads 4-bit and 8-bit MLX checkpoints of these families of language models.
+Ulmium loads 4-bit and 8-bit MLX checkpoints of these families of language models, and
+[GGUF files](#gguf-files) of most of them.
 
 | Family | Run on our Mac |
 |---|---|
@@ -291,6 +292,30 @@ And these models for images and videos:
 | LTX-2.3, distilled | `dgrauet/ltx-2.3-mlx-q8` | videos with sound |
 
 Read the licenses of the models before you use them: that of LTX-2.3 has conditions for companies.
+
+### GGUF files
+
+Give the path of a file, or a repository on Hugging Face with the file you want after a colon:
+
+```sh
+ulmium serve unsloth/Qwen3-14B-GGUF:Q4_0
+ulmium generate ~/models/Qwen3-14B-Q4_K_M.gguf "Why is the sky blue?"
+```
+
+Without the colon, Ulmium takes Q4_K_M, or else Q4_0. The settings, the tokenizer and the chat
+template come from the file. If a model is split into several files, give any of them.
+
+- **Models:** Llama, Mistral 7B, Qwen2 and 2.5, Qwen3, Qwen3.5 to 3.8, Gemma 3 and Gemma 4, with
+  their mixtures of experts. gpt-oss, Qwen4 and Mistral Small 3 work only as MLX checkpoints, and
+  so do questions about images and sound.
+- **Weights:** Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0, F16, BF16 and F32, in any mix.
+  Files with 2-bit or 3-bit weights, or with the IQ types, are refused.
+- **Memory:** weights are converted while they load. In Q4_0 files they take 4.5 bits each with
+  their scales, and in Q8_0 files 8.5. Q4_1 and Q4_K take 5 bits. Q5_1 and Q5_K take 9, and
+  Q5_0 8.5. Q6_K and the types without quantization are rounded to 8 bits, and take 8.5.
+- **Speed:** Q4_0 is the fastest. Qwen3-14B in Q4_0 reads a prompt of 1024 tokens 1.9 times as
+  fast as in llama.cpp, and generates about as fast (17.4 and 17.2 tokens per second). The 4-bit
+  MLX checkpoint is a bit faster still: 6% for prompts, 5% for one answer, and 17% for 8 at once.
 
 ## How it works
 
@@ -321,9 +346,9 @@ Read the licenses of the models before you use them: that of LTX-2.3 has conditi
 
 Ulmium is young and changes quickly. These are missing:
 
-- GGUF files. For those, use llama.cpp.
-- Prompts with images for models other than Gemma 4 12B and 26B-A4B, and prompts with sound for
-  models other than the 12B
+- GGUF files with 2-bit or 3-bit weights, or of gpt-oss, Qwen4 and Mistral Small 3
+- Prompts with images for models other than Gemma 4 12B and 26B-A4B, prompts with sound for
+  models other than the 12B, and either of them with GGUF files
 - Changing images, starting videos from an image, and LoRAs
 - Images and videos through the server
 - Reranking models, and embedding models that average their tokens

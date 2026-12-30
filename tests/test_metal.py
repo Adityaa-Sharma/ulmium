@@ -22,6 +22,7 @@ VOCAB, DIM, HIDDEN, LAYERS, HEAD_DIM = 256, 128, 320, 2, 64
 GEMMA3_SCALAR = 168  # its attention scores are divided by the root of this
 SOFTCAP = 100.0  # of Gemma's logits, which come to 100 without it
 CELL = 128  # elements of a head in linear attention
+NEAR = 0.01  # how far a product may be from the reference
 
 
 def bfloat(a):
@@ -33,9 +34,9 @@ def from_bfloat(a):
     return (a.astype(np.uint32) << 16).view(np.float32)
 
 
-def to_int8(x):
-    """Rounds every group of 64 values to 127 steps either side of zero."""
-    groups = x.reshape(len(x), -1, 64)
+def to_int8(x, group):
+    """Rounds every group of values to 127 steps either side of zero."""
+    groups = x.reshape(len(x), -1, group)
     step = np.abs(groups).max(-1, keepdims=True) / 127
     return (np.rint(groups / np.where(step > 0, step, 1)) * step).reshape(x.shape)
 
@@ -52,6 +53,7 @@ class Checkpoint:
     """Writes a random checkpoint and keeps the dequantized weights."""
 
     stretch = 1.0  # how much longer YaRN makes queries and keys
+    unrounded = frozenset()  # matrices whose input always keeps 16 bits
     swap = False  # whether experts that are a close call go the other way
     images = ()  # the first token and the vectors of every image
 
@@ -292,7 +294,7 @@ class Checkpoint:
 
         def linear(x, name, rows=slice(None), expert=...):
             if rounded is not None:
-                x = np.where(np.asarray(rounded)[rows, None], to_int8(x), x)
+                x = np.where(np.asarray(rounded)[rows, None], to_int8(x, self.group), x)
             return x @ w[name][expert].T
 
         h = w["model.embed_tokens"][tokens] * (np.sqrt(DIM) if self.gemma else 1)
@@ -851,7 +853,7 @@ class Qwen4(Hybrid):
 
         def linear(x, name, rows=slice(None), expert=...):
             if rounded is not None:
-                x = np.where(np.asarray(rounded)[rows, None], to_int8(x), x)
+                x = np.where(np.asarray(rounded)[rows, None], to_int8(x, self.group), x)
             return x @ w[name][expert].T
 
         h = np.repeat(w["model.embed_tokens"][tokens][:, None], self.STREAMS, 1)
@@ -989,7 +991,9 @@ def loaded(request, tmp_path, path):
         model.close()
         pytest.skip("this GPU or macOS version has no neural accelerators")
     assert model.uses_tensor == path["tensor"], "the neural accelerator kernels did not build"
-    fits = checkpoint.bits == 4 and checkpoint.group == 64 and not isinstance(checkpoint, GptOss)
+    fits = (
+        checkpoint.bits == 4 and checkpoint.group in (32, 64) and not isinstance(checkpoint, GptOss)
+    )
     assert model.uses_int8 == (path["int8"] and fits), "the 8-bit kernels are off"
     yield checkpoint, model
     model.close()
@@ -1038,13 +1042,16 @@ def test_multiply(loaded, n):
         got = run(model, checkpoint.kind, name, stored, len(w))
         want = x @ w.T
         exact = name in ("gate", "up", "router", "fade", "rate")  # see test_mlp for the first two
+        exact = exact or f"model.layers.0.{full}" in checkpoint.unrounded
         rows = None if exact else rounded(model, n)
         if rows is not None and rows.any():
             # The rounding error only meets the part of a weight above the 8th level.
-            middle = np.repeat(checkpoint.middle[f"model.layers.0.{full}"], 64, axis=1)
-            want = want + ((to_int8(x) - x) * rows[:, None]) @ (w - middle).T
+            middle = np.repeat(
+                checkpoint.middle[f"model.layers.0.{full}"], checkpoint.group, axis=1
+            )
+            want = want + ((to_int8(x, checkpoint.group) - x) * rows[:, None]) @ (w - middle).T
         error = np.abs(got - want).max(1) / np.abs(want).max(1)
-        assert error.max() < 0.01, f"{name}: relative error {error.max():.4f}"
+        assert error.max() < NEAR, f"{name}: relative error {error.max():.4f}"
 
 
 def run(model, kind, name, x, out):
@@ -1061,7 +1068,7 @@ def test_mlp(loaded, n):
     x = np.random.default_rng(n).normal(size=(n, DIM))
     _, x = checkpoint.small(x.astype(np.float32))
     # Leave out values halfway between two integers, which may round either way.
-    groups = x.reshape(n, -1, 64)
+    groups = x.reshape(n, -1, checkpoint.group)
     codes = groups * 127 / np.abs(groups).max(-1, keepdims=True)
     x[(np.abs(codes % 1 - 0.5) < 1e-4).reshape(x.shape)] = 0
     stored, x = checkpoint.small(x)
@@ -1070,9 +1077,9 @@ def test_mlp(loaded, n):
     # The engine rounds with exact sums, which adds back the error's share of the bias.
     def linear(x, name, rows, expert):
         w = checkpoint.w[name][expert].T
-        if mask is None:
+        if mask is None or name in checkpoint.unrounded:
             return x @ w
-        near = np.where(mask[rows, None], to_int8(x), x)
+        near = np.where(mask[rows, None], to_int8(x, checkpoint.group), x)
         middle = np.repeat(checkpoint.middle[name][expert], checkpoint.group, axis=-1).T
         return x @ w + (near - x) @ (w - middle)
 
@@ -1084,7 +1091,7 @@ def test_mlp(loaded, n):
     for name, want in wants.items():
         got = run(model, checkpoint.kind, name, stored, DIM)
         error = np.abs(got - want).max(1) / np.abs(want).max(1)
-        assert error.max() < 0.01, f"{name}: relative error {error.max():.4f}"
+        assert error.max() < NEAR, f"{name}: relative error {error.max():.4f}"
 
 
 def table(model, *blocks):

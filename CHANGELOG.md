@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- GGUF files of Llama, Mistral 7B, Qwen2 to Qwen3.8, Gemma 3 and Gemma 4, with weights of 4 to 8
+  bits. `ulmium serve unsloth/Qwen3-14B-GGUF:Q4_0` picks a file from a repository, and a path to a
+  file works too.
 - Gemma 4 12B runs.
 - Gemma 4 12B and 26B-A4B answer questions about images, and the 12B also about sound, in
   `/v1/chat/completions` and with the new `LLM.chat`.

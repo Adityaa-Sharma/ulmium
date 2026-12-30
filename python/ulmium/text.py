@@ -11,6 +11,7 @@ from jinja2.ext import Extension, loopcontrols
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
+from . import gguf
 from .tools import CLOSE, OPEN, QUOTE, with_objects
 
 
@@ -45,14 +46,21 @@ CALL_MARKS += ("<|python_tag|>", "<|constrain|>")
 
 
 class Text:
-    def __init__(self, path: str | Path):
-        path = Path(path)
-        self.file = str(path / "tokenizer.json")
-        self.tokenizer = Tokenizer.from_file(self.file).compile()
-        cfg = self._read(path / "tokenizer_config.json")
-        generation = self._read(path / "generation_config.json")
-        eos = generation.get("eos_token_id") or self._read(path / "config.json").get("eos_token_id")
-        ids = set(eos if isinstance(eos, list) else [] if eos is None else [eos])
+    def __init__(self, path: str | Path | gguf.File):
+        if isinstance(path, gguf.File) or str(path).endswith(".gguf"):
+            source = path if isinstance(path, gguf.File) else gguf.File(path)
+            self.json, cfg, ids = source.tokenizer()
+        else:
+            path = Path(path)
+            self.json = (path / "tokenizer.json").read_text()
+            cfg = self._read(path / "tokenizer_config.json")
+            if (path / "chat_template.jinja").exists():
+                cfg["chat_template"] = (path / "chat_template.jinja").read_text()
+            generation = self._read(path / "generation_config.json")
+            eos = generation.get("eos_token_id")
+            eos = eos or self._read(path / "config.json").get("eos_token_id")
+            ids = set(eos if isinstance(eos, list) else [] if eos is None else [eos])
+        self.tokenizer = Tokenizer.from_str(self.json).compile()
         self.special = {}
         for name in ("bos_token", "eos_token"):
             token = cfg.get(name)
@@ -78,8 +86,6 @@ class Text:
         template = cfg.get("chat_template")
         if isinstance(template, list):
             template = {t["name"]: t["template"] for t in template}.get("default")
-        if (path / "chat_template.jinja").exists():
-            template = (path / "chat_template.jinja").read_text()
         self.template = None
         self.calls = self._call_format(template or "")  # how it writes tool calls, if it can
         found = {self.tokenizer.token_to_id(mark): mark for mark in CALL_MARKS}
