@@ -333,8 +333,8 @@ ulmium bench mlx-community/Qwen3-0.6B-4bit      # speed at batch 1, 8 and 16
 ```
 
 `csrc/` holds the kernels and the Objective-C++ core. `python/ulmium/` holds the scheduler, the
-block pool, the tokenizer, the server and the parts that read images. Run the install again after changing anything in
-`csrc/`. The Metal tests compare logits with a plain NumPy version of the model.
+block pool, the tokenizer, the server and the parts that read images. Run the install again after
+changing anything in `csrc/`. The Metal tests compare logits with a plain NumPy version of the model.
 `python docs/charts.py` draws the charts again, and `python docs/recording.py` records the
 terminal.
 
