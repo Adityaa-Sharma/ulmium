@@ -54,6 +54,7 @@ class Checkpoint:
     stretch = 1.0  # how much longer YaRN makes queries and keys
     swap = False  # whether experts that are a close call go the other way
     images = ()  # the first token and the vectors of every image
+    places = None  # [token][3] in time, height and width, if they are not the positions
 
     def swapped(self, tokens, what="forward"):
         """What comes out if every close call between experts goes the other way, or None if that
@@ -328,7 +329,8 @@ class Checkpoint:
                 freq[half if window else half // 4 :] = 0
             else:
                 freq = inverse_frequencies(self.cfg.get("text_config", self.cfg), head_dim)[:half]
-            angle = np.arange(n)[:, None] * freq
+            places = np.arange(n)[:, None] if self.places is None else self.places
+            angle = places[:, np.arange(half) % places.shape[1]] * freq
             cos, sin = np.cos(angle)[:, None], np.sin(angle)[:, None]
             a, b, rest = np.split(x, [half, 2 * half], axis=-1)
             return np.concatenate([a * cos - b * sin, a * sin + b * cos, rest], -1)
@@ -1164,6 +1166,57 @@ def test_images(tmp_path, path, case, cuts):
     checkpoint.images = ()
     near = None if masks[0] is None else checkpoint.forward(text, rounded(model, 40))[-1]
     close(model.logits(slot, 0), checkpoint.forward(text)[-1], near)
+    model.close()
+
+
+@pytest.mark.parametrize("cuts", [(), (10, 47), (3, 60, 61, 70), (48, 90)])
+@pytest.mark.parametrize("case", [*(case for case in HYBRIDS if "qwen4" not in case), "qwen3-4bit"])
+def test_places(tmp_path, path, case, cuts):
+    """Tokens of images have places in height and width, and the text after them goes on there."""
+    checkpoint = make(tmp_path, case)
+    model = Model(tmp_path, max_context=256, max_seqs=8, max_tokens=128, kv_gb=0.05, **path)
+    rng = np.random.default_rng(4)
+    tokens = rng.integers(0, VOCAB, 100)
+    size = np.sqrt((checkpoint.w["model.embed_tokens"] ** 2).mean() * DIM)
+    vectors = rng.normal(0, size, (40, DIM))
+    checkpoint.images = [(12, vectors)]
+    y, x = np.divmod(np.arange(40), 8)
+    image = 12 + np.stack([0 * x, y, x], 1)
+    after = np.arange(20, 68)[:, None].repeat(3, 1)
+    places = np.concatenate([np.arange(12)[:, None].repeat(3, 1), image, after])
+    checkpoint.places = places
+    spans = list(zip((0, *cuts), (*cuts, 100)))
+    want = checkpoint.forward(tokens)
+    masks = [rounded(model, end - start) for start, end in spans]
+    near = None if masks[0] is None else checkpoint.forward(tokens, np.concatenate(masks))
+    checkpoint.places = None
+    assert np.abs(checkpoint.forward(tokens)[-1] - want[-1]).max() > 0.01  # they matter
+    checkpoint.images = ()
+    text = rng.integers(0, VOCAB, 40)
+    alone = checkpoint.forward(text)
+    for start, end in spans:
+        pos = np.arange(start, end)
+        rows = pos[(pos >= 12) & (pos < 52)]
+        # Another sequence in the same step, which has no images
+        n = min(5, 128 - len(pos))
+        slot = model.submit(
+            [*tokens[pos], *text[:n]], [*pos, *range(n)], [0] * len(pos) + [1] * n,
+            np.concatenate([table(model, 5, 2, 9, 0), table(model, 7)]),
+            [len(pos) - 1, len(pos) + n - 1], [0] * 2, [0] * 2,
+            given=(rows - start, model.stored(vectors[rows - 12]), None),
+            places=[*places[pos], *([i] * 3 for i in range(n))],
+        )  # fmt: skip
+        model.wait(slot, 2)
+        close(model.logits(slot, 0), want[end - 1], None if near is None else near[end - 1])
+        if near is None:
+            close(model.logits(slot, 1), alone[n - 1])
+    # Places that are the positions change nothing at all.
+    out = []
+    for more in ({}, {"places": np.arange(40)[:, None].repeat(3, 1)}):
+        slot = model.submit(text, range(40), [0] * 40, table(model, 3, 4), [39], [0], [0], **more)
+        model.wait(slot, 1)
+        out.append(model.logits(slot, 0).copy())
+    np.testing.assert_array_equal(*out)
     model.close()
 
 

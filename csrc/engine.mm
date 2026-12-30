@@ -148,9 +148,11 @@ struct Slot {
   int few = 0;  // the most tokens of a sequence, if that is few and no state has to be kept
   bool long_singles = false;  // whether they have many tokens before them
   bool chooses = false;       // whether a token has more before it than full attention reads
-  id<MTLBuffer> given = nil, given_rows = nil, ahead_ends = nil;  // made when first needed
+  // Made when first needed.
+  id<MTLBuffer> given = nil, given_rows = nil, ahead_ends = nil, places = nil;
   int n_given = 0;
   bool ahead = false;  // whether a token sees others after it
+  bool placed = false;  // whether places is in use
   id<MTLBuffer> looked = nil;  // the rows of its tokens
   uint64_t looked_up = 0;      // the event has this value once they are there
   std::atomic<bool> lost{false};  // could not read them

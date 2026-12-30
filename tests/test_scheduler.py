@@ -85,8 +85,9 @@ class FakeModel:
         c.blocks = blocks
 
     def submit(
-        self, tokens, pos, seq, tables, rows, temps, seeds, hidden_rows=(), states=(), given=None
-    ):
+        self, tokens, pos, seq, tables, rows, temps, seeds, hidden_rows=(), states=(), given=None,
+        places=None,
+    ):  # fmt: skip
         c = self.config
         assert len(rows) == len(temps) == len(seeds)
         self.seeds += [int(s) for s in seeds]
@@ -355,6 +356,87 @@ def test_images_stay_whole(seed):
     assert_no_leak(scheduler)
 
 
+class Placing(FakeModel):
+    """Remembers where the tokens before each of its answers were for the rotary embedding."""
+
+    def __init__(self, **options):
+        super().__init__(**options)
+        self.placed = np.full((*self.kv.shape, 3), -1)
+        self.seen = {}
+
+    def submit(self, tokens, pos, seq, tables, rows, *args, places=None, **options):
+        size = self.config.block_tokens
+        if places is None:
+            places = np.repeat(np.array(pos)[:, None], 3, 1)
+        blocks = [tables[s][p // size] for s, p in zip(seq, pos)]
+        self.placed[blocks, np.array(pos) % size] = places
+        slot = super().submit(tokens, pos, seq, tables, rows, *args, **options)
+        for row in rows:
+            at = np.arange(pos[row] + 1)
+            where = tables[seq[row]][at // size], at % size
+            text = tuple(int(t) for t in self.kv[where])
+            self.seen.setdefault(text, set()).add(tuple(map(tuple, self.placed[where].tolist())))
+        return slot
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_places_of_images(seed):
+    """They stay the same with steps of any size, with reused beginnings and after a restart."""
+    rng = random.Random(seed)
+    states = rng.choice([0, 12])
+    model = Placing(
+        blocks=rng.choice([17, 64]), max_tokens=rng.choice([5, 16, 64]), max_outputs=4,
+        states=states,
+    )  # fmt: skip
+    scheduler = Scheduler(model, rng.choice([1, 2, 3]))
+    grids = [(1, 1), (2, 6), (6, 2), (3, 3)]
+    requests = []
+    for _ in range(15):
+        prompt, real, images, places, place = [], [], [], [], 0
+        for _ in range(rng.randint(0, 4)):
+            count = rng.randint(0, 5)
+            prompt += range(count)
+            real += range(count)
+            places += [(place + i,) * 3 for i in range(count)]
+            place += count
+            if rng.random() < 0.6:
+                grid = rows, columns = rng.choice(grids)
+                size = rows * columns
+                # Those of the same size have the same vectors, but not the same digest.
+                part = Insert(
+                    len(prompt), np.full((size, DIM), size), repr(grid).encode(), False, grid
+                )
+                images.append(part)
+                prompt += [0] * size
+                real += [size] * size
+                places += [
+                    (place, place + y, place + x) for y in range(rows) for x in range(columns)
+                ]
+                place += max(grid)
+        prompt, real, places = [*prompt, 1], [*real, 1], [*places, (place,) * 3]
+        r = Request(prompt, rng.randint(1, 12), inserts=images)
+        requests.append((r, real, places + [(place + i,) * 3 for i in range(1, 13)]))
+    for some in (requests[:8], requests[8:]):
+        run(scheduler, [r for r, _, _ in some])
+    wanted = {}
+    for r, real, places in requests:
+        assert r.output == expected(real, r.max_tokens)
+        for i in range(len(r.output)):
+            text = (*real, *r.output[:i])
+            wanted.setdefault(text, set()).add(tuple(places[: len(text)]))
+    assert all(model.seen[text] == where for text, where in wanted.items())
+    assert_no_leak(scheduler)
+
+
+def test_text_has_no_places():
+    """Steps without images do what they always did."""
+    model = FakeModel()
+    submit, given = model.submit, []
+    model.submit = lambda *args, **more: given.append(more) or submit(*args, **more)
+    run(Scheduler(model), [Request([1, 2, 3], 5), Request([4] * 30, 2)])
+    assert given and not any(given)
+
+
 def test_images_are_reused():
     model = FakeModel()
     scheduler = Scheduler(model)
@@ -407,6 +489,8 @@ def test_bad_images():
         images = [Insert(start, vectors, b"") for start in starts]
         with pytest.raises(ValueError, match="do not fit"):
             scheduler.add(Request([1] * 4, inserts=images))
+    with pytest.raises(ValueError, match="rows and columns"):
+        scheduler.add(Request([1] * 4, inserts=[Insert(0, vectors, b"", False, (2, 3))]))
 
 
 def test_no_guesses_after_images():
