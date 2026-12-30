@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Gemma 4 26B-A4B answers questions about images, in `/v1/chat/completions` and with the new
+  `LLM.chat`.
+- Messages with images, videos or sound that a model cannot use are now an error. Before, some chat
+  templates left them out without a word.
+- Pillow is a new dependency.
+
 ## 0.2.0
 
 More models, answers that follow a JSON schema, tool calls, and single answers of large Qwen models
