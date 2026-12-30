@@ -91,6 +91,7 @@ def _library():
         ("ulm_set_tensor", i, [p, s, i, C.c_uint64, C.c_uint64]),
         ("ulm_set_data", i, [p, s, p, C.c_uint64]),
         ("ulm_set_ggml", i, [p, s, i, C.c_uint64, i, i, i, p, p, i, i]),
+        ("ulm_set_ggml_table", i, [p, s, i, C.c_uint64, i, i, C.c_uint64, C.c_uint64]),
         ("ulm_finalize", i, [p]),
         ("ulm_grow", i, [p, i]),
         ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p, i, p, p, i, p, p, p, p, p]),
@@ -606,6 +607,7 @@ class Model:
         guesser: str | Path | None = None,
         answers: tuple[int, int] | None = None,
         image_tokens: int = 1024,
+        projector=None,
     ):
         """tensor=False keeps to the kernels for GPUs without neural accelerators.
 
@@ -617,13 +619,15 @@ class Model:
         image_tokens is how many an image can have with Qwen3.5 and later. Larger ones are scaled
         down. Other models have a limit of their own. With 0, no model takes images or sound, and
         the memory for that is free for the KV cache.
+        projector is what a model in GGUF format sees and hears with, see mmproj.py.
         """
         self._handle = None
         source = weights = None
         if isinstance(path, gguf.File) or str(path).endswith(".gguf"):
             source = path if isinstance(path, gguf.File) else gguf.File(path)
             weights = source.weights()
-            cfg = source.config() | {"quantization": weights.quantization}
+            cfg = projector.config["text_config"] if projector else source.config()
+            cfg = cfg | {"quantization": weights.quantization}
         else:
             path = Path(path)
             cfg = json.loads((path / "config.json").read_text())
@@ -649,7 +653,8 @@ class Model:
             cfg = gemma3_config(cfg)
         quant = cfg.get("quantization") or cfg.get("quantization_config") or {}
         if gpt_oss:
-            cfg, quant = gpt_oss_config(cfg)
+            if not source:
+                cfg, quant = gpt_oss_config(cfg)
             int8 = False  # its experts have no kernels for that yet
         if cfg.get("attention_bias") or cfg.get("mlp_bias"):
             raise EngineError("models with bias terms are not supported yet")
@@ -837,7 +842,8 @@ class Model:
                 f"an image can have {LEAST_TOKENS} to {MOST_TOKENS} tokens, or 0 for no images"
             )
         self.image_tokens = image_tokens
-        self.tower_bytes = 0 if source or not image_tokens else tower_bytes(path, image_tokens)
+        senses = projector if source else path
+        self.tower_bytes = tower_bytes(senses, image_tokens) if senses and image_tokens else 0
         self._plan(size, tables, block_bytes, max_seqs, kv_gb, layer_kinds.count(-1), reserved)
         kernels = (HERE / "kernels.metal").read_bytes()
         freq = np.concatenate(
@@ -913,6 +919,20 @@ class Model:
         for name, vector in weights.vectors.items():
             self._check(
                 lib.ulm_set_data(self._handle, name.encode(), vector.ctypes.data, vector.nbytes)
+            )
+        for name, (m, first) in weights.tables.items():
+            t, (rows, columns) = m.tensor, m.shape
+            self._check(
+                lib.ulm_set_ggml_table(
+                    self._handle,
+                    name.encode(),
+                    files[t.file],
+                    t.offset,
+                    t.type,
+                    columns,
+                    first,
+                    rows,
+                )
             )
         for name, m in weights.matrices.items():
             t, (rows, columns) = m.tensor, m.shape

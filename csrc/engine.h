@@ -126,9 +126,14 @@ int ulm_set_data(ulm_engine* e, const char* name, const void* data, uint64_t siz
 // offset from data_start. type is its ggml_type. Row i was from_row[i] in the file, and the 32
 // columns from i * 32 on were those from from_columns[i] * 32 on. Null is for the same order.
 // symmetric is for types whose code in the middle is always 0. The matrix gets no biases then.
+// MXFP4 keeps its tiny floats, and its scales take a byte.
 int ulm_set_ggml(ulm_engine* e, const char* name, int file, uint64_t offset, int type, int in,
                  int rows, const int32_t* from_row, const int32_t* from_columns, int bits,
                  int symmetric);
+// Names a table for lookups of [rows][in], whose first row is a later one of a matrix in a GGUF
+// file. It stays in the file.
+int ulm_set_ggml_table(ulm_engine* e, const char* name, int file, uint64_t offset, int type, int in,
+                       uint64_t first, uint64_t rows);
 // Loads the tensors, checks that every weight is present and compiles the pipelines.
 int ulm_finalize(ulm_engine* e);
 

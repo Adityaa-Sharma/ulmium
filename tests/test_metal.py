@@ -448,7 +448,18 @@ class SmallGemma(Checkpoint):
     def __init__(self, path, attention, shared, wide=1, size=64, heads=4, scale=0.1, kind="F16"):
         self.shared, self.wide, self.size, self.seen = shared, wide, size, {}
         super().__init__(
-            path, 4, True, kind, True, 64, heads, 2, scale, attention=attention, gemma=4
+            path,
+            4,
+            True,
+            kind,
+            True,
+            64,
+            heads,
+            2,
+            scale,
+            hidden=HIDDEN,
+            attention=attention,
+            gemma=4,
         )
 
     def make_gemma(self):
@@ -1182,6 +1193,8 @@ def test_mlp(loaded, n):
     for name, want in wants.items():
         got = run(model, checkpoint.kind, name, stored, DIM)
         error = np.abs(got - want).max(1) / np.abs(want).max(1)
+        if name == "experts":
+            error[checkpoint.tied] = 0  # rounding may pick another one
         assert error.max() < NEAR, f"{name}: relative error {error.max():.4f}"
 
 

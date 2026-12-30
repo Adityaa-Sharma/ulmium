@@ -11,13 +11,16 @@
 - `ulmium serve` for image and video models: `/v1/images/generations`, `/v1/images/edits` and jobs
   at `/v1/videos`, in the shape of OpenAI's API
 - FLUX.2 klein lets go of the memory for an image when it makes the next one.
-- GGUF files of Llama, Mistral 7B, Qwen2 to Qwen3.8, Gemma 3 and Gemma 4, with weights of 4 to 8
-  bits. `ulmium serve unsloth/Qwen3-14B-GGUF:Q4_0` picks a file from a repository, and a path to a
+- GGUF files of Llama, Mistral 7B and Small 3, Qwen2 to Qwen4, Gemma 3, Gemma 4 and gpt-oss, with
+  weights of 2 to 8 bits. `ulmium serve unsloth/Qwen3-14B-GGUF:Q4_0` picks a file from a repository, and a path to a
   file works too.
 - Gemma 4 12B runs.
 - Gemma 3, Gemma 4, Mistral Small 3.1 and 3.2, and Qwen3.5 to Qwen4 answer questions about images,
   and Gemma 4 E2B, E4B and 12B also about sound, in `/v1/chat/completions` and with the new
-  `LLM.chat`. Mistral Small and Qwen4 were tested only with small random models for this.
+  `LLM.chat`. With Mistral Small, whole answers about images were tested only with
+  small random models.
+- Images and sound work with GGUF files of these models too. What they need for that is in a file
+  whose name starts with mmproj: next to the model, or named with `--mmproj`.
 - `--image-tokens` sets how large images can be with Qwen and Mistral. With 0, no model takes images or sound,
   and the memory for that goes to text.
 - Gemma 4 E2B and E4B. The layers without a KV cache of their own leave out all prompt

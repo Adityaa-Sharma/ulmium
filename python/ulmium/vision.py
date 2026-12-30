@@ -15,10 +15,10 @@ from pathlib import Path
 
 import numpy as np
 
-from . import gguf
 from .diffusion import Checkpoint, turns
 from .engine import EngineError
 from .gpu import Gpu, Program
+from .mmproj import Projector
 from .scheduler import Insert
 from .wav import MOST_SECONDS, RATE, SoundError, read_wav
 
@@ -46,13 +46,19 @@ TOGETHER, LARGE = 4, 4096
 
 def read_config(path):
     """The config of a model. Some files of Mistral Small have a vision tower and do not say so,
-    and others say so and have none."""
+    and others say so and have none. For a model in GGUF format, path is its Projector."""
+    if isinstance(path, Projector):
+        return path.config
     config = json.loads((Path(path) / "config.json").read_text())
     if config.get("model_type") == "mistral3":
         v = config.pop("vision_config", None) or {}
         if Pixtral.names.format(0) + "attention_norm.weight" in Checkpoint(Path(path)):
             config["vision_config"] = PIXTRAL | v
     return config
+
+
+def open_checkpoint(path):
+    return path if isinstance(path, Projector) else Checkpoint(Path(path))
 
 
 class ImageError(ValueError):
@@ -161,7 +167,7 @@ class Picture:
 
 def matrix(checkpoint, name, inputs):
     """A matrix as 32-bit floats, also if MLX quantized it."""
-    if not checkpoint.quantized(name):
+    if isinstance(checkpoint, Projector) or not checkpoint.quantized(name):
         return checkpoint.read(name + ".weight")
     scales, biases = (checkpoint.read(f"{name}.{x}") for x in ("scales", "biases"))
     outputs, groups = scales.shape
@@ -222,9 +228,9 @@ class Tower:
     defines = ""  # more of them for the kernels
 
     def __init__(self, path, tensor=True):
-        """path is the folder of the whole model."""
+        """path is the folder of the whole model, or a Projector."""
         self.read_config(path)
-        self.checkpoint = c = Checkpoint(Path(path))
+        self.checkpoint = c = open_checkpoint(path)
         for name in [k for k in c.tensors if k.startswith("model.vision_tower.")]:
             c.tensors[name.removeprefix("model.")] = c.tensors.pop(name)
         self.gpu = Gpu()
@@ -296,7 +302,7 @@ class Tower:
         one of several parts with as many rows each."""
         if self.checkpoint.quantized(name):
             values = matrix(self.checkpoint, name, inputs)
-            return self._stored(values, outputs, inputs)
+            return self._stored(values[part * outputs :][:outputs], outputs, inputs)
         file, start, size, _, shape = self.checkpoint._find(name + self.linear)
         if list(shape) != [outputs * parts, inputs]:
             raise EngineError(f"{name} has the shape {shape}, not {[outputs, inputs]}")
@@ -933,8 +939,7 @@ class Patches:
     pieces of sound. That is little work, so the CPU does it."""
 
     def __init__(self, path, tensor=True):
-        path = Path(path)
-        c, config = Checkpoint(path), json.loads((path / "config.json").read_text())
+        c, config = open_checkpoint(path), read_config(path)
         v, a = config.get("vision_config"), config.get("audio_config")
         if v:
             inputs, dim = 3 * v["model_patch_size"] ** 2, v["mm_embed_dim"]
@@ -1187,13 +1192,13 @@ class Senses:
     """Encodes images and sounds for a language model. What that needs is loaded when the first
     one comes."""
 
-    def __init__(self, path, model):
+    def __init__(self, path, model, missing=None):
+        """path is a folder, or the Projector of a model in GGUF format. If that has none, missing
+        says why."""
         self.path, self.model = path, model
-        if isinstance(path, gguf.File):
+        if missing:
             self.config = {}
-            self.reasons = dict.fromkeys(
-                ("image", "audio"), "images and sound need an MLX checkpoint, not a GGUF file"
-            )
+            self.reasons = dict.fromkeys(("image", "audio"), missing)
         else:
             self.config = read_config(path)
             self.reasons = {"image": unsupported(self.config), "audio": deaf(self.config)}

@@ -153,7 +153,7 @@ kernel void make_layer_inputs(device const uchar* w [[buffer(0)]],
   for (int i = tid; i < LAYER_INPUT; i += 32) {
     const int k = first + i;
     const float own = float(scales[g + k / GROUP]) * float(unpack(row, k)) +
-                      float(biases[g + k / GROUP]);
+                      bias_at(scales, biases, g + k / GROUP);
     inputs[i] = T((own * sqrt(float(LAYER_INPUT)) + float(inputs[i]) * inv * float(weight[i])) *
                   M_SQRT1_2_F);
   }

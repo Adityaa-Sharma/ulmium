@@ -14,11 +14,14 @@ from pathlib import Path
 import numpy as np
 
 from .errors import EngineError
+from .ngrams import Ngrams
 
 GROUP = 32  # weights that share a scale, once they are in the engine
 CELL = 128  # the size of a head in linear attention
 
-F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q4_K, Q5_K, Q6_K, BF16 = 0, 1, 2, 3, 6, 7, 8, 12, 13, 14, 30
+F32, F16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0 = 0, 1, 2, 3, 6, 7, 8
+Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ2_XXS, IQ2_XS = 10, 11, 12, 13, 14, 16, 17
+IQ3_XXS, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, BF16, MXFP4 = 18, 20, 21, 22, 23, 30, 39
 BLOCKS = {  # the weights in a block of each type, and its bytes
     F32: (1, 4),
     F16: (1, 2),
@@ -31,12 +34,21 @@ BLOCKS = {  # the weights in a block of each type, and its bytes
     Q4_K: (256, 144),
     Q5_K: (256, 176),
     Q6_K: (256, 210),
+    Q2_K: (256, 84),
+    Q3_K: (256, 110),
+    IQ2_XXS: (256, 66),
+    IQ2_XS: (256, 74),
+    IQ2_S: (256, 82),
+    IQ3_XXS: (256, 98),
+    IQ3_S: (256, 110),
+    IQ4_NL: (32, 18),
+    IQ4_XS: (256, 136),
+    MXFP4: (32, 17),
 }
-FOUR_BITS = (Q4_0, Q4_1, Q4_K)
-WITH_BIASES = (Q4_1, Q4_K, Q5_1, Q5_K)  # the others only have scales
-OTHER_TYPES = {10: "Q2_K", 11: "Q3_K", 16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS", 19: "IQ1_S"}
-OTHER_TYPES |= {20: "IQ4_NL", 21: "IQ3_S", 22: "IQ3_M", 23: "IQ4_XS", 28: "F64", 29: "IQ1_M"}
-OTHER_TYPES |= {34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4"}
+FEW_BITS = (Q2_K, Q3_K, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S)  # 2 or 3, which become 4
+FOUR_BITS = (Q4_0, Q4_1, Q4_K, *FEW_BITS)
+WITH_BIASES = (Q4_1, Q4_K, Q5_1, Q5_K, *FEW_BITS)  # the others only have scales
+OTHER_TYPES = {19: "IQ1_S", 28: "F64", 29: "IQ1_M", 34: "TQ1_0", 35: "TQ2_0", MXFP4: "MXFP4"}
 
 TABLES = ("_proj", ".in_proj_qkv", ".in_proj_z")  # matrices that read prompts in 8 bits
 
@@ -64,6 +76,8 @@ ARCHITECTURES = {
     "qwen35moe": "qwen3_5_moe_text",
     "gemma3": "gemma3_text",
     "gemma4": "gemma4_text",
+    "gpt-oss": "gpt_oss",
+    "qwen4exp": "qwen4_moe_text",
 }
 
 
@@ -96,6 +110,8 @@ class Matrix:
 
     @property
     def scale_bytes(self) -> int:
+        if self.tensor.type == MXFP4:
+            return math.prod(self.shape) // GROUP
         return math.prod(self.shape) // GROUP * (2 if self.symmetric else 4)
 
     @property
@@ -109,13 +125,18 @@ class Weights:
 
     matrices: dict[str, Matrix] = field(default_factory=dict)
     vectors: dict[str, np.ndarray] = field(default_factory=dict)  # in bfloat16, but as uint16
+    # Tables whose rows are read when a token needs them, and the first one of each.
+    tables: dict[str, tuple[Matrix, int]] = field(default_factory=dict)
 
     @property
     def quantization(self) -> dict:
         """The bits that most weights have, and those of the others."""
         sizes = {4: 0, 8: 0}
         for m in self.matrices.values():
-            sizes[m.bits] += math.prod(m.shape)
+            if m.tensor.type != MXFP4:  # these have kernels of their own
+                sizes[m.bits] += math.prod(m.shape)
+        for m, _ in self.tables.values():
+            sizes[m.bits] += 1  # they take no memory, but need the kernels
         bits = max(sizes, key=sizes.get)
         other = 12 - bits
         return {
@@ -277,6 +298,8 @@ class File:
         """The settings as a config.json of Hugging Face has them."""
         heads, kv_heads = self.need("attention.head_count"), self.get("attention.head_count_kv")
         hidden = self.get("feed_forward_length")  # not there if there are only experts
+        if self.kind == "gemma4" and isinstance(hidden, list):
+            hidden = hidden[0]  # _gemma4 looks at the others
         if isinstance(heads, list) or isinstance(hidden, list):
             raise EngineError("layers of different sizes are not supported yet")
         dim, layers = self.need("embedding_length"), self.layers
@@ -297,15 +320,22 @@ class File:
         }
         if self.kind == "llama" and self.get("expert_count"):
             raise EngineError("Mixtral models are not supported yet")
-        if self.kind == "qwen3moe" or self.kind == "qwen35moe":
+        if self.kind in ("qwen3moe", "qwen35moe", "qwen4exp", "gpt-oss"):
             cfg |= {
                 "num_experts": self.need("expert_count"),
                 "num_experts_per_tok": self.need("expert_used_count"),
                 "moe_intermediate_size": self.need("expert_feed_forward_length"),
                 "norm_topk_prob": True,
             }
-        if self.kind.startswith("qwen35"):
+        if self.kind.startswith(LINEAR):
             cfg |= self._qwen35()
+        if self.kind == "qwen4exp":
+            cfg |= self._qwen4(cfg)
+        if self.kind == "gpt-oss":
+            cfg |= {
+                "sliding_window": self.need("attention.sliding_window"),
+                "layer_types": [("sliding", "full")[i % 2] + "_attention" for i in range(layers)],
+            }
         if self.kind == "gemma3":
             cfg |= self._gemma3(cfg)
         if self.kind == "gemma4":
@@ -326,6 +356,10 @@ class File:
                 "original_max_position_embeddings": self.need(
                     "rope.scaling.original_context_length"
                 ),
+                "beta_fast": self.get("rope.scaling.yarn_beta_fast"),
+                "beta_slow": self.get("rope.scaling.yarn_beta_slow"),
+                # The files leave this out. gpt-oss was trained without rounding.
+                "truncate": self.kind != "gpt-oss",
             }
         elif kind != "none":
             raise EngineError(f"unsupported rope scaling: {kind}")
@@ -336,7 +370,7 @@ class File:
     def _qwen35(self) -> dict:
         if self.need("ssm.state_size") != CELL:
             raise EngineError(f"linear attention with heads of {self.need('ssm.state_size')}")
-        linear = [f"blk.{i}.attn_qkv.weight" in self.tensors for i in range(self.layers)]
+        linear = [f"blk.{i}.ssm_a" in self.tensors for i in range(self.layers)]
         return {
             "layer_types": [("full", "linear")[i] + "_attention" for i in linear],
             "linear_num_key_heads": self.need("ssm.group_count"),
@@ -346,6 +380,35 @@ class File:
             "linear_conv_kernel_dim": self.need("ssm.conv_kernel"),
             "shared_expert_intermediate_size": self.get("expert_shared_feed_forward_length"),
         }
+
+    def _qwen4(self, cfg: dict) -> dict:
+        """What Qwen4 has besides the parts of Qwen3.6."""
+        full = [t == "full_attention" for t in self._qwen35()["layer_types"]]
+        pools = self.need("attention.compress_ratios")[: self.layers]
+        if len({p for p, f in zip(pools, full) if f}) != 1:
+            raise EngineError("full attention that is not selective is not supported yet")
+        tables = self.need("ple.head_vocab_sizes")
+        found = {
+            "hc_count": self.need("hyper_connection.count"),
+            "hc_lowrank": self.need("hyper_connection.low_rank"),
+            "indexer_n_heads": self.need("attention.indexer.head_count"),
+            "indexer_head_dim": self.need("attention.indexer.key_length"),
+            "indexer_kv_heads": 1,
+            "indexer_budget": self.need("attention.indexer.top_k"),
+            "indexer_compress_ratio": next(p for p, f in zip(pools, full) if f),
+            "ple_layer_ids": [i + 1 for i in self.need("ple.layers")],
+            "ple_conv_kernel_size": self.need("ple.conv_kernel"),
+            "ple_embed_dim": self.need("embedding_length_per_layer_input") * len(tables),
+            "ngram_size": self.need("ple.ngram_size"),
+            "heads_per_ngram": self.need("ple.heads_per_ngram"),
+            "ngram_vocab_size_base": tables[0],
+            "eos_token_id": self.need("ple.eos_token_id"),
+            "output_gate_type": "sigmoid",
+        }
+        ngrams = Ngrams(cfg | found)
+        if ngrams.tables != tables or ngrams.factors != self.need("ple.layer_multipliers"):
+            raise EngineError(f"{self.path} looks up tokens in a way that is not supported yet")
+        return found
 
     def _gemma3(self, cfg: dict) -> dict:
         # The largest one divides its attention scores by another number, which the files leave out.
@@ -363,9 +426,6 @@ class File:
         }
 
     def _gemma4(self) -> dict:
-        parts = "embedding_length_per_layer_input", "attention.shared_kv_layers"
-        if any(self.get(name) for name in parts):
-            raise EngineError("Gemma 4 E2B and E4B need an MLX checkpoint, not a GGUF file")
         sliding = self.need("attention.sliding_window_pattern")[: self.layers]
         kv_heads = self.need("attention.head_count_kv")
         if not isinstance(kv_heads, list):
@@ -376,11 +436,20 @@ class File:
         if any(len(kind) != 1 for kind in kinds):
             raise EngineError("layers of different sizes are not supported yet")
         wide, narrow = self.need("attention.key_length"), self.need("attention.key_length_swa")
-        shared = [
-            f"blk.{i}.attn_v.weight" not in self.tensors for i, s in enumerate(sliding) if not s
+        own = self.own_layers
+        same = [
+            f"blk.{i}.attn_v.weight" not in self.tensors
+            for i, s in enumerate(sliding[:own])
+            if not s
         ]
-        if any(shared) != all(shared):
+        if any(same) != all(same):
             raise EngineError("only some layers use their keys as values")
+        hidden = self.get("feed_forward_length")
+        if not isinstance(hidden, list):
+            hidden = [hidden] * self.layers
+        before, after = set(hidden[:own]), set(hidden[own : self.layers])
+        if len(before) != 1 or after not in (set(), before, {2 * hidden[0]}):
+            raise EngineError("layers of different sizes are not supported yet")
         cfg = {
             "layer_types": [("full", "sliding")[bool(s)] + "_attention" for s in sliding],
             "sliding_window": self.need("attention.sliding_window"),
@@ -388,7 +457,7 @@ class File:
             "global_head_dim": wide,
             "num_key_value_heads": kinds[0].pop(),
             "num_global_key_value_heads": kinds[1].pop(),
-            "attention_k_eq_v": all(shared),
+            "attention_k_eq_v": bool(same) and all(same),
             "final_logit_softcapping": self.get("final_logit_softcapping"),
             "rope_parameters": {
                 "full_attention": self._rope(wide),
@@ -398,6 +467,12 @@ class File:
                 },
             },
         }
+        if own < self.layers:  # E2B and E4B
+            cfg |= {
+                "num_kv_shared_layers": self.layers - own,
+                "use_double_wide_mlp": after != before,
+                "hidden_size_per_layer_input": self.need("embedding_length_per_layer_input"),
+            }
         if self.get("expert_count"):
             cfg |= {
                 "enable_moe_block": True,
@@ -406,6 +481,11 @@ class File:
                 "moe_intermediate_size": self.need("expert_feed_forward_length"),
             }
         return cfg
+
+    @property
+    def own_layers(self) -> int:
+        """The layers with keys and values of their own. The others use those of earlier ones."""
+        return self.layers - self.get("attention.shared_kv_layers", 0)
 
     # The weights
 
@@ -418,17 +498,38 @@ class File:
             self._add(w, "lm_head", "output")
         # Gemma 3 has the difference to 1 in its own files, and llama.cpp adds that 1.
         less = 1 if gemma == 3 else 0
-        w.vectors["model.norm.weight"] = to_bfloat(self.vector("output_norm.weight") - less)
+        if self.kind == "qwen4exp":
+            self._add_streams(w, "model.hyper_connection_mixer.", "output_hc_", "down")
+        else:
+            w.vectors["model.norm.weight"] = to_bfloat(self.vector("output_norm.weight") - less)
+        if "per_layer_token_embd.weight" in self.tensors and gemma:
+            self._add(w, "model.embed_tokens_per_layer", "per_layer_token_embd")
+            self._add(w, "model.per_layer_model_projection", "per_layer_model_proj")
+            norm = self.vector("per_layer_proj_norm.weight")
+            w.vectors["model.per_layer_projection_norm.weight"] = to_bfloat(norm)
         for i in range(self.layers):
             p, own = f"model.layers.{i}.", f"blk.{i}."
-            norms = GEMMA_NORMS if gemma else QWEN35_NORMS if self.kind[:6] == "qwen35" else NORMS
+            norms = GEMMA_NORMS if gemma else NORMS
+            if self.kind == "gpt-oss" or self.kind.startswith(LINEAR):
+                norms = QWEN35_NORMS
             for name, theirs in norms.items():
+                if name == "self_attn.k_norm.weight" and i >= self.own_layers:
+                    continue
                 if own + theirs in self.tensors:
                     w.vectors[p + name] = to_bfloat(self.vector(own + theirs) - less)
-            if own + "attn_qkv.weight" in self.tensors:
+            if own + "ssm_a" in self.tensors:
                 self._add_linear_attention(w, p + "linear_attn.", own)
             else:
-                self._add_attention(w, p + "self_attn.", own)
+                self._add_attention(w, p + "self_attn.", own, i < self.own_layers)
+            if self.kind == "qwen4exp":
+                for name, theirs in (("attn", "hc_attn_"), ("mlp", "hc_ffn_")):
+                    q = p + f"{name}_hyper_connection."
+                    self._add_streams(w, q, own + theirs, "down_inject")
+                if i in self.need("ple.layers"):
+                    self._add_lookup(w, p + "ple.", own)
+            if own + "inp_gate.weight" in self.tensors:
+                self._add(w, p + "per_layer_input_gate", own + "inp_gate")
+                self._add(w, p + "per_layer_projection", own + "proj")
             self._add_mlps(w, p, own, gemma)
         return w
 
@@ -437,22 +538,43 @@ class File:
         moved.setdefault("symmetric", t.type not in WITH_BIASES)
         w.matrices[name] = Matrix(t, max(bits, self._bits(theirs)), **moved)
 
+    def _add_streams(self, w: Weights, p: str, theirs: str, down: str):
+        w.vectors[p + "hc_norm.weight"] = to_bfloat(self.vector(theirs + "norm.weight"))
+        self._add(w, p + "input_mix_weight_down", theirs + down)
+        self._add(w, p + "input_mix_weight_up", theirs + "up")
+
+    def _add_lookup(self, w: Weights, p: str, own: str):
+        self._add(w, p + "key_proj", own + "ple_key")
+        self._add(w, p + "value_proj", own + "ple_value")
+        for name in ("query", "key", "conv"):
+            norm = self.vector(own + f"ple_norm_{name}.weight")
+            w.vectors[p + f"norm_{name}.weight"] = to_bfloat(norm)
+        w.vectors[p + "conv1d.weight"] = to_bfloat(self.vector(own + "ple_conv1d.weight"))
+        table = self._matrix("per_layer_token_embd")
+        sizes, starts = self.need("ple.head_vocab_sizes"), self.need("ple.head_offsets")
+        if any(a + n > table.shape[1] for a, n in zip(starts, sizes)):
+            raise EngineError(f"{self.path} has too few rows to look up tokens in")
+        for i, (start, count) in enumerate(zip(starts, sizes)):
+            rows = Matrix(Tensor(table.file, table.offset, table.type, (table.shape[0], count)), 8)
+            w.tables[p + f"ple_embedding.ngram_embedding.{i}"] = rows, start
+
     def _matrix(self, name: str) -> Tensor:
         t = self.tensors.get(name + ".weight")
         if t is None:
             raise EngineError(f"{self.path} has no {name}.weight")
-        if t.type not in BLOCKS:
+        if t.type not in BLOCKS or t.type == MXFP4:
             kind = OTHER_TYPES.get(t.type, f"type {t.type}")
             raise EngineError(
                 f"{name}.weight is in {kind}, which is not supported yet. Use a file with "
-                "Q4_0, Q4_K, Q5_K, Q6_K or Q8_0, for example Q4_K_M"
+                "weights of 2 to 8 bits, for example Q4_K_M"
             )
         return t
 
     def _bits(self, name: str) -> int:
         return 4 if self._matrix(name).type in FOUR_BITS else 8
 
-    def _add_attention(self, w: Weights, p: str, own: str):
+    def _add_attention(self, w: Weights, p: str, own: str, keys: bool):
+        """keys is whether it has keys and values of its own."""
         names = {
             "q_proj": "attn_q",
             "k_proj": "attn_k",
@@ -460,6 +582,8 @@ class File:
             "o_proj": "attn_output",
         }
         for name, theirs in names.items():
+            if not keys and name in ("k_proj", "v_proj"):
+                continue
             if name == "v_proj" and own + "attn_v.weight" not in self.tensors:
                 continue  # the keys are also the values
             rows = None
@@ -468,6 +592,17 @@ class File:
             self._add(w, p + name, own + theirs, rows=rows)
             if own + theirs + ".bias" in self.tensors:
                 w.vectors[p + name + ".bias"] = to_bfloat(self.vector(own + theirs + ".bias"))
+        if own + "attn_sinks.weight" in self.tensors:
+            w.vectors[p + "sinks"] = to_bfloat(self.vector(own + "attn_sinks.weight"))
+        if own + "indexer.q_proj.weight" in self.tensors:  # the engine joins these two
+            bits = max(self._bits(own + f"indexer.{x}_proj") for x in "qk")
+            for x in "qk":
+                self._add(w, p + f"indexer.index_{x}_proj", own + f"indexer.{x}_proj", bits)
+                norm = self.vector(own + f"indexer.{x}_norm.weight")
+                w.vectors[p + f"indexer.{x}_layernorm.weight"] = to_bfloat(norm)
+            pair = [w.matrices[p + f"indexer.index_{x}_proj"] for x in "qk"]
+            for m in pair:
+                m.symmetric = all(m.symmetric for m in pair)
 
     def _unrotated(self, name: str, size: int) -> np.ndarray:
         """llama.cpp rotates neighbours in a head of Llama, and the engine its two halves."""
@@ -485,10 +620,17 @@ class File:
         cells = (heads[:, None] * CELL + np.arange(CELL)).reshape(-1)
         before = 2 * keys * CELL  # queries and keys, which did not move
         rows = np.concatenate([np.arange(before), before + cells]).astype(np.int32)
-        self._add(w, p + "in_proj_qkv", own + "attn_qkv", rows=rows)
-        self._add(w, p + "in_proj_z", own + "attn_gate", rows=cells.astype(np.int32))
-        self._add(w, p + "in_proj_a", own + "ssm_alpha", rows=heads.astype(np.int32))
-        self._add(w, p + "in_proj_b", own + "ssm_beta", rows=heads.astype(np.int32))
+        # Qwen4 has two pairs of these in one matrix each.
+        parts = [
+            ("in_proj_qkv", "attn_qkv", "attn_qkv_gate", 0, rows),
+            ("in_proj_z", "attn_gate", "attn_qkv_gate", len(rows), cells),
+            ("in_proj_b", "ssm_beta", "ssm_beta_alpha", 0, heads),
+            ("in_proj_a", "ssm_alpha", "ssm_beta_alpha", values, heads),
+        ]
+        for name, theirs, both, first, order in parts:
+            if own + both + ".weight" in self.tensors:
+                theirs, order = both, first + order
+            self._add(w, p + name, own + theirs, rows=order.astype(np.int32))
         groups = CELL // GROUP
         columns = (heads[:, None] * groups + np.arange(groups)).reshape(-1).astype(np.int32)
         self._add(w, p + "out_proj", own + "ssm_out", columns=columns)
@@ -511,8 +653,13 @@ class File:
             self._add(w, p + "mlp.shared_expert_gate", own + "ffn_gate_inp_shexp")
         if own + "ffn_gate_inp.weight" not in self.tensors:
             return
+        if self.kind == "gpt-oss":
+            return self._add_tiny_experts(w, p + "mlp.", own)
         experts = p + ("experts.switch_glu." if gemma else "mlp.switch_mlp.")
-        self._add(w, p + ("router.proj" if gemma else "mlp.gate"), own + "ffn_gate_inp")
+        if self.kind == "qwen4exp":  # not quantized
+            w.vectors[p + "mlp.gate.weight"] = to_bfloat(self.vector(own + "ffn_gate_inp.weight"))
+        else:
+            self._add(w, p + ("router.proj" if gemma else "mlp.gate"), own + "ffn_gate_inp")
         self._add(w, experts + "down_proj", own + "ffn_down_exps")
         if own + "ffn_gate_up_exps.weight" in self.tensors:  # both in one, for every expert
             _, both, count = self.tensors[own + "ffn_gate_up_exps.weight"].shape
@@ -526,6 +673,19 @@ class File:
             self._add(w, experts + "gate_proj", own + "ffn_gate_exps", bits)
             self._add(w, experts + "up_proj", own + "ffn_up_exps", bits)
         self._pair(w, experts)
+
+    def _add_tiny_experts(self, w: Weights, p: str, own: str):
+        self._add(w, p + "router", own + "ffn_gate_inp")
+        w.vectors[p + "router.bias"] = to_bfloat(self.vector(own + "ffn_gate_inp.bias"))
+        for name in ("gate", "up", "down"):
+            theirs, ours = own + f"ffn_{name}_exps", p + f"experts.{name}_proj"
+            t = self.tensors[theirs + ".weight"]
+            if t.type != MXFP4:
+                raise EngineError(
+                    f"{theirs}.weight must be in MXFP4, as in the files of ggml-org and unsloth"
+                )
+            w.matrices[ours] = Matrix(t, 4, symmetric=True)
+            w.vectors[ours + ".bias"] = to_bfloat(self.vector(theirs + ".bias"))
 
     @staticmethod
     def _pair(w: Weights, prefix: str):
@@ -541,6 +701,9 @@ class File:
         """Returns a tokenizer.json, a tokenizer_config.json, and the tokens that end an answer."""
         tokens = self._token_setting("tokens")
         kinds = self._token_setting("token_type", [NORMAL] * len(tokens))
+        # Some files do not say that these are special. Gemma has </s> as plain text.
+        special = ENDS - {"</s>"}
+        kinds = [CONTROL if t in special else kind for t, kind in zip(tokens, kinds)]
         model = self._token_setting("model")
         add_bos = self._token_setting("add_bos_token", None)
         bos = self._token_setting("bos_token_id", None)
@@ -555,7 +718,7 @@ class File:
             parts = _byte_level(PATTERNS[pre], pre in COMPOSED)
             parts["model"] |= {"ignore_merges": pre in WHOLE_WORDS}
             if add_bos is None:
-                add_bos = pre in WHOLE_WORDS
+                add_bos = pre in STARTS
         elif model in ("llama", "gemma4"):
             parts = _sentence_pieces(self._token_setting("add_space_prefix", model == "llama"))
             unknown = self._token_setting("unknown_token_id", None)
@@ -624,10 +787,13 @@ GEMMA_NORMS = NORMS | {
     "post_feedforward_layernorm_1.weight": "post_ffw_norm_1.weight",
     "post_feedforward_layernorm_2.weight": "post_ffw_norm_2.weight",
     "pre_feedforward_layernorm_2.weight": "pre_ffw_norm_2.weight",
+    "post_per_layer_input_norm.weight": "post_norm.weight",
     "layer_scalar": "layer_output_scale.weight",
     "router.scale": "ffn_gate_inp.scale",
     "router.per_expert_scale": "ffn_down_exps.scale",
 }
+
+LINEAR = ("qwen35", "qwen4exp")  # how the kinds of models with linear attention start
 
 # Kinds of tokens
 NORMAL, UNKNOWN, CONTROL, USER_DEFINED = 1, 2, 3, 4
@@ -642,13 +808,32 @@ QWEN35 = (
     + _REST
 )
 LLAMA3 = QWEN2.replace(r"|\p{N}|", r"|\p{N}{1,3}|")
-PATTERNS = {"qwen2": QWEN2, "qwen35": QWEN35, "llama-bpe": LLAMA3}
+_UPPER, _LOWER = r"[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]", r"[\p{Ll}\p{Lm}\p{Lo}\p{M}]"
+
+
+def _by_case(after: str, digits: str) -> str:
+    """Splits before capital letters. after is what can follow the letters of a word."""
+    first = r"[^\r\n\p{L}\p{N}]?"
+    words = f"{first}{_UPPER}*{_LOWER}+{after}|{first}{_UPPER}+{_LOWER}*{after}"
+    return words + "|" + digits + r"| ?[^\s\p{L}\p{N}]+[\r\n/]*|" + _REST
+
+
+PATTERNS = {
+    "qwen2": QWEN2,
+    "qwen35": QWEN35,
+    "qwen4": QWEN35,
+    "llama-bpe": LLAMA3,
+    "gpt-4o": _by_case(_CONTRACTIONS + "?", r"\p{N}{1,3}"),
+    "tekken": _by_case("", r"\p{N}"),  # Mistral
+}
 COMPOSED = ("qwen2", "qwen35")  # accents become part of their letters first
-WHOLE_WORDS = ("llama-bpe",)  # a word that is a token stays whole, whatever the merges say
+# A word that is a token stays whole here, whatever the merges say.
+WHOLE_WORDS = ("llama-bpe", "tekken", "qwen4")
+STARTS = ("llama-bpe", "tekken")  # the ones that start a text with a token, unless a file says no
 
 # Tokens that end an answer. A file only names one of them.
 ENDS = {"<|im_end|>", "<|endoftext|>", "<|eot_id|>", "<|eom_id|>", "<|end_of_text|>", "</s>"}
-ENDS |= {"<eos>", "<end_of_turn>", "<turn|>", "<|tool_response>"}
+ENDS |= {"<eos>", "<end_of_turn>", "<turn|>", "<|tool_response>", "<|return|>", "<|call|>"}
 
 
 def _byte_level(pattern: str, composed: bool) -> dict:
@@ -734,7 +919,8 @@ def choose(names: list[str], wanted: str = "") -> list[str]:
     for name in sorted(names):
         stem = _PART.sub("", name).removesuffix(".gguf")
         last = stem.rsplit("/", 1)[-1].lower()
-        if name.endswith(".gguf") and not last.startswith(("mmproj", "mtp-", "imatrix")):
+        other = "mmproj" in last or last.startswith(("mtp-", "dflash-", "imatrix"))
+        if name.endswith(".gguf") and not other:
             models.setdefault(stem, []).append(name)
     if not models:
         raise EngineError("there are no models in GGUF format")

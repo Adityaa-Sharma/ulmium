@@ -118,10 +118,20 @@ In Python, an image can also be a path, bytes or a PIL image:
 
 ```python
 llm = LLM("mlx-community/gemma-4-26b-a4b-it-4bit")
-print(llm.chat([{"role": "user", "content": [
-    {"type": "image", "image": "photo.jpg"},
-    {"type": "text", "text": "What is in this picture?"},
-]}], max_tokens=200))
+print(
+    llm.chat(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": "photo.jpg"},
+                    {"type": "text", "text": "What is in this picture?"},
+                ],
+            }
+        ],
+        max_tokens=200,
+    )
+)
 ```
 
 Sound works the same way, with `{"type": "input_audio", "input_audio": {"data": "...", "format":
@@ -140,7 +150,7 @@ Sound works the same way, with `{"type": "input_audio", "input_audio": {"data": 
   takes about 1 second with 1,024 tokens, 4 with 2,048 and 19 with 4,096 on an M6.
 - With Mistral, it is one for every 28 by 28 pixels, with the same limit, and larger images than
   1,540 pixels are always scaled down.
-- Images with Mistral Small and Qwen4 were tested only with small random models yet. Some MLX files
+- With Mistral Small, we ran only the vision part on its own yet, not whole answers. Some MLX files
   have no vision part, such as those of Mistral Small 3.2 from mlx-community, and then only text
   works.
 - What a model needs for images is loaded with the first one: 1.1 GB for Gemma 3 and Qwen,
@@ -453,17 +463,39 @@ ulmium generate ~/models/Qwen3-14B-Q4_K_M.gguf "Why is the sky blue?"
 Without the colon, Ulmium takes Q4_K_M, or else Q4_0. The settings, the tokenizer and the chat
 template come from the file. If a model is split into several files, give any of them.
 
-- **Models:** Llama, Mistral 7B, Qwen2 and 2.5, Qwen3, Qwen3.5 to 3.8, Gemma 3 and Gemma 4, with
-  their mixtures of experts. gpt-oss, Qwen4 and Mistral Small 3 work only as MLX checkpoints, and
-  so do questions about images and sound.
-- **Weights:** Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0, F16, BF16 and F32, in any mix.
-  Files with 2-bit or 3-bit weights, or with the IQ types, are refused.
+- **Models:** Llama, Mistral 7B and Small 3, Qwen2 and 2.5, Qwen3, Qwen3.5 to 3.8, Qwen4, Gemma 3,
+  Gemma 4 and gpt-oss, with their mixtures of experts. Qwen4 and Mistral Small 3 were tested with
+  small random models only.
+- **Images and sound:** these need a second file, whose name starts with mmproj, see below.
+- **Weights:** Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0, IQ2, IQ3, IQ4, F16, BF16
+  and F32, in any mix. IQ1 and the ternary types are refused. The experts of gpt-oss must be in
+  MXFP4, as they are in the files of ggml-org and unsloth.
 - **Memory:** weights are converted while they load. In Q4_0 files they take 4.5 bits each with
   their scales, and in Q8_0 files 8.5. Q4_1 and Q4_K take 5 bits. Q5_1 and Q5_K take 9, and
-  Q5_0 8.5. Q6_K and the types without quantization are rounded to 8 bits, and take 8.5.
+  Q5_0 8.5. Q6_K, IQ4 and the types without quantization become 8 bits, and take 8.5.
+- **2 and 3 bits:** these weights become 4 bits, so they take 5 bits each in memory, as much as
+  Q4_K. If there is a 4-bit file of the same model, use that: it is better and no larger in memory.
+  Q3_K, IQ2_XS and IQ2_S lose some precision on the way. With Qwen3-4B, perplexity was 2% higher
+  than in llama.cpp for Q3_K_M, 5% for IQ2_M and 7% for IQ2_S and IQ2_XS. It was 1% higher for Q2_K,
+  2% for IQ3_XXS, 3% for IQ2_XXS, and 0.2% for IQ3_M and IQ4_XS.
 - **Speed:** Q4_0 is the fastest. Qwen3-14B in Q4_0 reads a prompt of 1024 tokens 1.9 times as
   fast as in llama.cpp, and generates about as fast (17.4 and 17.2 tokens per second). The 4-bit
   MLX checkpoint is a bit faster still: 6% for prompts, 5% for one answer, and 17% for 8 at once.
+
+What a model sees and hears with is in a file of its own, of about 1 GB. Ulmium uses it if it is in
+the same folder as the model. `--mmproj` names a file somewhere else, or a repository to download it
+from:
+
+```sh
+ulmium serve unsloth/Qwen3.8-27B-GGUF:Q4_0 --mmproj unsloth/Qwen3.8-27B-GGUF
+```
+
+It takes the one in BF16, or else F16, unless a part of another name stands after a colon. Without
+`--mmproj`, nothing is downloaded for this, and a question about an image gets an error that says
+so. In Python, that is `LLM(model, mmproj=...)`. This works for the same models as
+with MLX checkpoints: Gemma 3, Gemma 4, Mistral Small 3.1 and 3.2, and Qwen3.5 to Qwen4. The files
+can be in BF16, F16, F32 or Q8_0. They hold the same weights as those of MLX, except that some MLX
+files round the last matrix to 4 bits.
 
 ## How it works
 
@@ -488,16 +520,14 @@ template come from the file. If a model is split into several files, give any of
   starts at a multiple of 4 bytes. MLX does not align its files, so many have to be copied
   into memory instead.
 - **Lookup tables on the SSD.** Qwen4 looks up the last few tokens in large tables, 11.5 GB in
-  the 4-bit Qwen4-35B-A3B. They stay in the file, and every step reads only the rows it needs.
+  the 4-bit Qwen4-35B-A3B. They stay in the file, which can also be a GGUF file, and every step
+  reads only the rows it needs.
 
 ## Not done yet
 
 Ulmium is young and changes quickly. These are missing:
 
-- GGUF files with 2-bit or 3-bit weights, or of gpt-oss, Qwen4, Mistral Small 3 and
-  Gemma 4 E2B and E4B
-- Prompts with sound for models other than Gemma 4 E2B, E4B and 12B, and prompts with images or sound
-  for GGUF files
+- Prompts with sound for models other than Gemma 4 E2B, E4B and 12B
 - Prompts with videos
 
 ## Develop
