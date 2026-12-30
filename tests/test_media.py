@@ -329,6 +329,12 @@ def test_kind_of(tmp_path):
     assert kind_of(folder) == "video"
 
 
+def test_kind_of_gguf():
+    from ulmium.cli import kind_of
+
+    assert kind_of("some/repository-GGUF:Q4_0") == kind_of("models/some.gguf") == "text"
+
+
 def test_kind_of_downloaded(tmp_path, monkeypatch):
     """Only some files of a repository are there, and there is no network."""
     import huggingface_hub

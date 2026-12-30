@@ -11,11 +11,20 @@
 - `ulmium serve` for image and video models: `/v1/images/generations`, `/v1/images/edits` and jobs
   at `/v1/videos`, in the shape of OpenAI's API
 - FLUX.2 klein lets go of the memory for an image when it makes the next one.
-- Gemma 4 26B-A4B answers questions about images, in `/v1/chat/completions` and with the new
-  `LLM.chat`.
+- GGUF files of Llama, Mistral 7B, Qwen2 to Qwen3.8, Gemma 3 and Gemma 4, with weights of 4 to 8
+  bits. `ulmium serve unsloth/Qwen3-14B-GGUF:Q4_0` picks a file from a repository, and a path to a
+  file works too.
+- Gemma 4 12B runs.
+- Gemma 4 12B and 26B-A4B answer questions about images, and the 12B also about sound, in
+  `/v1/chat/completions` and with the new `LLM.chat`.
 - Messages with images, videos or sound that a model cannot use are now an error. Before, some chat
   templates left them out without a word.
 - Pillow and python-multipart are new dependencies. They read images and uploads.
+- Embeddings with BERT, RoBERTa and XLM-RoBERTa models, such as all-MiniLM, BGE and multilingual E5,
+  and with EmbeddingGemma
+- Reranking with Qwen3-Reranker, and with BERT and RoBERTa models such as bge-reranker-v2-m3, through
+  `/v1/rerank` or `LLM.rerank`
+- Chat and completion requests to a model that only makes embeddings get a clearer error.
 
 ## 0.2.0
 

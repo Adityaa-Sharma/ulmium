@@ -13,6 +13,7 @@ typedef struct ulm_gpu ulm_gpu;
 const char* ulm_gpu_error(void);  // why the last call of this thread failed
 ulm_gpu* ulm_gpu_create(void);
 void ulm_gpu_destroy(ulm_gpu*);
+const char* ulm_gpu_name(ulm_gpu*);
 int ulm_gpu_has_accelerators(ulm_gpu*);
 
 // These return an id, or -1 on failure.

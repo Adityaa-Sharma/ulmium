@@ -34,13 +34,14 @@ STATE_GAP = 4  # keep a state if that can save a later request this many blocks 
 
 
 @dataclass(eq=False)
-class Image:
-    """Tokens of a prompt that stand for an image. All that is still to be computed of them goes
-    into one step, as they see each other."""
+class Insert:
+    """Tokens of a prompt that stand for an image or a sound."""
 
     start: int  # the first one
     vectors: np.ndarray  # of every token, as Model.stored() makes them
     digest: bytes  # the same for the same vectors only
+    # The tokens of an image see each other, so all that are still to be computed go into one step.
+    whole: bool = True
 
     @property
     def end(self) -> int:
@@ -58,10 +59,13 @@ class Request:
     stop_ids: frozenset[int] = frozenset()
     embed: int = 0  # make a vector with this many dimensions instead of text
     guide: Guide | None = None  # makes the answer follow a schema
-    images: list[Image] = field(default_factory=list)  # in the prompt, in order
+    inserts: list[Insert] = field(default_factory=list)  # images and sounds in the prompt, in order
+    rank: bool = False  # say how well a document fits a query instead, both are in the prompt
+    types: list[int] | None = None  # of the tokens, for encoders that tell two texts apart
 
     output: list[int] = field(default_factory=list, init=False)
     vector: np.ndarray | None = field(default=None, init=False)
+    score: float | None = field(default=None, init=False)
     finish_reason: str | None = field(default=None, init=False)
     error: str = field(default="", init=False)  # why the finish reason is "error"
     cached_tokens: int = field(default=0, init=False)
@@ -79,6 +83,8 @@ class Request:
     seeds: deque[int] = field(default_factory=deque, init=False)  # of its next tokens
 
     def __post_init__(self):
+        if self.rank:  # a score is made from a vector
+            self.embed = 1
         self.tokens = list(self.prompt)
         self.rng = random.Random(self.seed)
         self.numpy_rng = np.random.default_rng(self.seed)
@@ -164,32 +170,39 @@ class Scheduler:
             raise ValueError("the prompt is empty")
         if request.max_tokens < 1:
             raise ValueError("max_tokens must be at least 1")
-        if request.embed:
+        only = "ranks documents" if self.model.can_rank else "makes embeddings"
+        if request.rank:
+            if not self.model.can_rank:
+                raise ValueError("this model cannot rank documents")
+            limit += 1
+        elif request.embed:
+            if self.model.can_rank:
+                raise ValueError(f"this model only {only}")
             if not self.model.can_embed:
                 raise ValueError("this model's way of making embeddings is not supported")
             if not 1 <= request.embed <= self.model.config.dim:
                 raise ValueError(f"dimensions must be from 1 to {self.model.config.dim}")
             limit += 1  # needs no room for an answer
         elif not self.model.can_generate:
-            raise ValueError("this model only makes embeddings")
+            raise ValueError(f"this model only {only}")
         if len(request.prompt) >= limit:
             raise ValueError(
                 f"the prompt has {len(request.prompt)} tokens, the limit is {limit - 1}"
             )
-        self._check_images(request)
+        self._check_inserts(request)
         room = 1 if request.embed else limit - len(request.prompt)
         request.max_tokens = min(request.max_tokens, room)
         self.waiting.append(request)
 
-    def _check_images(self, request: Request):
+    def _check_inserts(self, request: Request):
         at = 0
-        for image in request.images:
-            if not at <= image.start < image.end <= len(request.prompt):
-                raise ValueError("the images do not fit into the prompt")
-            at = image.end
-            if len(image.vectors) + self.max_outputs > self.max_tokens:
+        for part in request.inserts:
+            if not at <= part.start < part.end <= len(request.prompt):
+                raise ValueError("the images and sounds do not fit into the prompt")
+            at = part.end
+            if part.whole and len(part.vectors) + self.max_outputs > self.max_tokens:
                 raise ValueError(
-                    f"an image takes {len(image.vectors)} tokens, too many for steps of "
+                    f"an image takes {len(part.vectors)} tokens, too many for steps of "
                     f"{self.max_tokens} with {self.max_outputs} requests"
                 )
 
@@ -272,11 +285,11 @@ class Scheduler:
     def _whole_images(self, request: Request, n: int, most: int) -> int:
         """How many of the next n tokens to take so that no image is split. An image that comes
         first is taken whole, if it has at most `most` tokens."""
-        for image in request.images:
-            if image.start < request.pos + n < image.end:
-                if image.start > request.pos:
-                    return image.start - request.pos
-                left = image.end - request.pos
+        for part in request.inserts:
+            if part.whole and part.start < request.pos + n < part.end:
+                if part.start > request.pos:
+                    return part.start - request.pos
+                left = part.end - request.pos
                 return left if left <= most else 0
         return n
 
@@ -424,9 +437,9 @@ class Scheduler:
         """What the KV block from this token on depends on, besides those before it."""
         end = start + self.block_tokens
         key = request.tokens[start:end]
-        for image in request.images:
-            for i in range(max(start, image.start), min(end, image.end)):
-                key[i - start] = image.digest, i - image.start
+        for part in request.inserts:
+            for i in range(max(start, part.start), min(end, part.end)):
+                key[i - start] = part.digest, i - part.start
         return tuple(key)
 
     def _plan_states(self, request: Request, known: int, prefix: int):
@@ -494,12 +507,13 @@ class Scheduler:
             pos[at:end] = ends[at:end] = np.arange(r.pos, r.pos + n)
             seq[at:end] = i
             tables[i, : len(r.blocks)] = r.blocks
-            for image in r.images:
-                first, last = max(r.pos, image.start), min(r.pos + n, image.end)
+            for part in r.inserts:
+                first, last = max(r.pos, part.start), min(r.pos + n, part.end)
                 if first < last:
                     given_rows += range(at + first - r.pos, at + last - r.pos)
-                    ends[given_rows[first - last :]] = image.end - 1
-                    vectors.append(image.vectors[first - image.start : last - image.start])
+                    if part.whole:
+                        ends[given_rows[first - last :]] = part.end - 1
+                    vectors.append(part.vectors[first - part.start : last - part.start])
             r.pos += n
             if r.pos >= len(r.tokens) and r.embed:
                 r.pending += 1
@@ -535,7 +549,7 @@ class Scheduler:
         if not self.guesser or self.waiting or len(self.running) != 1:
             return False
         r = self.running[0]
-        return not r.embed and not r.images and r.pos >= len(r.tokens) - bool(r.output)
+        return not r.embed and not r.inserts and r.pos >= len(r.tokens) - bool(r.output)
 
     def _guess(self) -> list[tuple[Request, list[int]]]:
         """Runs a step with the last token of the only request and guesses of the next ones.
@@ -663,8 +677,11 @@ class Scheduler:
                 r.pending -= 1
                 if r.finish_reason:
                     continue
-                vector = vector[: r.embed]
-                r.vector = vector / np.linalg.norm(vector)
+                if r.rank:
+                    r.score = self.model.relevance(vector)
+                else:
+                    vector = vector[: r.embed]
+                    r.vector = vector / np.linalg.norm(vector)
                 self._finish(r, "stop")
                 changed.append((r, []))
         return changed
