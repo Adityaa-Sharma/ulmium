@@ -61,6 +61,7 @@ class Request:
     guide: Guide | None = None  # makes the answer follow a schema
     inserts: list[Insert] = field(default_factory=list)  # images and sounds in the prompt, in order
     rank: bool = False  # say how well a document fits a query instead, both are in the prompt
+    types: list[int] | None = None  # of the tokens, for encoders that tell two texts apart
 
     output: list[int] = field(default_factory=list, init=False)
     vector: np.ndarray | None = field(default=None, init=False)

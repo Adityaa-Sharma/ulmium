@@ -444,8 +444,8 @@ def create_app(scheduler, text, name: str, senses=None) -> Starlette:
                 raise ValueError("instruction must be a string")
             documents = parse_documents(body.get("documents"))
             top = _number(body, "top_n", 0, 0, 2**31 - 1, int) or len(documents)
-            prompts = [text.encode_pair(query, d, instruction) for d in documents]
-            requests = [Request(p, rank=True) for p in prompts]
+            pairs = [text.encode_pair(query, d, instruction) for d in documents]
+            requests = [Request(ids, rank=True, types=types) for ids, types in pairs]
             async for _ in worker.stream(*requests):
                 pass
         except (ValueError, TypeError) as error:
@@ -457,7 +457,7 @@ def create_app(scheduler, text, name: str, senses=None) -> Starlette:
             for result, document in zip(results, documents):
                 result["document"] = {"text": document}
         results.sort(key=lambda r: -r["relevance_score"])
-        count = sum(len(p) for p in prompts)
+        count = sum(len(ids) for ids, _ in pairs)
         return JSONResponse(
             {
                 "id": f"rerank-{uuid.uuid4().hex}",

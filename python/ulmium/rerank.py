@@ -62,15 +62,16 @@ def prepare(path: Path | gguf.File, text: Text) -> tuple[int, int]:
     if yes is None or no is None or not (_has_template(text) or kind == "qwen3"):
         raise EngineError("this model cannot rank documents, but for example Qwen3-Reranker can")
 
-    def encode_pair(query: str, document: str, instruction: str | None) -> list[int]:
+    def encode_pair(query: str, document: str, instruction: str | None) -> tuple:
         if _has_template(text):
             messages = [{"role": "system", "content": instruction}] if instruction else []
             messages.append({"role": "query", "content": query})
-            return text.encode_chat([*messages, {"role": "document", "content": document}])
+            messages.append({"role": "document", "content": document})
+            return text.encode_chat(messages), None
         prompt = PROMPT.format(
             instruction=instruction or INSTRUCTION, query=query, document=document
         )
-        return text.tokenizer.encode(prompt, add_special_tokens=False).ids
+        return text.tokenizer.encode(prompt, add_special_tokens=False).ids, None
 
     text.encode_pair = encode_pair
     return yes, no

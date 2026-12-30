@@ -217,18 +217,26 @@ We have not tried tools with a real Mistral model yet, only the format of its ca
 
 ### Embeddings
 
-Embedding models that use the last token of a text, such as Qwen3-Embedding, work
-through `/v1/embeddings` or from Python:
+Embedding models work through `/v1/embeddings` or from Python. They can be language models
+such as Qwen3-Embedding, or BERT and RoBERTa models such as all-MiniLM, BGE and multilingual E5:
 
 ```python
 llm = LLM("mlx-community/Qwen3-Embedding-0.6B-4bit-DWQ")
 vectors = llm.embed(["What is the capital of China?", "Beijing is the capital of China."])
 ```
 
-Vectors have unit length. `dimensions` shortens them, which only keeps its quality in
-models trained for it, as Qwen3-Embedding is. Ulmium adds no instructions to your
-texts. For search, the Qwen3-Embedding authors recommend writing queries as
-`Instruct: <task>\nQuery:<query>` and leaving documents as they are.
+Vectors have unit length, unless the files of a model ask for something else. `dimensions`
+shortens them, which only keeps its quality in models trained for it, as Qwen3-Embedding and
+EmbeddingGemma are. A text that is longer than the model allows gives an error.
+
+Ulmium adds no instructions to your texts, but many models were trained with some. Their model
+cards say which. For search, for example:
+
+| Model | Query | Document |
+|---|---|---|
+| Qwen3-Embedding | `Instruct: <task>\nQuery:<query>` | the text alone |
+| EmbeddingGemma | `task: search result \| query: <query>` | `title: none \| text: <text>` |
+| multilingual E5 | `query: <query>` | `passage: <text>` |
 
 ### Hidden states
 
@@ -239,7 +247,8 @@ final norm.
 
 ### Reranking
 
-Qwen3-Reranker says how well each of your documents answers a query, from 0 to 1:
+Rerankers say how well each of your documents answers a query. Ulmium runs Qwen3-Reranker, and
+BERT and RoBERTa models with one score, such as bge-reranker-v2-m3 and ms-marco-MiniLM:
 
 ```sh
 ulmium serve mlx-community/Qwen3-Reranker-0.6B-4bit
@@ -250,15 +259,17 @@ curl http://localhost:8000/v1/rerank -H "Content-Type: application/json" -d '{
 }'
 ```
 
-The results are sorted, best first, in the format that Jina and vLLM use. `instruction` can say what
-to look for, and `"return_documents": false` leaves the texts out. In Python:
+The results are sorted, best first, in the format that Jina and vLLM use.
+`"return_documents": false` leaves the texts out, and `instruction` tells Qwen3-Reranker what to look
+for. Scores go from 0 to 1, but some models, such as ms-marco-MiniLM, ask for scores without
+limits. In Python:
 
 ```python
 llm = LLM("mlx-community/Qwen3-Reranker-0.6B-4bit")
 scores = llm.rerank("What is the capital of China?", ["Gravity attracts bodies.", "Beijing"])
 ```
 
-Nothing in the config of such a model tells it from a chat model, so Ulmium looks at its other
+Nothing in the config of Qwen3-Reranker tells it from a chat model, so Ulmium looks at its other
 files and its name. If that fails, use `ulmium serve --rerank` or `LLM(model, rerank=True)`.
 
 ### Images
@@ -307,6 +318,15 @@ Ulmium loads 4-bit and 8-bit MLX checkpoints of these families of language model
 | Llama | Llama-3.2-1B |
 | Qwen3-Embedding | 0.6B |
 | Qwen3-Reranker | 0.6B |
+
+These embedding models and rerankers run from their original files with 16-bit or 32-bit weights, but
+for EmbeddingGemma, which we ran in 4 bits:
+
+| Family | Run on our Mac |
+|---|---|
+| BERT and RoBERTa embeddings | all-MiniLM-L6-v2, bge-small-en-v1.5, multilingual-e5-small |
+| BERT and RoBERTa rerankers | ms-marco-MiniLM-L6-v2, bge-reranker-v2-m3 |
+| EmbeddingGemma | `mlx-community/embeddinggemma-300m-4bit` |
 
 And these models for images and videos:
 
@@ -376,7 +396,6 @@ Ulmium is young and changes quickly. These are missing:
   models other than the 12B, and either of them with GGUF files
 - Changing images, starting videos from an image, and LoRAs
 - Images and videos through the server
-- Reranking models other than Qwen3-Reranker, and embedding models that average their tokens
 - The smallest Gemma 4 models (E2B and E4B)
 
 ## Develop

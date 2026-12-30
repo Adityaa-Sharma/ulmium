@@ -499,38 +499,52 @@ def read_header(path: Path) -> tuple[dict, int]:
     return header, 8 + size
 
 
-def matrix_rows(files: list[Path], name: str, rows: list[int], group: int = 64) -> np.ndarray:
-    """Some rows of a matrix with 4 or 8 bits, or of one that is not quantized, as float32."""
-    found = {}
-    for file in files:
-        header, start = read_header(file)
-        found |= {k: (file, start, v) for k, v in header.items() if k.startswith(name + ".")}
+class Tensors:
+    """Reads the tensors of safetensors files on the CPU."""
 
-    def read(part):
-        if f"{name}.{part}" not in found:
-            raise EngineError(f"missing tensor {name}.{part}")
-        file, start, info = found[f"{name}.{part}"]
+    def __init__(self, files: list[Path]):
+        self.found = {}
+        for file in files:
+            header, start = read_header(file)
+            self.found |= {name: (file, start, info) for name, info in header.items()}
+
+    def __contains__(self, name):
+        return name in self.found
+
+    def shape(self, name) -> list[int]:
+        return self._find(name)[2]["shape"]
+
+    def _find(self, name):
+        if name not in self.found:
+            raise EngineError(f"missing tensor {name}")
+        return self.found[name]
+
+    def read(self, name, rows=slice(None)) -> np.ndarray:
+        """Some rows of a tensor as float32, or as bytes if it is quantized."""
+        file, start, info = self._find(name)
         first, last = info["data_offsets"]
         raw = np.memmap(file, np.uint8, "r", start + first, (last - first,))
-        raw = raw.reshape(info["shape"][0], -1)[rows]
-        if info["dtype"] == "BF16":
-            return from_bfloat(raw.view(np.uint16))
-        if info["dtype"] in ("F16", "F32"):
-            return raw.view({"F16": np.float16, "F32": np.float32}[info["dtype"]]).astype(
-                np.float32
-            )
+        raw = np.ascontiguousarray(raw.reshape(info["shape"][0], -1)[rows])
+        kind, shape = info["dtype"], (len(raw), *info["shape"][1:])
+        if kind == "BF16":
+            return from_bfloat(raw.view(np.uint16)).reshape(shape)
+        if kind in ("F16", "F32"):
+            stored = {"F16": np.float16, "F32": np.float32}[kind]
+            return raw.view(stored).astype(np.float32).reshape(shape)
         return raw
 
-    weight = read("weight")
-    if f"{name}.scales" not in found:
-        return weight
-    scales, biases = read("scales"), read("biases")
-    if weight.shape[1] * 2 == scales.shape[1] * group:
-        weight = np.stack([weight & 15, weight >> 4], -1)
-    elif weight.shape[1] != scales.shape[1] * group:
-        raise EngineError(f"{name} must have 4 or 8 bits, in groups of {group}")
-    weight = weight.reshape(*scales.shape, group).astype(np.float32)
-    return (weight * scales[..., None] + biases[..., None]).reshape(len(rows), -1)
+    def matrix(self, name, rows=slice(None), group: int = 64) -> np.ndarray:
+        """The same for a matrix, which may be quantized to 4 or 8 bits."""
+        weight = self.read(name + ".weight", rows)
+        if name + ".scales" not in self:
+            return weight
+        scales, biases = (self.read(f"{name}.{x}", rows) for x in ("scales", "biases"))
+        if weight.shape[1] * 2 == scales.shape[1] * group:
+            weight = np.stack([weight & 15, weight >> 4], -1)
+        elif weight.shape[1] != scales.shape[1] * group:
+            raise EngineError(f"{name} must have 4 or 8 bits, in groups of {group}")
+        weight = weight.reshape(*scales.shape, group).astype(np.float32)
+        return (weight * scales[..., None] + biases[..., None]).reshape(len(scales), -1)
 
 
 class Model:
@@ -663,7 +677,7 @@ class Model:
             # Only two logits count, so the output layer is not needed.
             self.can_generate = self.can_embed = False
             head = "lm_head" if "lm_head.weight" in tensors else "model.embed_tokens"
-            yes, no = matrix_rows(files, head, list(answers), group)
+            yes, no = Tensors(files).matrix(head, list(answers), group)
             self.verdict = yes - no
         attention = [kinds[i] for i in layer_kinds if i >= 0]
 
