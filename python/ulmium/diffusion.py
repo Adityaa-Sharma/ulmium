@@ -17,7 +17,8 @@ STRIP = 5  # at most this many times 64 outputs before the next tokens
 # In the order of their numbers in diffusion.metal.
 CONSTANTS = (
     "IN OUT GOAL STRIDE TOKENS TO_GROUPS TO_FIRST SPLIT NORM ADDS WIDTH PAIRED NORMED CAUSAL SHARE "
-    "TAPS UP LOUD WHOLE STILL GATED REPEAT WIDER LONGER SUMMED DILATION"
+    "TAPS UP LOUD WHOLE STILL GATED REPEAT WIDER LONGER SUMMED DILATION "
+    "CHANGED"
 ).split()
 # These are 1 if nobody sets them, and the others 0.
 ONE = "SPLIT", "SHARE", "UP", "WIDER", "LONGER", "SUMMED", "STRIDE", "DILATION"
@@ -57,6 +58,7 @@ class Checkpoint:
 
     def __init__(self, path: Path):
         self.tensors = {}
+        self.added = {}  # what LoRAs add to matrices, by name
         for file in sorted(path.glob("*.safetensors")) if path.is_dir() else [path]:
             header, start = read_header(file)
             for name, t in header.items():
@@ -114,14 +116,28 @@ class Checkpoint:
             raw = f.read(size)
         if kind == "BF16":
             a = (np.frombuffer(raw, np.uint16).astype(np.uint32) << 16).view(np.float32)
-        elif kind in ("F16", "F32"):
-            a = np.frombuffer(raw, {"F16": np.float16, "F32": np.float32}[kind]).astype(np.float32)
+        elif kind in ("F16", "F32", "F64", "I32", "I64"):
+            stored = np.dtype(f"<{kind[0].lower()}{int(kind[1:]) // 8}")
+            a = np.frombuffer(raw, stored).astype(np.float32)
         else:
             raise EngineError(f"cannot read {name}, which is {kind}")
-        return a.reshape(shape)
+        a = a.reshape(shape)
+        change = self.change(name.removesuffix(".weight"))
+        return a + change[0] @ change[1] if change else a
+
+    def change(self, name):
+        """The two matrices whose product LoRAs add to a matrix, or None."""
+        if name not in self.added:
+            return None
+        ups, downs = zip(*(part.read() for part in self.added[name]), strict=True)
+        return np.concatenate(ups, 1), np.concatenate(downs, 0)
 
     def rows(self, name, rows) -> np.ndarray:
         """Some rows of a matrix, as 32-bit floats."""
+        values, change = self._rows(name, rows), self.change(name)
+        return values + change[0][rows] @ change[1] if change else values
+
+    def _rows(self, name, rows):
         outputs, inputs = self.matrix(name)
         file, start, _, kind, _ = self._find(name + ".weight")
         if not self.quantized(name):
@@ -209,9 +225,16 @@ class Kernels:
         for part, memory in zip(parts, staging, strict=True):
             checkpoint.read_into(part, memory)
         l = Linear(inputs, outputs, self.gpu.memory(size), self.gpu.memory(size // 16))
+        change, changes = checkpoint.change(name), []
+        if change:
+            kernel = "requantize" if kernel == "arrange" else kernel
+            changes = [self._stage(len(staging), size * 4)]
+            np.matmul(*change, out=changes[0].array(np.float32, outputs, inputs))
         p = Program()
-        pipeline = self._pipeline(self.exact, kernel, IN=inputs, OUT=outputs)
-        p.add(pipeline, [*staging, l.weights, l.table], [], *self._threads(l))
+        pipeline = self._pipeline(
+            self.exact, kernel, IN=inputs, OUT=outputs, CHANGED=int(bool(change))
+        )
+        p.add(pipeline, [*staging, l.weights, l.table, *changes], [], *self._threads(l))
         self.gpu.run(p)
         return l
 

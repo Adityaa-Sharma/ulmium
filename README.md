@@ -298,6 +298,24 @@ This writes an MP4 file with the video encoder of macOS. The prompt is read by G
 (`mlx-community/gemma-3-12b-it-4bit`), which is downloaded too. The parts of the model take
 turns in memory, as they don't fit in 32 GB together.
 
+### LoRAs
+
+A LoRA is a small file that changes a model, for example to draw in one style. `--lora` adds one to
+an image or video model. Give it again for more of them, and add a strength after a colon if 1 is
+too much or too little:
+
+```sh
+ulmium image Tongyi-MAI/Z-Image-Turbo "a red fox" --lora style.safetensors:0.8 --lora detail.safetensors
+```
+
+In Python, that is `ImageModel(model, loras=[("style.safetensors", 0.8), "detail.safetensors"])`,
+and the same for `VideoModel`. A file on Hugging Face is written `owner/repository/file.safetensors`.
+
+The file must be a LoRA for that very model. Names as diffusers, PEFT, ComfyUI and kohya write them
+work. If any part of a file does not fit the model, loading stops with an error. LoKr, LoHa and DoRA
+files don't work. Ulmium adds the LoRAs to the weights while it loads them and rounds the result to
+8 bits, so a step does the same work as without them.
+
 ## Models
 
 Ulmium loads 4-bit and 8-bit MLX checkpoints of these families of language models, and
@@ -394,7 +412,7 @@ Ulmium is young and changes quickly. These are missing:
 - GGUF files with 2-bit or 3-bit weights, or of gpt-oss, Qwen4 and Mistral Small 3
 - Prompts with images for models other than Gemma 4 12B and 26B-A4B, prompts with sound for
   models other than the 12B, and either of them with GGUF files
-- Changing images, starting videos from an image, and LoRAs
+- Changing images, and starting videos from an image
 - Images and videos through the server
 - The smallest Gemma 4 models (E2B and E4B)
 

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
-from . import flux2, zimage
+from . import flux2, lora, zimage
 from .diffusion import Checkpoint, Kernels
 from .engine import EngineError
 from .llm import resolve
@@ -50,10 +50,12 @@ class Flux2:
     TEXT_ROOM = 512  # tokens of the prompt, with padding
     TEXT_LAYERS = (9, 18, 27)
 
-    def __init__(self, path: Path, k: Kernels):
+    def __init__(self, path: Path, k: Kernels, loras=()):
+        weights = Checkpoint(path / "transformer")
+        lora.add(loras, [weights], lora.FLUX2)
         self.text = Text(path / "tokenizer")
         self.encoder = TextEncoder(k, Checkpoint(path / "text_encoder"), max(self.TEXT_LAYERS))
-        self.transformer = flux2.Transformer(k, Checkpoint(path / "transformer"))
+        self.transformer = flux2.Transformer(k, weights)
         vae = Checkpoint(path / "vae")
         self.decoder = Decoder(k, vae)
         self.mean = vae.read("bn.running_mean")
@@ -95,10 +97,12 @@ class ZImage:
     STEPS = 9
     CHANNELS = 64
 
-    def __init__(self, path: Path, k: Kernels):
+    def __init__(self, path: Path, k: Kernels, loras=()):
+        weights = Checkpoint(path / "transformer")
+        lora.add(loras, [weights], lora.ZIMAGE)
         self.text = Text(path / "tokenizer")
         self.encoder = TextEncoder(k, Checkpoint(path / "text_encoder"), 35, "model.")
-        self.transformer = zimage.Transformer(k, Checkpoint(path / "transformer"))
+        self.transformer = zimage.Transformer(k, weights)
         self.decoder = Decoder(k, Checkpoint(path / "vae"))
 
     @staticmethod
@@ -126,8 +130,11 @@ class ImageModel:
     >>> write_png("fox.png", model.generate("a fox in the snow"))
     """
 
-    def __init__(self, model: str, int8: bool = True):
-        """model is a folder or a Hugging Face id. See Kernels for int8."""
+    def __init__(self, model: str, int8: bool = True, loras=()):
+        """model is a folder or a Hugging Face id. See Kernels for int8.
+
+        loras are safetensors files, or pairs of a file and its strength.
+        """
         path = resolve(model)
         for part in ("transformer", "text_encoder", "vae", "tokenizer"):
             if not (path / part).is_dir():
@@ -140,7 +147,7 @@ class ImageModel:
         else:
             raise EngineError(f"{model} is not an image model we know")
         self.kernels = Kernels(int8)
-        self.model = kind(path, self.kernels)
+        self.model = kind(path, self.kernels, loras)
 
     def decode(self, tokens: np.ndarray, height: int, width: int) -> np.ndarray:
         """Pixels of the latents of height x width tokens."""
