@@ -17,7 +17,8 @@
 - Gemma 4 12B runs.
 - Gemma 3, Gemma 4, and Qwen3.5, 3.6 and 3.8 answer questions about images, and Gemma 4 E2B, E4B and
   12B also about sound, in `/v1/chat/completions` and with the new `LLM.chat`.
-- `--image-tokens` sets how large images can be with Qwen.
+- `--image-tokens` sets how large images can be with Qwen. With 0, no model takes images or sound,
+  and the memory for that goes to text.
 - Gemma 4 E2B and E4B. The layers without a KV cache of their own leave out all prompt
   tokens but the last.
 - Messages with images, videos or sound that a model cannot use are now an error. Before, some chat

@@ -141,6 +141,10 @@ Sound works the same way, with `{"type": "input_audio", "input_audio": {"data": 
 - What a model needs for images is loaded with the first one: 1.1 GB for Gemma 3 and Qwen, and
   1.3 GB for Gemma 4 26B-A4B. Gemma 4 E2B and E4B need 0.4 GB for images and 0.9 GB for sound, and
   12B only 0.2 GB. If there is no room for it, a smaller `--max-context` helps.
+- That memory is kept free from the start, so large models have less for the text of all requests
+  together. `--image-tokens 0` turns images and sound off and gives it back. On a Mac with 32 GB,
+  Qwen3.6-35B-A3B then has room for 107,808 tokens and not 80,544, and Qwen3.8-27B for 56,992 and
+  not 49,728.
 - Requests with images or sound do not use `--draft`.
 
 ### Faster single answers

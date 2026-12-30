@@ -400,6 +400,7 @@ def plan_memory(
     kv: int | None,
     state: int = 0,
     least: int | None = None,
+    tower: int = 0,
 ):
     """Splits what the weights leave free between the KV cache, the 8-bit tables and the
     states of linear attention.
@@ -408,7 +409,17 @@ def plan_memory(
     are in bytes. The tables may take context until only least is left, which is normally all
     of it. Returns the KV blocks, the context they leave, whether the tables fit, and
     the number of states.
+    tower is what images take. With states, it is set aside before the rest is split, so that the
+    KV cache does not pay for it alone. But it takes neither context nor the tables, and at most
+    half of the states.
     """
+    if tower and state:
+        whole, apart = (
+            plan_memory(left, tables, block, context, seqs, kv, state, least)
+            for left in (room, room - tower)
+        )
+        fair = apart[1:3] == whole[1:3] and 2 * apart[3] >= whole[3]
+        return apart if fair else whole
     most = math.ceil(context / BLOCK_TOKENS)
     room -= state  # nothing runs without one
     needed = block * math.ceil((least or context) / BLOCK_TOKENS) if kv is None else kv
@@ -604,7 +615,8 @@ class Model:
         trained to guess what this one says, see guess.py. answers are the tokens for yes and no
         of a model that only ranks documents, see rerank.py.
         image_tokens is how many an image can have with Qwen3.5 and later. Larger ones are scaled
-        down. Other models have a limit of their own.
+        down. Other models have a limit of their own. With 0, no model takes images or sound, and
+        the memory for that is free for the KV cache.
         """
         self._handle = None
         source = weights = None
@@ -820,10 +832,12 @@ class Model:
         from .vision import LEAST_TOKENS, MOST_TOKENS, tower_bytes  # which need this module
 
         # What images and sound take, or 0 if this model can use neither.
-        if not LEAST_TOKENS <= image_tokens <= MOST_TOKENS:
-            raise EngineError(f"an image can have {LEAST_TOKENS} to {MOST_TOKENS} tokens")
+        if image_tokens and not LEAST_TOKENS <= image_tokens <= MOST_TOKENS:
+            raise EngineError(
+                f"an image can have {LEAST_TOKENS} to {MOST_TOKENS} tokens, or 0 for no images"
+            )
         self.image_tokens = image_tokens
-        self.tower_bytes = 0 if source else tower_bytes(path, image_tokens)
+        self.tower_bytes = 0 if source or not image_tokens else tower_bytes(path, image_tokens)
         self._plan(size, tables, block_bytes, max_seqs, kv_gb, layer_kinds.count(-1), reserved)
         kernels = (HERE / "kernels.metal").read_bytes()
         freq = np.concatenate(
@@ -921,7 +935,7 @@ class Model:
         # Next to another model, a little less context is better than losing the 8-bit prompts.
         least = asked * 3 // 4 if reserved else asked
         c.blocks, self.max_context, fits, states = plan_memory(
-            room, tables, block_bytes, asked, max_seqs, kv, state, least
+            room, tables, block_bytes, asked, max_seqs, kv, state, least, self.tower_bytes
         )
         c.states = states if state else 0
         # The KV cache starts small, and the scheduler lets it grow. It is usually this large

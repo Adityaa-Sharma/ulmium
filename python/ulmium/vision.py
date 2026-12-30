@@ -1030,11 +1030,13 @@ class Senses:
         text = self.config.get("text_config", {})
         self.whole = old or text.get("use_bidirectional_attention") == "vision"
         if not model.can_see:
-            for kind, reason in self.reasons.items():
-                self.reasons[kind] = reason or (
-                    "there is not enough memory for images and sound: lower the context "
-                    "(--max-context) or the size of the KV cache (--kv-gb)"
-                )
+            why = (
+                "there is not enough memory for images and sound: lower the context "
+                "(--max-context) or the size of the KV cache (--kv-gb)"
+            )
+            if not model.image_tokens:
+                why = "images and sound are turned off (--image-tokens 0)"
+            self.reasons = {kind: reason or why for kind, reason in self.reasons.items()}
         self._towers = {}
         self._lock = threading.Lock()
         self._known = OrderedDict()  # digest -> vectors, last used last
