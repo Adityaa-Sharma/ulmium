@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- LoRAs for FLUX.2 klein, Z-Image-Turbo and LTX-2.3: `--lora FILE[:STRENGTH]` for `ulmium image` and
+  `ulmium video`, and `loras` in `ImageModel` and `VideoModel`
+
 ## 0.2.0
 
 More models, answers that follow a JSON schema, tool calls, and single answers of large Qwen models

@@ -7,6 +7,7 @@ import time
 
 from .engine import EngineError
 from .llm import LLM
+from .lora import parse
 from .scheduler import Request
 from .text import Detokenizer
 
@@ -114,7 +115,7 @@ def image(args):
     from .images import ImageModel, write_png
 
     width, height = size(args)
-    model = ImageModel(args.model, int8=args.int8)
+    model = ImageModel(args.model, args.int8, args.lora)
     pixels = model.generate(args.prompt, height, width, args.steps, args.seed)
     write_png(args.output, pixels)
     print(f"{args.output}: {model.seconds['total']:.1f} s")
@@ -123,7 +124,7 @@ def image(args):
 def video(args):
     from .videos import VideoModel, write_mp4
 
-    model = VideoModel(args.model, args.text_encoder, args.int8)
+    model = VideoModel(args.model, args.text_encoder, args.int8, args.lora)
     width, height = size(args)
     frames, samples = model.generate(
         args.prompt, height, width, args.frames, args.frame_rate, args.seed
@@ -195,6 +196,14 @@ def main():
         p.add_argument("-o", "--output", default=output, help="the file to write")
         p.add_argument("--size", default=size, help=f"width x height, in multiples of {multiple}")
         p.add_argument("--seed", type=int, default=0)
+        p.add_argument(
+            "--lora",
+            type=parse,
+            action="append",
+            default=[],
+            metavar="FILE[:STRENGTH]",
+            help="a LoRA for this model, as in style.safetensors:0.8. Can be given several times",
+        )
         p.add_argument(
             "--no-int8",
             dest="int8",

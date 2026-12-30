@@ -7,6 +7,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import lora
 from .diffusion import Checkpoint, Kernels
 from .engine import EngineError
 from .gpu import _library
@@ -69,8 +70,11 @@ class VideoModel:
     Its parts are too large to stay in memory together, so each is loaded when it is needed.
     """
 
-    def __init__(self, model: str, text_encoder: str = GEMMA, int8: bool = True):
-        """model is a folder or a Hugging Face id. See Kernels for int8."""
+    def __init__(self, model: str, text_encoder: str = GEMMA, int8: bool = True, loras=()):
+        """model is a folder or a Hugging Face id. See Kernels for int8.
+
+        loras are safetensors files, or pairs of a file and its strength.
+        """
         path = Path(model).expanduser()
         if not path.is_dir():
             from huggingface_hub import snapshot_download
@@ -79,12 +83,14 @@ class VideoModel:
         for file in FILES.values():
             if not (path / file).exists():
                 raise EngineError(f"{model} is not a video model we know: it has no {file}")
-        self.path, self.text_encoder, self.int8 = path, text_encoder, int8
+        self.text_encoder, self.int8 = text_encoder, int8
+        self.checkpoints = {name: Checkpoint(path / file) for name, file in FILES.items()}
+        lora.add(loras, [self.checkpoints[x] for x in ("transformer", "connector")], lora.LTX)
         self.seconds = {}
 
     def _part(self, name, kind):
         # Every part has its own Kernels, so its memory goes when it does.
-        return kind(Kernels(self.int8), Checkpoint(self.path / FILES[name]))
+        return kind(Kernels(self.int8), self.checkpoints[name])
 
     def encode(self, prompt: str):
         """What the transformer reads for the video and for the sound: a row per token."""
@@ -137,7 +143,7 @@ class VideoModel:
         transformer.start(texts, [video_positions(f, h // 2, w // 2, rate), where], LEVELS[:-1])
         video, audio = self._steps(transformer, [x.astype(np.float32) for x in noise[:2]], LEVELS)
         lap("first steps")
-        statistics = Checkpoint(self.path / FILES["video"])
+        statistics = self.checkpoints["video"]
         mean, deviation = (
             next(statistics.read(n) for n in statistics.tensors if n.endswith(f"statistics.{x}"))
             for x in ("mean", "std")

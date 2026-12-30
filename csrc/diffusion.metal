@@ -1040,31 +1040,76 @@ kernel void arrange(device const uchar* weights [[buffer(0)]],  // [OUT][IN]
   table[to] = bfloat2(bfloat(scale), bfloat(fma(128.0f, scale, bias)));
 }
 
-// Quantizes weights to 8 bits and puts them in the order above. One thread as in arrange.
-template <typename T>
-kernel void quantize(device const T* weights [[buffer(0)]],  // [OUT][IN]
-                     device char4* tiles [[buffer(1)]],
-                     device bfloat2* table [[buffer(2)]],
-                     uint2 p [[thread_position_in_grid]]) {
-  const int groups = IN / GROUP;
-  const ulong to = (ulong(p.y / 64) * groups + p.x) * 64 + p.y % 64;
-  weights += ulong(p.y) * IN + p.x * GROUP;
+// Rounds a group of weights to 8 bits.
+inline void round_weights(thread const float (&w)[GROUP], device char4* tiles,
+                          device bfloat2* table) {
   float low = 0, high = 0;
   for (int i = 0; i < GROUP; i++) {
-    low = min(low, float(weights[i]));
-    high = max(high, float(weights[i]));
+    low = min(low, w[i]);
+    high = max(high, w[i]);
   }
   // The table has 16 bits, so its values are rounded before the weights are.
   const bfloat scale = bfloat(max((high - low) * (1.004f / 255), 1e-30f));
   const bfloat bias = bfloat(low + 127.75f * float(scale));
   for (int i = 0; i < 16; i++) {
-    float4 w;
-    for (int j = 0; j < 4; j++) w[j] = float(weights[i * 4 + j]);
-    tiles[to * 16 + i] =
-        char4(clamp(rint((w - float(bias)) / float(scale)), -128.0f, 127.0f));
+    const float4 v(w[i * 4], w[i * 4 + 1], w[i * 4 + 2], w[i * 4 + 3]);
+    tiles[i] = char4(clamp(rint((v - float(bias)) / float(scale)), -128.0f, 127.0f));
   }
-  table[to] = bfloat2(scale, bias);
+  *table = bfloat2(scale, bias);
 }
+
+constant int CHANGED [[function_constant(26)]];  // LoRAs add something to the weights first
+constant bool HAS_CHANGE = CHANGED;
+
+// Quantizes weights to 8 bits and puts them in the order above. One thread as in arrange.
+template <typename T>
+kernel void quantize(device const T* weights [[buffer(0)]],  // [OUT][IN]
+                     device char4* tiles [[buffer(1)]],
+                     device bfloat2* table [[buffer(2)]],
+                     device const float* change [[buffer(3), function_constant(HAS_CHANGE)]],
+                     uint2 p [[thread_position_in_grid]]) {
+  const ulong to = (ulong(p.y / 64) * (IN / GROUP) + p.x) * 64 + p.y % 64;
+  const ulong from = ulong(p.y) * IN + p.x * GROUP;
+  float w[GROUP];
+  for (int i = 0; i < GROUP; i++) {
+    w[i] = float(weights[from + i]);
+    if (CHANGED) w[i] += change[from + i];
+  }
+  round_weights(w, tiles + to * 16, table + to);
+}
+
+// The same for weights that are quantized already. Groups that do not change stay as they are.
+kernel void requantize(device const uchar* weights [[buffer(0)]],
+                       device const ushort* scales [[buffer(1)]],
+                       device const ushort* biases [[buffer(2)]],
+                       device char4* tiles [[buffer(3)]],
+                       device bfloat2* table [[buffer(4)]],
+                       device const float* change [[buffer(5)]],  // [OUT][IN]
+                       uint2 p [[thread_position_in_grid]]) {
+  const int groups = IN / GROUP;
+  const ulong to = (ulong(p.y / 64) * groups + p.x) * 64 + p.y % 64;
+  const ulong from = ulong(p.y) * groups + p.x;
+  weights += from * GROUP;
+  change += from * GROUP;
+  const float scale = float(as_type<bfloat>(scales[from]));
+  const float bias = float(as_type<bfloat>(biases[from]));
+  float w[GROUP];
+  bool any = false;
+  for (int i = 0; i < GROUP; i++) {
+    w[i] = weights[i] * scale + bias + change[i];
+    any |= change[i] != 0;
+  }
+  if (any) {
+    round_weights(w, tiles + to * 16, table + to);
+    return;
+  }
+  for (int i = 0; i < 16; i++) {
+    const int4 v(weights[i * 4], weights[i * 4 + 1], weights[i * 4 + 2], weights[i * 4 + 3]);
+    tiles[to * 16 + i] = char4(v - 128);
+  }
+  table[to] = bfloat2(bfloat(scale), bfloat(fma(128.0f, scale, bias)));
+}
+
 // The same for convolutions, without biases. What the kernels need beyond the real sizes is 0.
 template <typename T>
 kernel void quantize_taps(device const T* weights [[buffer(0)]],  // [output][tap][input]
