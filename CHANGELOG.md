@@ -18,6 +18,8 @@
 - Gemma 3, Gemma 4, Mistral Small 3.1 and 3.2, and Qwen3.5 to Qwen4 answer questions about images,
   and Gemma 4 E2B, E4B and 12B also about sound, in `/v1/chat/completions` and with the new
   `LLM.chat`. Mistral Small and Qwen4 were tested only with small random models for this.
+- Images and sound work with GGUF files of these models too. What they need for that is in a file
+  whose name starts with mmproj: next to the model, or named with `--mmproj`.
 - `--image-tokens` sets how large images can be with Qwen and Mistral. With 0, no model takes images or sound,
   and the memory for that goes to text.
 - Gemma 4 E2B and E4B. The layers without a KV cache of their own leave out all prompt

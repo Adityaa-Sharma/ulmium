@@ -465,7 +465,8 @@ template come from the file. If a model is split into several files, give any of
 
 - **Models:** Llama, Mistral 7B and Small 3, Qwen2 and 2.5, Qwen3, Qwen3.5 to 3.8, Qwen4, Gemma 3,
   Gemma 4 and gpt-oss, with their mixtures of experts. Qwen4 and Mistral Small 3 were tested with
-  small random models only. Questions about images and sound need an MLX checkpoint.
+  small random models only.
+- **Images and sound:** these need a second file, whose name starts with mmproj, see below.
 - **Weights:** Q2_K, Q3_K, Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0, IQ2, IQ3, IQ4, F16, BF16
   and F32, in any mix. IQ1 and the ternary types are refused. The experts of gpt-oss must be in
   MXFP4, as they are in the files of ggml-org and unsloth.
@@ -480,6 +481,21 @@ template come from the file. If a model is split into several files, give any of
 - **Speed:** Q4_0 is the fastest. Qwen3-14B in Q4_0 reads a prompt of 1024 tokens 1.9 times as
   fast as in llama.cpp, and generates about as fast (17.4 and 17.2 tokens per second). The 4-bit
   MLX checkpoint is a bit faster still: 6% for prompts, 5% for one answer, and 17% for 8 at once.
+
+What a model sees and hears with is in a file of its own, of about 1 GB. Ulmium uses it if it is in
+the same folder as the model. `--mmproj` names a file somewhere else, or a repository to download it
+from:
+
+```sh
+ulmium serve unsloth/Qwen3.8-27B-GGUF:Q4_0 --mmproj unsloth/Qwen3.8-27B-GGUF
+```
+
+It takes the one in BF16, or else F16, unless a part of another name stands after a colon. Without
+`--mmproj`, nothing is downloaded for this, and a question about an image gets an error that says
+so. In Python, that is `LLM(model, mmproj=...)`. This works for the same models as
+with MLX checkpoints: Gemma 3, Gemma 4, Mistral Small 3.1 and 3.2, and Qwen3.5 to Qwen4. The files
+can be in BF16, F16, F32 or Q8_0. They hold the same weights as those of MLX, except that some MLX
+files round the last matrix to 4 bits.
 
 ## How it works
 
@@ -511,8 +527,7 @@ template come from the file. If a model is split into several files, give any of
 
 Ulmium is young and changes quickly. These are missing:
 
-- Prompts with sound for models other than Gemma 4 E2B, E4B and 12B, and prompts with images or sound
-  for GGUF files
+- Prompts with sound for models other than Gemma 4 E2B, E4B and 12B
 - Prompts with videos
 
 ## Develop
