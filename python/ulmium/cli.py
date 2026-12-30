@@ -206,6 +206,13 @@ def main():
             "models, which leaves more memory for text (default: 1024)",
         )
         p.add_argument(
+            "--mmproj",
+            metavar="FILE",
+            help="for images and sound with a GGUF model: its mmproj file, or a Hugging Face id to "
+            "download it from, as in unsloth/Qwen3.8-27B-GGUF:BF16. One that is next to the model "
+            "is found without this",
+        )
+        p.add_argument(
             "--no-int8",
             dest="int8",
             action="store_false",
@@ -337,6 +344,7 @@ def main():
             draft=args.draft,
             guesses=args.guesses,
             rerank=getattr(args, "rerank", None),
+            mmproj=args.mmproj,
         )
     except EngineError as error:
         sys.exit(f"error: {error}")

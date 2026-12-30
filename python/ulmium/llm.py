@@ -10,6 +10,7 @@ from .encoder import Batches, Encoder, is_encoder
 from .engine import BLOCK_TOKENS, EngineError, Model, is_trained_guesser
 from .guess import ALWAYS, GUESSES, MOST_GUESSES, Draft, Guesser, Trained
 from .guide import Guides
+from .mmproj import is_projector, open_projector
 from .rerank import answers_yes_or_no, prepare
 from .scheduler import Request, Scheduler
 from .text import Text
@@ -43,6 +44,7 @@ def resolve(model: str) -> Path:
     except Exception:  # there are many ways to be offline. It may be here already
         for path in _snapshots(name):
             found = [str(f.relative_to(path)) for f in path.rglob("*.gguf")]
+            found = [name for name in found if not is_projector(name)]
             if found:
                 return path / gguf.choose(found, wanted)[0]
         raise
@@ -83,6 +85,7 @@ class LLM:
         draft: str | None = None,
         guesses: int | None = None,
         rerank: bool | None = None,
+        mmproj: str | None = None,
         **options,
     ):
         """draft is a small model with the same tokens, or a guesser trained for this model. While
@@ -93,10 +96,19 @@ class LLM:
         one rounds differently then, which can change an answer.
         rerank says whether the model is one that ranks documents. By default, its files and its
         name decide.
+        mmproj is for models in GGUF format, which have what they need for images and sound in
+        another file. It is that file, or a Hugging Face id whose file is downloaded. A part of the
+        name can stand after a colon, as in "unsloth/Qwen3.8-27B-GGUF:BF16". Without it, a file
+        that is next to the model is used if its name has mmproj in it.
         """
         if guesses is not None and not 1 <= guesses <= MOST_GUESSES:
             raise EngineError(f"guesses must be from 1 to {MOST_GUESSES}")
         path = _open(resolve(model))
+        projector = missing = None
+        if isinstance(path, gguf.File):
+            projector, missing = open_projector(path, mmproj)
+        elif mmproj:
+            raise EngineError("mmproj files are only for models in GGUF format")
         self.text = Text(path)
         self.draft = self.senses = None
         if isinstance(path, Path) and is_encoder(json.loads((path / "config.json").read_text())):
@@ -125,7 +137,9 @@ class LLM:
         self.draft = self._load_draft(draft, options) if draft and not guesser else None
         try:
             reserved = self.draft.bytes if self.draft else 0
-            self.model = Model(path, reserved=reserved, guesser=guesser, **options)
+            self.model = Model(
+                path, reserved=reserved, guesser=guesser, projector=projector, **options
+            )
             if self.draft and self.model.config.vocab != self.draft.config.vocab:
                 raise EngineError("the draft model has other tokens than the model")
         except BaseException:
@@ -137,7 +151,7 @@ class LLM:
             guesses = MOST_GUESSES if guesser and self.model.config.exact else GUESSES
         self.scheduler = Scheduler(self.model, guesser=Guesser(helper, guesses) if helper else None)
         self.guides = Guides(self.text, self.model.config.vocab)
-        self.senses = Senses(path, self.model)
+        self.senses = Senses(projector or path, self.model, missing)
 
     def _load_draft(self, draft: str, options: dict) -> Model:
         if options.get("max_seqs", ALWAYS + 1) <= ALWAYS:

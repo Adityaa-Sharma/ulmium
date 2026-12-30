@@ -607,6 +607,7 @@ class Model:
         guesser: str | Path | None = None,
         answers: tuple[int, int] | None = None,
         image_tokens: int = 1024,
+        projector=None,
     ):
         """tensor=False keeps to the kernels for GPUs without neural accelerators.
 
@@ -618,13 +619,15 @@ class Model:
         image_tokens is how many an image can have with Qwen3.5 and later. Larger ones are scaled
         down. Other models have a limit of their own. With 0, no model takes images or sound, and
         the memory for that is free for the KV cache.
+        projector is what a model in GGUF format sees and hears with, see mmproj.py.
         """
         self._handle = None
         source = weights = None
         if isinstance(path, gguf.File) or str(path).endswith(".gguf"):
             source = path if isinstance(path, gguf.File) else gguf.File(path)
             weights = source.weights()
-            cfg = source.config() | {"quantization": weights.quantization}
+            cfg = projector.config["text_config"] if projector else source.config()
+            cfg = cfg | {"quantization": weights.quantization}
         else:
             path = Path(path)
             cfg = json.loads((path / "config.json").read_text())
@@ -839,7 +842,8 @@ class Model:
                 f"an image can have {LEAST_TOKENS} to {MOST_TOKENS} tokens, or 0 for no images"
             )
         self.image_tokens = image_tokens
-        self.tower_bytes = 0 if source or not image_tokens else tower_bytes(path, image_tokens)
+        senses = projector if source else path
+        self.tower_bytes = tower_bytes(senses, image_tokens) if senses and image_tokens else 0
         self._plan(size, tables, block_bytes, max_seqs, kv_gb, layer_kinds.count(-1), reserved)
         kernels = (HERE / "kernels.metal").read_bytes()
         freq = np.concatenate(
