@@ -2,6 +2,7 @@
 
 import json
 import re
+import secrets
 from datetime import datetime
 from pathlib import Path
 
@@ -127,19 +128,50 @@ class Text:
         return Detokenizer(self).add(tokens, True)
 
     def encode_chat(self, messages: list[dict], **kwargs) -> list[int]:
+        # The template already wrote the special tokens.
+        return self._encode_part(self._render(messages, kwargs))
+
+    def _encode_part(self, text: str) -> list[int]:
+        return self.tokenizer.encode(text, add_special_tokens=False).ids
+
+    def encode_seen(self, messages: list[dict], images: list[list[int]], mark: str, **kwargs):
+        """Like encode_chat, for messages with images. The template writes a mark for every one,
+        and the tokens of the image take its place. Also returns where they start."""
+        # Someone may have typed the mark, and that is no image.
+        typed = f"\ue000{secrets.token_hex(16)}\ue000"
+
+        def hide(value):
+            if isinstance(value, str):
+                return value.replace(mark, typed)
+            if isinstance(value, dict):
+                return {hide(k): hide(v) for k, v in value.items()}
+            return [hide(v) for v in value] if isinstance(value, list) else value
+
+        parts = self._render(hide(messages), hide(kwargs)).split(mark)
+        if len(parts) != len(images) + 1:
+            raise ValueError(
+                f"the chat template of this model shows {len(parts) - 1} of the {len(images)} images"
+            )
+        tokens, starts = [], []
+        for i, part in enumerate(parts):
+            tokens += self._encode_part(part.replace(typed, mark))
+            if i < len(images):
+                starts.append(len(tokens))
+                tokens += images[i]
+        return tokens, starts
+
+    def _render(self, messages: list[dict], kwargs: dict) -> str:
         if self.template is None:
             raise ValueError("this model has no chat template")
         if self.channels or self.thought:
             messages = [self._without_thinking(m) for m in messages]
         messages = [with_objects(m) for m in messages]
         try:
-            text = self.template.render(
+            return self.template.render(
                 messages=messages, add_generation_prompt=True, **self.special, **kwargs
             )
         except jinja2.TemplateError as error:
             raise ValueError(f"the chat template rejected the messages: {error}") from error
-        # The template already wrote the special tokens.
-        return self.tokenizer.encode(text, add_special_tokens=False).ids
 
     def is_thinking(self, prompt: list[int]) -> bool | None:
         """Whether a prompt ends in the thinking of the model, or after it. None if it has not

@@ -102,6 +102,45 @@ llm = LLM("mlx-community/Qwen3-0.6B-4bit")
 print(llm.generate(["The capital of France is"], max_tokens=16))
 ```
 
+### Questions about images
+
+Gemma 4 26B-A4B can see. In the server, images are part of a message, as in the OpenAI API:
+
+```sh
+echo '{"messages": [{"role": "user", "content": [
+  {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,'"$(base64 -i photo.jpg)"'"}},
+  {"type": "text", "text": "What is in this picture?"}
+]}]}' | curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/json" -d @-
+```
+
+In Python, an image can also be a path, bytes or a PIL image:
+
+```python
+llm = LLM("mlx-community/gemma-4-26b-a4b-it-4bit")
+print(
+    llm.chat(
+        [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": "photo.jpg"},
+                    {"type": "text", "text": "What is in this picture?"},
+                ],
+            }
+        ],
+        max_tokens=200,
+    )
+)
+```
+
+- JPEG, PNG, WebP and GIF work, up to 32 MB and 64 megapixels. Of animations, the model sees the
+  first picture.
+- The server does not fetch addresses or open files that a request names.
+- An image takes up to 280 tokens. Another question about the same image does not read it again.
+- The part of the model that sees takes 1.3 GB, and is loaded with the first image. If there is no
+  room for it, a smaller `--max-context` helps.
+- Requests with images do not use `--draft`.
+
 ### Faster single answers
 
 A large model can answer one person faster with the help of a small one:
@@ -269,7 +308,8 @@ Without the colon, Ulmium takes Q4_K_M, or else Q4_0. The settings, the tokenize
 template come from the file. If a model is split into several files, give any of them.
 
 - **Models:** Llama, Mistral 7B, Qwen2 and 2.5, Qwen3, Qwen3.5 to 3.8, Gemma 3 and Gemma 4, with
-  their mixtures of experts. gpt-oss, Qwen4 and Mistral Small 3 work only as MLX checkpoints.
+  their mixtures of experts. gpt-oss, Qwen4 and Mistral Small 3 work only as MLX checkpoints, and
+  so do questions about images.
 - **Weights:** Q4_0, Q4_1, Q4_K, Q5_0, Q5_1, Q5_K, Q6_K, Q8_0, F16, BF16 and F32, in any mix.
   Files with 2-bit or 3-bit weights, or with the IQ types, are refused.
 - **Memory:** weights are converted while they load. In Q4_0 files they take 4.5 bits each with
@@ -309,7 +349,7 @@ template come from the file. If a model is split into several files, give any of
 Ulmium is young and changes quickly. These are missing:
 
 - GGUF files with 2-bit or 3-bit weights, or of gpt-oss, Qwen4 and Mistral Small 3
-- Prompts with images or sound
+- Prompts with sound, and prompts with images for models other than Gemma 4 26B-A4B or in GGUF files
 - Changing images, starting videos from an image, and LoRAs
 - Images and videos through the server
 - Reranking models, and embedding models that average their tokens
@@ -328,8 +368,8 @@ ulmium bench mlx-community/Qwen3-0.6B-4bit      # speed at batch 1, 8 and 16
 ```
 
 `csrc/` holds the kernels and the Objective-C++ core. `python/ulmium/` holds the scheduler, the
-block pool, the tokenizer and the server. Run the install again after changing anything in
-`csrc/`. The Metal tests compare logits with a plain NumPy version of the model.
+block pool, the tokenizer, the server and the parts that read images. Run the install again after
+changing anything in `csrc/`. The Metal tests compare logits with a plain NumPy version of the model.
 `python docs/charts.py` draws the charts again, and `python docs/recording.py` records the
 terminal.
 

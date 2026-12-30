@@ -46,7 +46,7 @@ constant int OUT [[function_constant(1)]];
 inline float sigmoid(float x) { return 1.0f / (1.0f + exp(-x)); }
 
 // Whether the code in the middle always stands for 0, so that a matrix has no biases.
-constant bool SYMMETRIC [[function_constant(8)]];
+constant bool SYMMETRIC [[function_constant(9)]];
 // The bias of a group of weights.
 constant constexpr float MIDDLE = 1 << (BITS - 1);
 constant int PER_SCALE = SYMMETRIC ? 1 : 2;  // numbers for a group in int8_table
@@ -2556,6 +2556,8 @@ kernel void rotate(device const T* q [[buffer(0)]],
 
 // Whether these kernels only read the tokens that choose_groups chose.
 constant bool CHOOSE [[function_constant(7)]];
+// Some tokens of the step also see tokens after them, up to the position in `ends`.
+constant bool AHEAD [[function_constant(8)]];
 
 #if INDEX_HEADS
 // In long texts, the full attention of Qwen4 only reads the groups of POOL tokens that matter
@@ -2791,6 +2793,7 @@ kernel void attention(device const T* q [[buffer(0)]],
 #if GPT_OSS
                       device const T* sinks [[buffer(10)]],
 #endif
+                      device const int* ends [[buffer(11), function_constant(AHEAD)]],
                       uint2 tg [[threadgroup_position_in_grid]],
                       uint tid [[thread_index_in_threadgroup]],
                       uint sg [[simdgroup_index_in_threadgroup]],
@@ -2801,7 +2804,7 @@ kernel void attention(device const T* q [[buffer(0)]],
   const int tok = tokens[tg.y];
   const int src = (tok * HEADS + tg.x * SHARE) * HEAD_DIM;
   const int kv_head = tg.x * SHARE / (HEADS / KV_HEADS);
-  const int p = pos[tok];
+  const int p = pos[tok], end = AHEAD ? ends[tok] : p;
   device const int* table = tables + seq[tok] * MAX_BLOCKS;
   float qv[SHARE][PER];
   Running run;
@@ -2825,12 +2828,12 @@ kernel void attention(device const T* q [[buffer(0)]],
   constexpr int TURN = SHARE > 2 ? 2 : 1;
   const int first = first_seen(p);
   // Two keys must be in the same KV block, so they start at an even one.
-  for (int j = first / TURN * TURN + sg * TURN; j <= p; j += sgs * TURN) {
+  for (int j = first / TURN * TURN + sg * TURN; j <= end; j += sgs * TURN) {
 #if INDEX_HEADS
     if (CHOOSE && !(chosen[tok * MAX_BLOCKS + j / BLOCK] >> (j % BLOCK / POOL) & 1)) continue;
 #endif
     const ulong at = kv_offset(table, j, kv_head) + lane * PER;
-    if (j >= first && j + TURN - 1 <= p) attend<TURN>(kc, vc, at, qv, run);
+    if (j >= first && j + TURN - 1 <= end) attend<TURN>(kc, vc, at, qv, run);
     else attend<1>(kc, vc, at + (j < first ? HEAD_DIM : 0), qv, run);
   }
   for (int r = 0; r < SHARE; r++) {
@@ -2924,6 +2927,7 @@ kernel void prompt_attention(device const T* q [[buffer(0)]],
 #if GPT_OSS
                              device const T* sinks [[buffer(10)]],
 #endif
+                             device const int* ends [[buffer(11), function_constant(AHEAD)]],
 #if SPLIT > 1
                              threadgroup float* sums [[threadgroup(0)]],
 #endif
@@ -2948,10 +2952,11 @@ kernel void prompt_attention(device const T* q [[buffer(0)]],
   if (count <= 0) return;
   const int kv_head = head / (HEADS / KV_HEADS);
   const int p0 = pos[tok];
-  const int blocks = (p0 + min(count, 16) - 1) / BLOCK + 1;
+  const int last = min(count, 16) - 1;  // no row sees more than this one
+  const int blocks = (AHEAD ? ends[tok + last] : p0 + last) / BLOCK + 1;
   const int first = first_seen(p0) / BLOCK;
   // Every row sees all of the blocks from `whole` up to `open`.
-  const int whole = (first_seen(p0 + 15) + BLOCK - 1) / BLOCK, open = (p0 + 1) / BLOCK;
+  const int whole = (first_seen(p0 + 15) + BLOCK - 1) / BLOCK, open = ((AHEAD ? ends[tok] : p0) + 1) / BLOCK;
   device const int* table = tables + seq[tok] * MAX_BLOCKS;
   const int row = lane_row(lane), col = lane_col(lane) * 4;
   // Rows past the run hold what an earlier step left, which must not decide anything.
@@ -3022,7 +3027,8 @@ kernel void prompt_attention(device const T* q [[buffer(0)]],
       for (int i = 0; i < BLOCK / 2; i++) {
         const int key = b * BLOCK + i / 8 * 16 + col + i % 4;
         const int p = p0 + row + i / 4 % 2 * 8;
-        if (key > p || (WINDOW && key < first_seen(p))) s[i] = LOWEST;
+        const int end = AHEAD ? ends[tok + row + i / 4 % 2 * 8] : p;
+        if (key > end || (WINDOW && key < first_seen(p))) s[i] = LOWEST;
       }
     }
 #if INDEX_HEADS
@@ -3100,6 +3106,16 @@ kernel void keep(device const T* h [[buffer(0)]],
                  device T* out [[buffer(1)]],
                  uint2 p [[thread_position_in_grid]]) {
   out[p.y * DIM * STREAMS + p.x] = h[p.y * DIM * STREAMS + p.x];
+}
+
+// Puts given vectors where the embeddings of some tokens would be.
+kernel void place(device const T* given [[buffer(0)]],
+                  device const int* rows [[buffer(1)]],
+                  device T* h [[buffer(2)]],
+                  uint2 p [[thread_position_in_grid]]) {
+  const T v = given[p.y * DIM + p.x];
+#pragma clang loop unroll(full)
+  for (int s = 0; s < STREAMS; s++) h[(rows[p.y] * STREAMS + s) * DIM + p.x] = v;
 }
 
 inline uint hash(uint x) {

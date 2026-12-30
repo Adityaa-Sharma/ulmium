@@ -7,8 +7,8 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).parent
-HEADERS = """#include <metal_stdlib>
-#include <metal_tensor>
+PLAIN = "#include <metal_stdlib>\n"
+HEADERS = f"""{PLAIN}#include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 """
 
@@ -80,9 +80,10 @@ class Gpu:
             raise GpuError(self._error())
         return result
 
-    def compile(self, source):
-        text = (HEADERS + source).encode()
-        return self._check(self._lib.ulm_gpu_library(self._handle, text, 1))
+    def compile(self, source, tensor=True):
+        """tensor is whether the kernels use the neural accelerators."""
+        text = ((HEADERS if tensor else PLAIN) + source).encode()
+        return self._check(self._lib.ulm_gpu_library(self._handle, text, int(tensor)))
 
     def pipeline(self, library, name, *constants):
         key = library, name, constants

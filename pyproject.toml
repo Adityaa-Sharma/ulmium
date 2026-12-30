@@ -24,6 +24,7 @@ dependencies = [
   "tokenizers>=1.0",
   "llguidance>=1.11",
   "jinja2",
+  "pillow",
   "huggingface_hub",
   "starlette",
   "uvicorn",

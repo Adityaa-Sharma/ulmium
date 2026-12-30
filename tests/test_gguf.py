@@ -424,6 +424,8 @@ def test_answers(tmp_path, on, monkeypatch):
     want = plain.generate(prompts, max_tokens=20)
     assert helped.generate(prompts[:1], max_tokens=20) == want[:1]
     assert plain.generate(prompts[:1], {"type": "boolean"}, max_tokens=9)[0] in ("true", "false")
+    with pytest.raises(ValueError, match="images need an MLX checkpoint"):
+        plain.chat([{"role": "user", "content": [{"type": "image", "image": b""}]}])
 
 
 @needs_metal
