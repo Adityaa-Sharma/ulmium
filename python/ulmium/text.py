@@ -11,6 +11,7 @@ from jinja2.ext import Extension, loopcontrols
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer
 
+from . import gguf
 from .tools import CLOSE, OPEN, QUOTE, with_objects
 
 
@@ -45,14 +46,27 @@ CALL_MARKS += ("<|python_tag|>", "<|constrain|>")
 
 
 class Text:
-    def __init__(self, path: str | Path):
-        path = Path(path)
-        self.file = str(path / "tokenizer.json")
-        self.tokenizer = Tokenizer.from_file(self.file).compile()
-        cfg = self._read(path / "tokenizer_config.json")
-        generation = self._read(path / "generation_config.json")
-        eos = generation.get("eos_token_id") or self._read(path / "config.json").get("eos_token_id")
-        ids = set(eos if isinstance(eos, list) else [] if eos is None else [eos])
+    def __init__(self, path: str | Path | gguf.File):
+        lower = False
+        if isinstance(path, gguf.File) or str(path).endswith(".gguf"):
+            source = path if isinstance(path, gguf.File) else gguf.File(path)
+            self.json, cfg, ids = source.tokenizer()
+        else:
+            path = Path(path)
+            lower = self._read(path / "sentence_bert_config.json").get("do_lower_case")
+            self.json = (path / "tokenizer.json").read_text()
+            cfg = self._read(path / "tokenizer_config.json")
+            if (path / "chat_template.jinja").exists():
+                cfg["chat_template"] = (path / "chat_template.jinja").read_text()
+            generation = self._read(path / "generation_config.json")
+            eos = generation.get("eos_token_id")
+            eos = eos or self._read(path / "config.json").get("eos_token_id")
+            ids = set(eos if isinstance(eos, list) else [] if eos is None else [eos])
+        tokenizer = Tokenizer.from_str(self.json)
+        # Some files ask to cut or fill up every text. Too long ones get an error instead.
+        tokenizer.truncation = tokenizer.padding = None
+        self.tokenizer = tokenizer.compile()
+        self.lower = bool(lower)
         self.special = {}
         for name in ("bos_token", "eos_token"):
             token = cfg.get(name)
@@ -78,9 +92,7 @@ class Text:
         template = cfg.get("chat_template")
         if isinstance(template, list):
             template = {t["name"]: t["template"] for t in template}.get("default")
-        if (path / "chat_template.jinja").exists():
-            template = (path / "chat_template.jinja").read_text()
-        self.template = None
+        self.template, self.template_source = None, template or ""
         self.calls = self._call_format(template or "")  # how it writes tool calls, if it can
         found = {self.tokenizer.token_to_id(mark): mark for mark in CALL_MARKS}
         self.call_marks = {i: mark for i, mark in found.items() if i is not None}
@@ -116,7 +128,14 @@ class Text:
         return json.loads(path.read_text()) if path.exists() else {}
 
     def encode(self, text: str) -> list[int]:
-        return self.tokenizer.encode(text).ids
+        return self.tokenizer.encode(text.lower() if self.lower else text).ids
+
+    def encode_pair(self, query: str, document: str, instruction: str | None = None) -> tuple:
+        """Returns the tokens and their types. Language models replace this, see rerank.py."""
+        if instruction:
+            raise ValueError("this model does not take an instruction")
+        encoding = self.tokenizer.encode((query, document))
+        return encoding.ids, encoding.type_ids
 
     def decode(self, tokens: list[int]) -> str:
         return Detokenizer(self).add(tokens, True)
@@ -128,30 +147,40 @@ class Text:
     def _encode_part(self, text: str) -> list[int]:
         return self.tokenizer.encode(text, add_special_tokens=False).ids
 
-    def encode_seen(self, messages: list[dict], images: list[list[int]], mark: str, **kwargs):
-        """Like encode_chat, for messages with images. The template writes a mark for every one,
-        and the tokens of the image take its place. Also returns where they start."""
-        # Someone may have typed the mark, and that is no image.
-        typed = f"\ue000{secrets.token_hex(16)}\ue000"
+    def encode_media(self, messages: list[dict], media: list[tuple[str, str, list[int]]], **kwargs):
+        """Like encode_chat, for messages with images and sounds. The template writes a mark for
+        every one, and its tokens take the place of that. media has both, and between them the
+        text that belongs around the tokens. Also returns where the tokens start."""
+        # Someone may have typed a mark, and that is no image.
+        typed = {mark: f"\ue000{secrets.token_hex(16)}\ue000" for mark, _, _ in media}
 
         def hide(value):
             if isinstance(value, str):
-                return value.replace(mark, typed)
+                for mark, hidden in typed.items():
+                    value = value.replace(mark, hidden)
+                return value
             if isinstance(value, dict):
                 return {hide(k): hide(v) for k, v in value.items()}
             return [hide(v) for v in value] if isinstance(value, list) else value
 
-        parts = self._render(hide(messages), hide(kwargs)).split(mark)
-        if len(parts) != len(images) + 1:
+        found = "|".join(re.escape(mark) for mark in typed)
+        parts = re.split(f"({found})", self._render(hide(messages), hide(kwargs)))
+        if parts[1::2] != [mark for mark, _, _ in media]:
             raise ValueError(
-                f"the chat template of this model shows {len(parts) - 1} of the {len(images)} images"
+                f"the chat template of this model shows {len(parts) // 2} of the {len(media)} "
+                "images and sounds, or in another order"
             )
         tokens, starts = [], []
-        for i, part in enumerate(parts):
-            tokens += self._encode_part(part.replace(typed, mark))
-            if i < len(images):
+        for i, part in enumerate(parts[::2]):
+            for mark, hidden in typed.items():
+                part = part.replace(hidden, mark)
+            # Its newlines can form one token with those of the text next to it.
+            before = media[i - 1][1] if i else ""
+            after = media[i][1] if i < len(media) else ""
+            tokens += self._encode_part(before + part + after)
+            if i < len(media):
                 starts.append(len(tokens))
-                tokens += images[i]
+                tokens += media[i][2]
         return tokens, starts
 
     def _render(self, messages: list[dict], kwargs: dict) -> str:

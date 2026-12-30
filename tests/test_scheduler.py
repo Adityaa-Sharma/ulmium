@@ -16,7 +16,7 @@ import pytest
 from ulmium.blocks import BlockPool
 from ulmium.engine import FEW, EngineError, plan_memory
 from ulmium.guess import Draft, Guesser, Repeats
-from ulmium.scheduler import Image, Request, Scheduler, sample_cpu
+from ulmium.scheduler import Insert, Request, Scheduler, sample_cpu
 
 VOCAB, DIM = 1000, 8
 
@@ -42,6 +42,7 @@ def expected_vector(prompt, size=DIM):
 
 class FakeModel:
     can_generate = can_embed = True
+    can_rank = False
 
     def __init__(
         self,
@@ -314,19 +315,19 @@ def test_prefix_is_reused():
 
 
 def with_images(parts, max_tokens=1):
-    """A request from tokens and from lists of tokens that stand for the vectors of an image, and
-    all of the tokens."""
+    """A request from tokens, from lists of tokens that stand for the vectors of an image and from
+    tuples of those for a sound, and all of the tokens."""
     prompt, real, images = [], [], []
     for part in parts:
-        if isinstance(part, list):
+        if isinstance(part, (list, tuple)):
             vectors = np.array(part)[:, None].repeat(DIM, 1)
-            images.append(Image(len(prompt), vectors, repr(part).encode()))
+            images.append(Insert(len(prompt), vectors, repr(part).encode(), isinstance(part, list)))
             prompt += [0] * len(part)
             real += part
         else:
             prompt.append(part)
             real.append(part)
-    return Request(prompt, max_tokens, images=images), real
+    return Request(prompt, max_tokens, inserts=images), real
 
 
 @pytest.mark.parametrize("seed", range(40))
@@ -342,9 +343,11 @@ def test_images_stay_whole(seed):
     for _ in range(15):
         parts = []
         for _ in range(rng.randint(1, 4)):
-            parts += range(rng.randint(0, 7))
+            parts += range(rng.randint(0, 5))
             if rng.random() < 0.6:
                 parts.append(rng.choice(known))
+            if rng.random() < 0.3:
+                parts.append(tuple(rng.choice(known)))
         requests.append(with_images([*parts, 1], rng.randint(1, 12)))
     for some in (requests[:8], requests[8:]):
         run(scheduler, [r for r, _ in some])
@@ -387,15 +390,24 @@ def test_images_do_not_wait_for_ever():
     assert not any(r.finish_reason for r in others)
 
 
+def test_long_sounds():
+    """Unlike images, they can take several steps."""
+    model = FakeModel(max_tokens=16, max_outputs=8)
+    sound = tuple(range(100, 145))
+    request, real = with_images([1, sound, 2], 3)
+    run(Scheduler(model), [request])
+    assert request.output == expected(real, 3)
+
+
 def test_bad_images():
     scheduler = Scheduler(FakeModel(max_tokens=16, max_outputs=8))
     with pytest.raises(ValueError, match="takes 9 tokens"):
         scheduler.add(with_images([1, [5] * 9, 2])[0])
     vectors = np.zeros((3, DIM))
     for starts in ([2], [-1], [0, 1]):
-        images = [Image(start, vectors, b"") for start in starts]
+        images = [Insert(start, vectors, b"") for start in starts]
         with pytest.raises(ValueError, match="do not fit"):
-            scheduler.add(Request([1] * 4, images=images))
+            scheduler.add(Request([1] * 4, inserts=images))
 
 
 def test_no_guesses_after_images():
@@ -541,6 +553,26 @@ def test_embedding_limits():
     scheduler.model.can_embed = False
     with pytest.raises(ValueError):
         scheduler.add(Request([1], embed=DIM))
+
+
+def test_scores():
+    model = FakeModel()
+    with pytest.raises(ValueError, match="cannot rank"):
+        Scheduler(model).add(Request([1], rank=True))
+    model.can_rank, model.can_generate, model.can_embed = True, False, False
+    model.relevance = lambda vector: float(vector.sum())
+    scheduler = Scheduler(model)
+    prompts = [[1] * 30 + [i] for i in range(20)] + [[1] * 64]
+    requests = [Request(p, rank=True) for p in prompts]
+    run(scheduler, requests)
+    for r in requests:
+        vector = np.random.default_rng(next_token(r.prompt)).normal(size=DIM)
+        assert r.score == pytest.approx(vector.sum()) and r.vector is None
+    for bad in (Request([1]), Request([1], embed=DIM)):
+        with pytest.raises(ValueError, match="only ranks documents"):
+            scheduler.add(bad)
+    with pytest.raises(ValueError, match="limit is 64"):
+        scheduler.add(Request([1] * 65, rank=True))
 
 
 def test_cancel_embedding():

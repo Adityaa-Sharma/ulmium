@@ -200,85 +200,135 @@ def group_norm(x, w, b):
     return ((y - mean) / np.sqrt(var + 1e-6)).reshape(x.shape) * w + b
 
 
+class Layers:
+    """Random layers of a decoder or an encoder, and what they compute."""
+
+    def __init__(self, prefix, last=True):
+        self.f, self.real, self.prefix, self.last = Files(), {}, prefix, last
+
+    def conv(self, name, outputs, size, inputs):
+        w = rng.normal(size=(outputs, size, size, inputs)).astype(np.float32)
+        w /= size * inputs**0.5
+        self.real[name] = w
+        raw = w if self.last else np.ascontiguousarray(w.transpose(0, 3, 1, 2))
+        self.f.raw[f"{self.prefix}{name}.weight"] = "F32", raw
+        self.f.vector(f"{self.prefix}{name}.bias", rng.normal(size=outputs) / 4)
+        self.real[name + ".bias"] = self.f.real[f"{self.prefix}{name}.bias"]
+
+    def norm(self, name, channels):
+        for x in ("weight", "bias"):
+            self.f.vector(f"{self.prefix}{name}.{x}", rng.uniform(0.5, 1, channels))
+            self.real[f"{name}.{x}"] = self.f.real[f"{self.prefix}{name}.{x}"]
+
+    def resnet(self, name, inputs, outputs):
+        self.norm(name + ".norm1", inputs)
+        self.conv(name + ".conv1", outputs, 3, inputs)
+        self.norm(name + ".norm2", outputs)
+        self.conv(name + ".conv2", outputs, 3, outputs)
+        if inputs != outputs:
+            self.conv(name + ".conv_shortcut", outputs, 1, inputs)
+
+    def middle(self, dim):
+        self.resnet("mid_block.resnets.0", dim, dim)
+        self.resnet("mid_block.resnets.1", dim, dim)
+        self.norm("mid_block.attentions.0.group_norm", dim)
+        for x in ("to_q", "to_k", "to_v", "to_out"):
+            name = f"{self.prefix}mid_block.attentions.0.{x}"
+            self.f.linear(name, dim, dim)
+            self.f.vector(name + ".bias", rng.normal(size=dim) / 4)
+
+    def run_conv(self, name, x):
+        return convolve(x, self.real[name], self.real[name + ".bias"])
+
+    def run_down(self, name, x):
+        """Every other pixel, with a border of zeros below and right."""
+        w = self.real[name]
+        x = np.pad(x, ((0, 1), (0, 1), (0, 0)))
+        x = np.lib.stride_tricks.sliding_window_view(x, (3, 3), (0, 1))[::2, ::2]
+        return np.einsum("yxihw,ohwi->yxo", x, w, optimize=True) + self.real[name + ".bias"]
+
+    def run_norm(self, name, x):
+        return group_norm(x, self.real[name + ".weight"], self.real[name + ".bias"])
+
+    def run_resnet(self, name, x):
+        y = self.run_conv(name + ".conv1", silu(self.run_norm(name + ".norm1", x)))
+        y = self.run_conv(name + ".conv2", silu(self.run_norm(name + ".norm2", y)))
+        short = name + ".conv_shortcut"
+        return y + (self.run_conv(short, x) if short in self.real else x)
+
+    def run_middle(self, x):
+        x = self.run_resnet("mid_block.resnets.0", x)
+        at, real = f"{self.prefix}mid_block.attentions.0.", self.f.real
+        y = self.run_norm("mid_block.attentions.0.group_norm", x).reshape(-1, x.shape[-1])
+        q, k, v = (y @ real[at + i].T + real[at + i + ".bias"] for i in ("to_q", "to_k", "to_v"))
+        s = q @ k.T / x.shape[-1] ** 0.5
+        s = np.exp(s - s.max(-1, keepdims=True))
+        y = s / s.sum(-1, keepdims=True) @ v @ real[at + "to_out"].T + real[at + "to_out.bias"]
+        return self.run_resnet("mid_block.resnets.1", x + y.reshape(x.shape))
+
+
 @pytest.mark.parametrize("last", [True, False], ids=["channels-last", "channels-first"])
 def test_image_decoder(kernels, tmp_path, last):
     from ulmium.vae import Decoder
 
-    f, real = Files(), {}
-
-    def conv(name, outputs, size, inputs):
-        w = rng.normal(size=(outputs, size, size, inputs)).astype(np.float32)
-        w /= size * inputs**0.5
-        real[name] = w
-        f.raw[f"decoder.{name}.weight"] = (
-            "F32",
-            w if last else np.ascontiguousarray(w.transpose(0, 3, 1, 2)),
-        )
-        f.vector(f"decoder.{name}.bias", rng.normal(size=outputs) / 4)
-        real[name + ".bias"] = f.real[f"decoder.{name}.bias"]
-
-    def norm(name, channels):
-        for x in ("weight", "bias"):
-            f.vector(f"decoder.{name}.{x}", rng.uniform(0.5, 1, channels))
-            real[f"{name}.{x}"] = f.real[f"decoder.{name}.{x}"]
-
-    def resnet(name, inputs, outputs):
-        norm(name + ".norm1", inputs)
-        conv(name + ".conv1", outputs, 3, inputs)
-        norm(name + ".norm2", outputs)
-        conv(name + ".conv2", outputs, 3, outputs)
-        if inputs != outputs:
-            conv(name + ".conv_shortcut", outputs, 1, inputs)
-
-    conv("conv_in", 256, 3, 16)
-    resnet("mid_block.resnets.0", 256, 256)
-    resnet("mid_block.resnets.1", 256, 256)
-    middle = "mid_block.attentions.0."
-    norm(middle + "group_norm", 256)
-    for x in ("to_q", "to_k", "to_v", "to_out"):
-        f.linear(f"decoder.{middle}{x}", 256, 256)
-        f.vector(f"decoder.{middle}{x}.bias", rng.normal(size=256) / 4)
-    resnet("up_blocks.0.resnets.0", 256, 256)
-    conv("up_blocks.0.upsamplers.0.conv", 256, 3, 256)
-    resnet("up_blocks.1.resnets.0", 256, 128)
-    norm("conv_norm_out", 128)
-    conv("conv_out", 3, 3, 128)
-    f.write(tmp_path / "0.safetensors")
-
-    def run_conv(name, x):
-        return convolve(x, real[name], real[name + ".bias"])
-
-    def run_norm(name, x):
-        return group_norm(x, real[name + ".weight"], real[name + ".bias"])
-
-    def run_resnet(name, x):
-        y = run_conv(name + ".conv1", silu(run_norm(name + ".norm1", x)))
-        y = run_conv(name + ".conv2", silu(run_norm(name + ".norm2", y)))
-        return y + (run_conv(name + ".conv_shortcut", x) if name + ".conv_shortcut" in real else x)
+    l = Layers("decoder.", last)
+    l.conv("conv_in", 256, 3, 16)
+    l.middle(256)
+    l.resnet("up_blocks.0.resnets.0", 256, 256)
+    l.conv("up_blocks.0.upsamplers.0.conv", 256, 3, 256)
+    l.resnet("up_blocks.1.resnets.0", 256, 128)
+    l.norm("conv_norm_out", 128)
+    l.conv("conv_out", 3, 3, 128)
+    l.f.write(tmp_path / "0.safetensors")
 
     decoder = Decoder(kernels, Checkpoint(tmp_path))
     for height, width in ((6, 10), (4, 21)):
         latents = rng.normal(size=(height, width, 16)).astype(np.float32)
-        x = run_resnet("mid_block.resnets.0", run_conv("conv_in", latents))
-        y = run_norm(middle + "group_norm", x).reshape(-1, 256)
-        at = "decoder." + middle
-        q, k, v = (
-            y @ f.real[at + i].T + f.real[at + i + ".bias"] for i in ("to_q", "to_k", "to_v")
-        )
-        s = q @ k.T / 16
-        s = np.exp(s - s.max(-1, keepdims=True))
-        y = s / s.sum(-1, keepdims=True) @ v @ f.real[at + "to_out"].T + f.real[at + "to_out.bias"]
-        x = run_resnet("mid_block.resnets.1", x + y.reshape(x.shape))
-        x = run_resnet("up_blocks.0.resnets.0", x)
-        x = run_conv("up_blocks.0.upsamplers.0.conv", x.repeat(2, 0).repeat(2, 1))
-        x = run_resnet("up_blocks.1.resnets.0", x)
-        x = run_conv("conv_out", silu(run_norm("conv_norm_out", x)))
+        x = l.run_middle(l.run_conv("conv_in", latents))
+        x = l.run_resnet("up_blocks.0.resnets.0", x)
+        x = l.run_conv("up_blocks.0.upsamplers.0.conv", x.repeat(2, 0).repeat(2, 1))
+        x = l.run_resnet("up_blocks.1.resnets.0", x)
+        x = l.run_conv("conv_out", silu(l.run_norm("conv_norm_out", x)))
         error = off(decoder(latents), x)
         print("error", error)
         assert error < 0.03  # the weights of convolutions have 8 bits
 
 
-def test_flux2_transformer(kernels, tmp_path):
+@pytest.mark.parametrize("last", [True, False], ids=["channels-last", "channels-first"])
+def test_image_encoder(kernels, tmp_path, last):
+    from ulmium.vae import Encoder
+
+    l = Layers("encoder.", last)
+    l.conv("conv_in", 128, 3, 3)
+    l.resnet("down_blocks.0.resnets.0", 128, 128)
+    l.conv("down_blocks.0.downsamplers.0.conv", 128, 3, 128)
+    l.resnet("down_blocks.1.resnets.0", 128, 256)
+    l.conv("down_blocks.1.downsamplers.0.conv", 256, 3, 256)
+    l.resnet("down_blocks.2.resnets.0", 256, 256)
+    l.middle(256)
+    l.norm("conv_norm_out", 256)
+    l.conv("conv_out", 32, 3, 256)
+    l.f.write(tmp_path / "0.safetensors")
+
+    encoder = Encoder(kernels, Checkpoint(tmp_path))
+    for height, width in ((24, 40), (16, 84), (68, 36)):
+        pixels = rng.uniform(-1, 1, (height, width, 3)).astype(np.float32)
+        x = l.run_conv("conv_in", pixels)
+        for i in range(3):
+            x = l.run_resnet(f"down_blocks.{i}.resnets.0", x)
+            if i < 2:
+                x = l.run_down(f"down_blocks.{i}.downsamplers.0.conv", x)
+        x = l.run_conv("conv_out", silu(l.run_norm("conv_norm_out", l.run_middle(x))))
+        for _ in range(2):
+            made = encoder(pixels)
+        assert made.shape == (height // 4, width // 4, 32)
+        error = off(made, x)
+        print("error", error)
+        assert error < 0.03
+
+
+@pytest.mark.parametrize("sizes", [[], [(6, 4), (3, 11)]], ids=["text", "images"])
+def test_flux2_transformer(kernels, tmp_path, sizes):
     from ulmium.flux2 import Transformer
 
     files = flux2_files()
@@ -287,16 +337,21 @@ def test_flux2_transformer(kernels, tmp_path):
     height, width, times = 9, 15, [1000.0, 400.0]
     text = rng.normal(size=(48, 640)).astype(np.float32)
     latents = rng.normal(size=(height * width, 128)).astype(np.float32)
-    model.start(text, height, width, times)
+    images = [rng.normal(size=(*size, 128)).astype(np.float32) for size in sizes]
+    for _ in range(2):  # the second time with memory that has been used
+        model.start(text, height, width, times, images)
 
-    places = np.zeros((48 + height * width, 4))
-    places[:48, 3] = np.arange(48)
-    places[48:, 1], places[48:, 2] = np.divmod(np.arange(height * width), width)
+    places = np.zeros((48, 4))
+    places[:, 3] = np.arange(48)
+    for i, (h, w) in enumerate([(height, width), *sizes]):
+        more = [np.full(h * w, 10 * i), *np.divmod(np.arange(h * w), w), np.zeros(h * w)]
+        places = np.concatenate([places, np.stack(more, 1)])
+    everything = np.concatenate([latents, *(x.reshape(-1, 128) for x in images)])
     speed = 1 / 2000 ** (np.arange(16) / 16)
     angles = (places[:, :, None] * speed).reshape(len(places), -1)
     turns = np.stack([np.cos(angles), np.sin(angles)], -1)
     for i, time in enumerate(times):
-        want = flux2(files.real, latents, text, turns, time)
+        want = flux2(files.real, everything, text, turns, time)[: len(latents)]
         error = off(model.step(i, latents), want)
         print("error", error)
         assert error < (0.05 if kernels.fast != kernels.exact else 0.005)

@@ -31,7 +31,7 @@ class Guides:
         with self.lock:
             if self._tokenizer is None:
                 self._tokenizer = LLTokenizer(
-                    self.text.file, n_vocab=self.vocab, eos_token=sorted(self.text.stop_ids)
+                    self.text.json, n_vocab=self.vocab, eos_token=sorted(self.text.stop_ids)
                 )
         return self._tokenizer
 

@@ -4,22 +4,64 @@ import argparse
 import json
 import sys
 import time
+from pathlib import Path
 
 from .engine import EngineError
 from .llm import LLM
+from .lora import parse
 from .scheduler import Request
 from .text import Detokenizer
 
 
-def serve(args, llm):
+def run_server(args, app, where=""):
     import uvicorn
 
-    from .server import create_app
-
-    app = create_app(llm.scheduler, llm.text, args.name or args.model, llm.eyes)
-    print(f"serving {args.model} on {llm.model.device}: http://{args.host}:{args.port}/v1")
+    print(f"serving {args.model}{where}: http://{args.host}:{args.port}/v1")
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     app.state.worker.stop()
+
+
+def serve(args, llm):
+    from .server import create_app
+
+    app = create_app(llm.scheduler, llm.text, args.name or args.model, llm.senses)
+    run_server(args, app, f" on {llm.model.device}")
+
+
+def kind_of(model: str) -> str:
+    """Whether a folder or Hugging Face id has a model for images, for videos or for text."""
+    from huggingface_hub import constants, list_repo_files
+
+    from .videos import FILES
+
+    path = Path(model).expanduser()
+    if path.suffix == ".gguf" or ":" in str(model):  # a GGUF file, or one in a repository
+        return "text"
+    if not path.is_dir():
+        # What was downloaded before answers this without a network.
+        cached = Path(constants.HF_HUB_CACHE, "models--" + model.replace("/", "--"))
+        main = cached / "refs" / "main"
+        path = cached / "snapshots" / (main.read_text().strip() if main.exists() else "main")
+    names = [x.name for x in path.iterdir()] if path.is_dir() else list_repo_files(model)
+    names = {name.partition("/")[0] for name in names}
+    if {"transformer", "vae"} <= names:
+        return "image"
+    return "video" if set(FILES.values()) <= names else "text"
+
+
+def serve_media(args, kind):
+    from . import media
+    from .images import ImageModel
+    from .videos import VideoModel
+
+    name = args.name or args.model
+    if kind == "image":
+        model = ImageModel(args.model, args.int8, args.lora)
+        app = media.create_image_app(model, name)
+    else:
+        model = VideoModel(args.model, args.text_encoder, args.int8, args.lora)
+        app = media.create_video_app(model, name)
+    run_server(args, app)
 
 
 def generate(args, llm):
@@ -113,9 +155,10 @@ def size(args):
 def image(args):
     from .images import ImageModel, write_png
 
-    width, height = size(args)
-    model = ImageModel(args.model, int8=args.int8)
-    pixels = model.generate(args.prompt, height, width, args.steps, args.seed)
+    width, height = size(args) if args.size else (None, None)
+    model = ImageModel(args.model, args.int8, args.lora)
+    pixels = model.generate(args.prompt, height, width, args.steps, args.seed,
+                            images=args.image, strength=args.strength)  # fmt: skip
     write_png(args.output, pixels)
     print(f"{args.output}: {model.seconds['total']:.1f} s")
 
@@ -123,10 +166,10 @@ def image(args):
 def video(args):
     from .videos import VideoModel, write_mp4
 
-    model = VideoModel(args.model, args.text_encoder, args.int8)
+    model = VideoModel(args.model, args.text_encoder, args.int8, args.lora)
     width, height = size(args)
     frames, samples = model.generate(
-        args.prompt, height, width, args.frames, args.frame_rate, args.seed
+        args.prompt, height, width, args.frames, args.frame_rate, args.seed, image=args.image
     )
     write_mp4(args.output, frames, args.frame_rate, samples)
     print(f"{args.output}: {model.seconds['total']:.1f} s")
@@ -139,7 +182,11 @@ def main():
     def command(name, run, help):
         p = commands.add_parser(name, help=help)
         p.set_defaults(run=run)
-        p.add_argument("model", help="checkpoint folder or Hugging Face id")
+        p.add_argument(
+            "model",
+            help="checkpoint folder, GGUF file or Hugging Face id. With GGUF, a file can be picked "
+            "after a colon, as in unsloth/Qwen3-14B-GGUF:Q4_0",
+        )
         p.add_argument("--max-context", type=int, default=8192, help="tokens per request")
         p.add_argument("--max-seqs", type=int, default=32, help="requests generating at once")
         p.add_argument(
@@ -169,10 +216,36 @@ def main():
         )
         return p
 
-    p = command("serve", serve, "start an OpenAI-compatible server")
+    def add_loras(p):
+        p.add_argument(
+            "--lora",
+            type=parse,
+            action="append",
+            default=[],
+            metavar="FILE[:STRENGTH]",
+            help="a LoRA for an image or video model, as in style.safetensors:0.8. "
+            "Can be given several times",
+        )
+
+    def add_text_encoder(p):
+        p.add_argument(
+            "--text-encoder",
+            default="mlx-community/gemma-3-12b-it-4bit",
+            help="for LTX-2.3: a folder or Hugging Face id of Gemma 3 12B",
+        )
+
+    p = command("serve", serve, "start an OpenAI-compatible server for text, images or videos")
+    add_loras(p)
+    add_text_encoder(p)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--name", help="model name to report")
+    p.add_argument(
+        "--rerank",
+        action="store_true",
+        default=None,
+        help="the model is a Qwen3-Reranker, if its files and name do not say so",
+    )
 
     p = command("generate", generate, "answer one prompt")
     p.add_argument("prompt")
@@ -195,6 +268,7 @@ def main():
         p.add_argument("-o", "--output", default=output, help="the file to write")
         p.add_argument("--size", default=size, help=f"width x height, in multiples of {multiple}")
         p.add_argument("--seed", type=int, default=0)
+        add_loras(p)
         p.add_argument(
             "--no-int8",
             dest="int8",
@@ -203,19 +277,29 @@ def main():
         )
         return p
 
-    p = maker("image", image, "make an image from text", "FLUX.2 klein 4B or Z-Image-Turbo",
-              "image.png", "1024x1024", 16)  # fmt: skip
+    p = maker("image", image, "make an image from text, or change one",
+              "FLUX.2 klein 4B or Z-Image-Turbo", "image.png", None,
+              "16 (default: 1024x1024, or the shape of the first --image)")  # fmt: skip
+    p.add_argument(
+        "--image",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help="an image to change. FLUX.2 klein can take several",
+    )
+    p.add_argument(
+        "--strength",
+        type=float,
+        help="with Z-Image-Turbo and --image: how much may change, up to 1 (default: 0.6)",
+    )
     p.add_argument("--steps", type=int, help="default: what the model was made for")
 
-    p = maker("video", video, "make a video with sound from text", "LTX-2.3", "video.mp4",
+    p = maker("video", video, "make a video with sound from text, or from an image too", "LTX-2.3", "video.mp4",
               "768x512", 64)  # fmt: skip
     p.add_argument("--frames", type=int, default=97, help="8 times any number, plus 1")
+    p.add_argument("--image", metavar="FILE", help="an image to start the video from")
     p.add_argument("--frame-rate", type=float, default=24.0)
-    p.add_argument(
-        "--text-encoder",
-        default="mlx-community/gemma-3-12b-it-4bit",
-        help="Gemma 3 12B: a folder or Hugging Face id",
-    )
+    add_text_encoder(p)
 
     args = parser.parse_args()
     if hasattr(args, "make"):
@@ -223,6 +307,15 @@ def main():
             return args.make(args)
         except (EngineError, ValueError) as error:
             sys.exit(f"error: {error}")
+    if args.run is serve:
+        try:
+            kind = kind_of(args.model)
+            if kind != "text":
+                return serve_media(args, kind)
+        except (EngineError, ValueError, OSError) as error:
+            sys.exit(f"error: {error}")
+        if args.lora:
+            sys.exit("error: --lora is for image and video models")
     try:
         llm = LLM(
             args.model,
@@ -233,6 +326,7 @@ def main():
             int8=args.int8,
             draft=args.draft,
             guesses=args.guesses,
+            rerank=getattr(args, "rerank", None),
         )
     except EngineError as error:
         sys.exit(f"error: {error}")

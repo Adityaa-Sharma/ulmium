@@ -22,6 +22,7 @@ VOCAB, DIM, HIDDEN, LAYERS, HEAD_DIM = 256, 128, 320, 2, 64
 GEMMA3_SCALAR = 168  # its attention scores are divided by the root of this
 SOFTCAP = 100.0  # of Gemma's logits, which come to 100 without it
 CELL = 128  # elements of a head in linear attention
+NEAR = 0.01  # how far a product may be from the reference
 
 
 def bfloat(a):
@@ -33,9 +34,9 @@ def from_bfloat(a):
     return (a.astype(np.uint32) << 16).view(np.float32)
 
 
-def to_int8(x):
-    """Rounds every group of 64 values to 127 steps either side of zero."""
-    groups = x.reshape(len(x), -1, 64)
+def to_int8(x, group):
+    """Rounds every group of values to 127 steps either side of zero."""
+    groups = x.reshape(len(x), -1, group)
     step = np.abs(groups).max(-1, keepdims=True) / 127
     return (np.rint(groups / np.where(step > 0, step, 1)) * step).reshape(x.shape)
 
@@ -52,6 +53,7 @@ class Checkpoint:
     """Writes a random checkpoint and keeps the dequantized weights."""
 
     stretch = 1.0  # how much longer YaRN makes queries and keys
+    unrounded = frozenset()  # matrices whose input always keeps 16 bits
     swap = False  # whether experts that are a close call go the other way
     images = ()  # the first token and the vectors of every image
 
@@ -292,7 +294,7 @@ class Checkpoint:
 
         def linear(x, name, rows=slice(None), expert=...):
             if rounded is not None:
-                x = np.where(np.asarray(rounded)[rows, None], to_int8(x), x)
+                x = np.where(np.asarray(rounded)[rows, None], to_int8(x, self.group), x)
             return x @ w[name][expert].T
 
         h = w["model.embed_tokens"][tokens] * (np.sqrt(DIM) if self.gemma else 1)
@@ -354,7 +356,7 @@ class Checkpoint:
         ahead = behind < 0
         # The tokens of an image see all of it, but only in layers with a window. transformers
         # says so in create_masks_for_vision_model, while mlx-vlm lets them in all layers.
-        for start, vectors in self.images if window else ():
+        for start, vectors in self.images if window or self.gemma == 3 else ():
             ahead[(part := slice(start, start + len(vectors))), part] = False
         hidden = ahead | (behind >= (window or n)) | self.unseen(x, layer, linear)
         score[:, hidden] = -np.inf
@@ -925,7 +927,7 @@ class Qwen4(Hybrid):
 
         def linear(x, name, rows=slice(None), expert=...):
             if rounded is not None:
-                x = np.where(np.asarray(rounded)[rows, None], to_int8(x), x)
+                x = np.where(np.asarray(rounded)[rows, None], to_int8(x, self.group), x)
             return x @ w[name][expert].T
 
         h = np.repeat(w["model.embed_tokens"][tokens][:, None], self.STREAMS, 1)
@@ -975,6 +977,14 @@ def two_kinds(attention, gemma=0, heads=4, sharpness=1.0, kind="BF16", mlp=(HIDD
     return (4, True, kind, True, 64, heads, 2, sharpness, VOCAB, *mlp, attention, gemma)
 
 
+def rename(path, checkpoint, kind):
+    """Gives a model another type."""
+    text = checkpoint.cfg["text_config"] | {"model_type": kind + "_text"}
+    checkpoint.cfg |= {"model_type": kind, "text_config": text}
+    (path / "config.json").write_text(json.dumps(checkpoint.cfg))
+    return checkpoint
+
+
 # Windows shorter than a KV block of 32, of one more, and longer than every prompt, next to
 # layers without one. Then Gemma 4, whose heads of 256 and 512 elements take several
 # simdgroups. Its scores are not scaled down, so its queries are smaller here. Most are in
@@ -1003,6 +1013,9 @@ CASES |= {
     ),
     "gemma-small-bfloat": lambda path: SmallGemma(
         path, [(2, 256, 40, False), (2, 512, 0, False)] * 2, 2, size=256, heads=8, kind="BF16"
+    ),
+    "gemma-unified": lambda path: rename(
+        path, Checkpoint(path, *CASES["gemma-window-20"]), "gemma4_unified"
     ),
     "gpt-oss": GptOss,
     "gpt-oss-f16": lambda path: GptOss(path, 4, "F16", heads=4, window=20, sink=4.0),
@@ -1058,7 +1071,9 @@ def loaded(request, tmp_path, path):
         model.close()
         pytest.skip("this GPU or macOS version has no neural accelerators")
     assert model.uses_tensor == path["tensor"], "the neural accelerator kernels did not build"
-    fits = checkpoint.bits == 4 and checkpoint.group == 64 and not isinstance(checkpoint, GptOss)
+    fits = (
+        checkpoint.bits == 4 and checkpoint.group in (32, 64) and not isinstance(checkpoint, GptOss)
+    )
     assert model.uses_int8 == (path["int8"] and fits), "the 8-bit kernels are off"
     yield checkpoint, model
     model.close()
@@ -1107,22 +1122,18 @@ def test_multiply(loaded, n):
         stored, x = checkpoint.small(x.astype(np.float32))
         got = run(model, checkpoint.kind, name, stored, len(w))
         want = x @ w.T
-        exact = name in (
-            "gate",
-            "up",
-            "router",
-            "fade",
-            "rate",
-            "input_gate",
-            "input_up",
-        )  # see test_mlp for the first two
+        exact = name in ("gate", "up", "router", "fade", "rate")  # see test_mlp for the first two
+        exact = exact or name in ("input_gate", "input_up")
+        exact = exact or f"model.layers.0.{full}" in checkpoint.unrounded
         rows = None if exact else rounded(model, n)
         if rows is not None and rows.any():
             # The rounding error only meets the part of a weight above the 8th level.
-            middle = np.repeat(checkpoint.middle[f"model.layers.0.{full}"], 64, axis=1)
-            want = want + ((to_int8(x) - x) * rows[:, None]) @ (w - middle).T
+            middle = np.repeat(
+                checkpoint.middle[f"model.layers.0.{full}"], checkpoint.group, axis=1
+            )
+            want = want + ((to_int8(x, checkpoint.group) - x) * rows[:, None]) @ (w - middle).T
         error = np.abs(got - want).max(1) / np.abs(want).max(1)
-        assert error.max() < 0.01, f"{name}: relative error {error.max():.4f}"
+        assert error.max() < NEAR, f"{name}: relative error {error.max():.4f}"
 
 
 def run(model, kind, name, x, out):
@@ -1139,7 +1150,7 @@ def test_mlp(loaded, n):
     x = np.random.default_rng(n).normal(size=(n, DIM))
     _, x = checkpoint.small(x.astype(np.float32))
     # Leave out values halfway between two integers, which may round either way.
-    groups = x.reshape(n, -1, 64)
+    groups = x.reshape(n, -1, checkpoint.group)
     codes = groups * 127 / np.abs(groups).max(-1, keepdims=True)
     x[(np.abs(codes % 1 - 0.5) < 1e-4).reshape(x.shape)] = 0
     stored, x = checkpoint.small(x)
@@ -1148,9 +1159,9 @@ def test_mlp(loaded, n):
     # The engine rounds with exact sums, which adds back the error's share of the bias.
     def linear(x, name, rows, expert):
         w = checkpoint.w[name][expert].T
-        if mask is None:
+        if mask is None or name in checkpoint.unrounded:
             return x @ w
-        near = np.where(mask[rows, None], to_int8(x), x)
+        near = np.where(mask[rows, None], to_int8(x, checkpoint.group), x)
         middle = np.repeat(checkpoint.middle[name][expert], checkpoint.group, axis=-1).T
         return x @ w + (near - x) @ (w - middle)
 
@@ -1162,7 +1173,7 @@ def test_mlp(loaded, n):
     for name, want in wants.items():
         got = run(model, checkpoint.kind, name, stored, DIM)
         error = np.abs(got - want).max(1) / np.abs(want).max(1)
-        assert error.max() < 0.01, f"{name}: relative error {error.max():.4f}"
+        assert error.max() < NEAR, f"{name}: relative error {error.max():.4f}"
 
 
 def table(model, *blocks):
@@ -1230,11 +1241,11 @@ def test_any_row_can_be_read(loaded, n):
                 assert what or out[i] == got.argmax()
 
 
-GEMMA4 = [case for case in CASES if case.startswith("gemma-")]
+GEMMA = [case for case in CASES if case.startswith(("gemma-", "gemma3-"))]
 
 
 @pytest.mark.parametrize("cuts", [(), (10, 47), (3, 60, 61, 70), (47, 90), (9, 48, 53, 80)])
-@pytest.mark.parametrize("case", GEMMA4)
+@pytest.mark.parametrize("case", GEMMA)
 def test_images(tmp_path, path, case, cuts):
     """Vectors take the place of tokens, which then also see what follows in their image."""
     checkpoint = make(tmp_path, case)
@@ -1682,6 +1693,35 @@ def test_odd_vocabulary_can_only_embed(tmp_path, path):
     while scheduler.busy:
         scheduler.step()
     close(r.vector, unit(checkpoint.hidden(np.array(prompt))[-1][:16]))
+    model.close()
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+@pytest.mark.parametrize("tied", [True, False])
+def test_scores(tmp_path, path, tied, bits):
+    """P(yes) against no, for texts with a common start and an odd vocabulary."""
+    checkpoint = Checkpoint(tmp_path, bits, True, "BF16", tied, vocab=VOCAB + 5)
+    yes, no = VOCAB + 4, 9
+    options = {"max_context": 256, "max_seqs": 8, "max_tokens": 128, "kv_gb": 0.05}
+    model = Model(tmp_path, answers=(yes, no), **options, **path)
+    rng = np.random.default_rng(5)
+    start = rng.integers(0, VOCAB, 70).tolist()
+    prompts = [start + rng.integers(0, VOCAB, n).tolist() for n in (1, 5, 40, 100, 186)]
+    requests = [Request(p, rank=True) for p in prompts]
+    scheduler = Scheduler(model)
+    for r in requests:
+        scheduler.add(r)
+    while scheduler.busy:
+        scheduler.step()
+    w = checkpoint.w.get("lm_head", checkpoint.w["model.embed_tokens"])
+    np.testing.assert_allclose(model.verdict, w[yes] - w[no], atol=1e-6)
+    for r in requests:
+        hidden = checkpoint.hidden(np.array(r.prompt))[-1]
+        got = np.log(r.score / (1 - r.score))
+        off = 0.1 if model.uses_int8 else 0.03
+        assert abs(got - hidden @ (w[yes] - w[no])) < off * np.linalg.norm(hidden) * np.linalg.norm(
+            model.verdict
+        )
     model.close()
 
 

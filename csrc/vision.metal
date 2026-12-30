@@ -5,6 +5,7 @@
 //   T            the type of the weights and of what products read and make, bfloat or half
 //   TENSOR       whether to use the GPU's neural accelerators
 //   DIM, HEADS, HEAD, EPS
+//   BIASES       1 for towers with LayerNorm and biases, 0 for those of Gemma 4 with RMSNorm
 //
 // How things lie in memory:
 //   stream   [patches][DIM], in 32 bits
@@ -91,23 +92,37 @@ kernel void product(device const T* x [[buffer(0)]],
 }
 #endif
 
-// gelu(gate) * up, with the usual approximation. tanh is 1 long before 9, and its exp() would
-// overflow later.
+// The usual approximation. tanh is 1 long before 9, and its exp() would overflow later.
+inline float4 gelu(float4 x) {
+  return 0.5f * x * (1.0f + tanh(clamp(0.7978845608f * (x + 0.044715f * x * x * x), -9.0f, 9.0f)));
+}
+
+#if BIASES
+// gelu(made + bias)
+kernel void gate(device const vec<T, 4>* made [[buffer(0)]],
+                 device const float4* bias [[buffer(1)]],
+                 device vec<T, 4>* to [[buffer(2)]],
+                 constant int& count [[buffer(3)]],
+                 uint i [[thread_position_in_grid]]) {
+  if (int(i) >= count) return;
+  to[i] = vec<T, 4>(gelu(float4(made[i]) + bias[i % (OUT / 4)]));
+}
+#else
+// gelu(gate) * up
 kernel void gate(device const vec<T, 4>* gates [[buffer(0)]],
                  device const vec<T, 4>* ups [[buffer(1)]],
                  device vec<T, 4>* to [[buffer(2)]],
                  constant int& count [[buffer(3)]],
                  uint i [[thread_position_in_grid]]) {
   if (int(i) >= count) return;
-  const float4 x = float4(gates[i]);
-  const float4 z = clamp(0.7978845608f * (x + 0.044715f * x * x * x), -9.0f, 9.0f);
-  to[i] = vec<T, 4>(0.5f * x * (1.0f + tanh(z)) * float4(ups[i]));
+  to[i] = vec<T, 4>(gelu(float4(gates[i])) * float4(ups[i]));
 }
+#endif
 
 // ---------------------------------------------------------------- norms
 
-inline float together(float4 v, uint sg, uint sgs, threadgroup float* shared) {
-  shared[sg] = simd_sum(dot(v, v));
+inline float together(float v, uint sg, uint sgs, threadgroup float* shared) {
+  shared[sg] = simd_sum(v);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   float sum = 0;
   for (uint i = 0; i < sgs; i++) sum += shared[i];
@@ -115,6 +130,27 @@ inline float together(float4 v, uint sg, uint sgs, threadgroup float* shared) {
   return sum;
 }
 
+#if BIASES
+// stream += made + bias, and then x = norm(stream) * scale + shift. A threadgroup is a patch.
+kernel void prepare(device float4* stream [[buffer(0)]],
+                    device const vec<T, 4>* made [[buffer(1)]],  // only read if ADDS
+                    device const float4* bias [[buffer(2)]],
+                    device const float4* scale [[buffer(3)]],
+                    device vec<T, 4>* x [[buffer(4)]],
+                    device const float4* shift [[buffer(5)]],
+                    uint tok [[threadgroup_position_in_grid]],
+                    uint tid [[thread_index_in_threadgroup]],
+                    uint sg [[simdgroup_index_in_threadgroup]],
+                    uint sgs [[simdgroups_per_threadgroup]],
+                    threadgroup float* shared [[threadgroup(0)]]) {
+  const ulong at = ulong(tok) * (DIM / 4) + tid;
+  float4 h = stream[at];
+  if (ADDS) stream[at] = h = h + float4(made[at]) + bias[tid];
+  h -= together(dot(h, float4(1)), sg, sgs, shared) / DIM;
+  const float square = together(dot(h, h), sg, sgs, shared) / DIM;
+  x[at] = vec<T, 4>(h * rsqrt(square + EPS) * scale[tid] + shift[tid]);
+}
+#else
 // stream += norm(made) * after, and then x = norm(stream) * before. A threadgroup is a patch.
 kernel void prepare(device float4* stream [[buffer(0)]],
                     device const vec<T, 4>* made [[buffer(1)]],  // only read if ADDS
@@ -130,14 +166,45 @@ kernel void prepare(device float4* stream [[buffer(0)]],
   float4 h = stream[at];
   if (ADDS) {
     const float4 v = float4(made[at]);
-    h += v * rsqrt(together(v, sg, sgs, shared) / DIM + EPS) * after[tid];
+    h += v * rsqrt(together(dot(v, v), sg, sgs, shared) / DIM + EPS) * after[tid];
     stream[at] = h;
   }
-  x[at] = vec<T, 4>(h * rsqrt(together(h, sg, sgs, shared) / DIM + EPS) * before[tid]);
+  x[at] = vec<T, 4>(h * rsqrt(together(dot(h, h), sg, sgs, shared) / DIM + EPS) * before[tid]);
 }
+#endif
 
 // ---------------------------------------------------------------- attention
 
+#if BIASES
+// Adds the bias to one head of a patch. Queries and keys are scaled, so that their products come
+// out divided by sqrt(HEAD), and rotated: element i together with i + HEAD / 2.
+kernel void rotate(device const T* made [[buffer(0)]],        // [patch][HEADS][HEAD]
+                   device const float* bias [[buffer(1)]],    // [HEADS][HEAD]
+                   device const float2* turns [[buffer(2)]],  // [patch][HEAD / 2], cos and sin
+                   device half* heads [[buffer(3)]],
+                   constant int& room [[buffer(4)]],          // for patches per head
+                   uint2 tg [[threadgroup_position_in_grid]],
+                   uint lane [[thread_index_in_simdgroup]]) {
+  constexpr int HALF = HEAD / 2;
+  const int width = VALUES ? WIDE : SPAN;
+  made += (ulong(tg.x) * HEADS + tg.y) * HEAD;
+  bias += tg.y * HEAD;
+  heads += (ulong(tg.y) * room + tg.x) * width;
+  turns += tg.x * HALF;
+  const float scale = rsqrt(sqrt(float(HEAD)));
+  for (int e = lane; e < width; e += 32) {
+    if (VALUES || e >= HEAD) {
+      heads[e] = e < HEAD ? half(float(made[e]) + bias[e]) : 0.0h;
+      continue;
+    }
+    const bool low = e < HALF;
+    const int other = low ? e + HALF : e - HALF;
+    const float2 turn = turns[e % HALF];
+    const float a = float(made[e]) + bias[e], b = float(made[other]) + bias[other];
+    heads[e] = half(scale * (low ? a * turn.x - b * turn.y : a * turn.x + b * turn.y));
+  }
+}
+#else
 // Normalizes one head of a patch. In queries and keys, the first half of a head is then rotated
 // by the patch's column, and the second half by its row.
 kernel void rotate(device const T* made [[buffer(0)]],        // [patch][HEADS][HEAD]
@@ -168,6 +235,7 @@ kernel void rotate(device const T* made [[buffer(0)]],        // [patch][HEADS][
     heads[e] = half(low ? a * turn.x - b * turn.y : a * turn.x + b * turn.y);
   }
 }
+#endif
 
 #if TENSOR
 // A simdgroup is 16 patches of a head. For each 64 keys, scores = Q x K^T, softmax weights in

@@ -76,6 +76,8 @@ void ulm_gpu_destroy(ulm_gpu* g) {
   }
 }
 
+const char* ulm_gpu_name(ulm_gpu* g) { return g->device.name.UTF8String; }
+
 int ulm_gpu_has_accelerators(ulm_gpu* g) { return g->has_accelerators; }
 
 int ulm_gpu_library(ulm_gpu* g, const char* source, int tensor) {
