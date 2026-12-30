@@ -22,7 +22,7 @@ from .scheduler import Image
 
 HERE = Path(__file__).parent
 FORMATS = ("JPEG", "PNG", "WEBP", "GIF")
-MOST_PIXELS = 64 << 20  # of an image that is still to be decoded
+MOST_PIXELS = 64_000_000  # of an image that is still to be decoded
 MOST_BYTES = 32 << 20  # of its file
 KEPT = 32  # images whose vectors are remembered
 TOGETHER = 4  # layers per command buffer, so that text can go on between them
@@ -46,7 +46,7 @@ def open_image(source):
                 raise ImageError(f"images can have at most {MOST_BYTES >> 20} MB")
             image = Image.open(io.BytesIO(source), formats=FORMATS)
         if image.width * image.height > MOST_PIXELS:
-            raise ImageError(f"images can have at most {MOST_PIXELS >> 20} megapixels")
+            raise ImageError(f"images can have at most {MOST_PIXELS // 10**6} megapixels")
         if not image.width or not image.height:
             raise ImageError("the image is empty")
         return ImageOps.exif_transpose(image).convert("RGB")
