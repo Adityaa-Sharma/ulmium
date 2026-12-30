@@ -516,6 +516,9 @@ def test_files_that_cannot_be_used(tmp_path):
         gguf.File(path)
     with pytest.raises(EngineError, match="'mamba' are not supported yet, only llama, qwen2"):
         gguf.File(tiny(path, "mamba"))
+    small = tiny(path, "gemma4", gemma4__attention__shared_kv_layers=20)
+    with pytest.raises(EngineError, match="E2B and E4B need an MLX checkpoint"):
+        gguf.File(small).config()
     three_bits = {"token_embd.weight": (11, (256, 32), bytes(256 * 32 // 256 * 110))}
     file = gguf.File(tiny(path, tensors=three_bits))
     file.tensors["output_norm.weight"] = None

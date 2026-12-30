@@ -25,6 +25,8 @@
 //            the size of their rows, and how far apart the tokens of its convolution are
 //   INDEX_HEADS, INDEX_MOST  query heads that choose what attention reads, or 0, and how many
 //            groups of tokens they choose
+//   LAYERS, LAYER_INPUT  the number of layers, and of the numbers that a token brings along for
+//            each of them, or 0
 //   GPT_OSS  whether it is gpt-oss: with biases everywhere, attention sinks and a clamped SwiGLU
 //   MXFP4    whether this library is for its experts, whose weights are tiny floats
 //   BLOCK    tokens per KV block
@@ -121,6 +123,50 @@ inline V activate(V x) {
   return x / (1.0f + exp(-x));
 #endif
 }
+
+#if LAYER_INPUT
+// In the smallest Gemma 4 models, a token brings along LAYER_INPUT numbers for every layer. They
+// come from a table like the embedding, and from the embedding itself times a matrix, whose
+// result is in `inputs` already and gets a norm per layer:
+//   inputs = (table * sqrt(LAYER_INPUT) + rms_norm(inputs / sqrt(DIM)) * weight) / sqrt(2)
+// A threadgroup is one simdgroup, and makes them for one token and layer.
+kernel void make_layer_inputs(device const uchar* w [[buffer(0)]],
+                              device const T* scales [[buffer(1)]],
+                              device const T* biases [[buffer(2)]],
+                              device const int* tokens [[buffer(3)]],
+                              device const int* previous [[buffer(4)]],
+                              device T* inputs [[buffer(5)]],
+                              device const T* weight [[buffer(6)]],
+                              uint2 at [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]]) {
+  constexpr int ROW = LAYERS * LAYER_INPUT;
+  int id = tokens[at.y];
+  if (id < 0) id = previous[-1 - id];
+  const ulong g = ulong(id) * (ROW / GROUP);
+  device const uchar* row = w + ulong(id) * (ROW * BITS / 8);
+  const int first = at.x * LAYER_INPUT;
+  inputs += at.y * ROW + first;
+  float ss = 0;
+  for (int i = tid; i < LAYER_INPUT; i += 32) ss += float(inputs[i]) * float(inputs[i]);
+  // The factor 1 / sqrt(DIM) only matters next to EPS.
+  const float inv = rsqrt(simd_sum(ss) / LAYER_INPUT + EPS * DIM);
+  for (int i = tid; i < LAYER_INPUT; i += 32) {
+    const int k = first + i;
+    const float own = float(scales[g + k / GROUP]) * float(unpack(row, k)) +
+                      float(biases[g + k / GROUP]);
+    inputs[i] = T((own * sqrt(float(LAYER_INPUT)) + float(inputs[i]) * inv * float(weight[i])) *
+                  M_SQRT1_2_F);
+  }
+}
+
+// Multiplies a layer's inputs, which start at `inputs` for the first token, by their gates.
+kernel void gate_layer_input(device T* gate [[buffer(0)]],
+                             device const T* inputs [[buffer(1)]],
+                             uint2 p [[thread_position_in_grid]]) {
+  device T& v = gate[p.y * LAYER_INPUT + p.x];
+  v = T(activate(float(v)) * float(inputs[p.y * LAYERS * LAYER_INPUT + p.x]));
+}
+#endif
 
 // ---------------------------------------------------------------- linear
 
@@ -1172,7 +1218,8 @@ kernel void add_attention(device T* h [[buffer(0)]],
 }
 
 // h = (h + rms_norm(d) * after) * scale, then x = rms_norm(h) * weight for the next layer.
-// Only Gemma 4 has the scale.
+// Only Gemma 4 has the scale. In its smallest models, d is what a layer made of its own inputs, and
+// add_attention has added what the MLP made.
 // With experts, d is first replaced by the sum of two norms: of what the plain MLP made and
 // of what the experts made.
 kernel void add_mlps(device T* h [[buffer(0)]],
@@ -3094,11 +3141,12 @@ kernel void prompt_attention(device const T* q [[buffer(0)]],
 #if !ATTENTION_ONLY
 // ---------------------------------------------------------------- output
 
+// Copies rows of IN numbers.
 kernel void gather(device const T* x [[buffer(0)]],
                    device const int* rows [[buffer(1)]],
                    device T* out [[buffer(2)]],
                    uint2 p [[thread_position_in_grid]]) {
-  out[p.y * DIM + p.x] = x[rows[p.y] * DIM + p.x];
+  out[p.y * IN + p.x] = x[rows[p.y] * IN + p.x];
 }
 
 // Copies h for those who want the hidden states between the layers.

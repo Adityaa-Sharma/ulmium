@@ -402,6 +402,7 @@ Ulmium loads 4-bit and 8-bit MLX checkpoints of these families of language model
 | Qwen4 mixture of experts | Qwen4-35B-A3B |
 | Gemma 3 | 12B |
 | Gemma 4 | 12B, 26B-A4B |
+| Gemma 4 E2B and E4B, text only | E2B, E4B |
 | gpt-oss, with experts in MXFP4 | gpt-oss-20b |
 | Qwen2 and 2.5 | Qwen2.5-0.5B, Qwen2.5-Coder-7B |
 | Mistral | Mistral-7B-Instruct-v0.3 |
@@ -482,10 +483,10 @@ template come from the file. If a model is split into several files, give any of
 
 Ulmium is young and changes quickly. These are missing:
 
-- GGUF files with 2-bit or 3-bit weights, or of gpt-oss, Qwen4 and Mistral Small 3
+- GGUF files with 2-bit or 3-bit weights, or of gpt-oss, Qwen4, Mistral Small 3 and
+  Gemma 4 E2B and E4B
 - Prompts with images for models other than Gemma 3 and Gemma 4 12B and 26B-A4B, prompts with
   sound for models other than Gemma 4 12B, and either of them with GGUF files
-- The smallest Gemma 4 models (E2B and E4B)
 
 ## Develop
 

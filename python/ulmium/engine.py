@@ -64,7 +64,7 @@ class Config(C.Structure):
                 "kinds vocab dim hidden layers heads bits group qk_norm bfloat bias block_tokens "
                 "blocks max_blocks max_tokens max_outputs tensor int8 experts chosen "
                 "expert_hidden other_bits gemma gpt_oss gated delta_keys delta_values delta_sigmoid states "
-                "dense_router streams squeezed index_heads index_most"
+                "dense_router streams squeezed index_heads index_most shared shared_hidden layer_input"
             ).split()
         ]
         + [(name, C.c_float) for name in ("eps", "softcap", "score_scale")]
@@ -346,7 +346,7 @@ def scratch_bytes(c: Config) -> int:
         q = max(q, g.heads * g.attention.head_dim)
         kv = max(kv, g.attention.kv_heads * g.attention.head_dim)
     cells, keys = c.delta_values * CELL, 2 * c.delta_keys * CELL  # of linear attention
-    hidden = max(c.hidden, g.hidden)
+    hidden = max(c.hidden, c.shared_hidden, g.hidden, c.layer_input)
     streams, found = c.streams * c.dim, c.lookup.tables * c.lookup.width
     widest = max(c.dim, g.sources * c.dim, hidden, q, cells, streams, found)
     half = 3 * c.dim + max(q * (1 + c.gated), keys + cells) + max(q, keys) + max(q, cells)
@@ -354,7 +354,11 @@ def scratch_bytes(c: Config) -> int:
     rounding = widest + 12 * widest // c.group
     exact = 16 * widest + 64 * widest // c.group if c.exact else 0  # of up to 8 tokens
     step = rows * (40 + 4 * c.max_blocks) + 2 * outputs * c.vocab
-    mlp = rows * (4 * hidden + 8 * c.hidden // c.group)
+    mlp = rows * (4 * hidden + 8 * hidden // c.group)
+    inputs = c.layers * c.layer_input
+    mlp += rows * 2 * inputs
+    if c.shared:  # what is left of a step for these layers
+        mlp += rows * (2 * (2 * c.dim + inputs) + ULM_SLOTS * 32)
     if g.layers:
         mlp += rows * 2 * (g.sources + 2) * c.dim  # for the text, and for its own tokens:
         mlp += 64 * (4 * c.dim + 2 * g.rank + 16 * BEST) + 2 * (g.block + 31) * c.vocab
@@ -455,6 +459,33 @@ def qwen4_parts(cfg: dict) -> dict:
             factor=(C.c_uint64 * NGRAM)(*ngrams.factors),
             rows=(C.c_int64 * TABLES)(*ngrams.tables),
         ),
+    }
+
+
+def small_gemma_parts(cfg: dict, layer_kinds: list[int]) -> dict:
+    """What the smallest Gemma 4 models have besides the parts of the others, as fields of Config."""
+    shared, size = cfg.get("num_kv_shared_layers") or 0, cfg.get("hidden_size_per_layer_input") or 0
+    if not shared and not size:
+        return {}
+    own = len(layer_kinds) - shared
+    if own < 1 or not set(layer_kinds[own:]) <= set(layer_kinds[:own]):
+        raise EngineError(f"{shared} layers cannot share the KV cache of the {max(own, 0)} others")
+    if cfg.get("enable_moe_block"):
+        raise EngineError("experts next to shared KV caches are not supported yet")
+    if (
+        not shared
+        or not size
+        or size % 64
+        or cfg.get("vocab_size_per_layer_input", cfg["vocab_size"]) != cfg["vocab_size"]
+    ):
+        raise EngineError(
+            f"hidden_size_per_layer_input={size} with {shared} shared KV caches is not supported yet"
+        )
+    wide = 2 if cfg.get("use_double_wide_mlp") else 1
+    return {
+        "shared": shared,
+        "shared_hidden": wide * cfg["intermediate_size"] if shared else 0,
+        "layer_input": size,
     }
 
 
@@ -620,6 +651,7 @@ class Model:
         names, kinds, layer_kinds = attention_kinds(cfg)
         dim, vocab = cfg["hidden_size"], cfg["vocab_size"]
         experts = chosen = delta_keys = delta_values = 0
+        small = {}
         if hybrid:
             delta_keys, delta_values = cfg["linear_num_key_heads"], cfg["linear_num_value_heads"]
             sizes = [cfg[f"linear_{name}_head_dim"] for name in ("key", "value")]
@@ -644,8 +676,7 @@ class Model:
             if not cfg.get("norm_topk_prob"):
                 raise EngineError("norm_topk_prob=false is not supported yet")
         if gemma == 4:
-            if cfg.get("hidden_size_per_layer_input") or cfg.get("num_kv_shared_layers"):
-                raise EngineError("the smallest Gemma 4 models (E2B, E4B) are not supported yet")
+            small = small_gemma_parts(cfg, layer_kinds)
             if cfg.get("enable_moe_block"):  # beside a plain MLP
                 experts, chosen = cfg["num_experts"], cfg["top_k_experts"]
         if experts and (experts > 256 or not 1 <= chosen <= min(8, experts)):
@@ -679,7 +710,8 @@ class Model:
             head = "lm_head" if "lm_head.weight" in tensors else "model.embed_tokens"
             yes, no = Tensors(files).matrix(head, list(answers), group)
             self.verdict = yes - no
-        attention = [kinds[i] for i in layer_kinds if i >= 0]
+        own = layer_kinds[: len(layer_kinds) - small.get("shared", 0)]  # layers with a KV cache
+        attention = [kinds[i] for i in own if i >= 0]
 
         score_scale = float(gemma == 4)  # 0 is what most models have
         if gemma == 3:
@@ -727,6 +759,7 @@ class Model:
             eps=cfg["rms_norm_eps"],
             softcap=(gemma and cfg.get("final_logit_softcapping")) or 0,
             score_scale=score_scale,
+            **small,
             **(qwen4_parts(cfg) if qwen4 else {"streams": 1}),
         )
         if qwen4:

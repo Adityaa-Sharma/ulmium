@@ -1,11 +1,11 @@
 # Benchmarks
 
-Measured from 25 to 29 December 2026 on one machine: a Mac with an Apple M6 (12 GPU cores), 32 GB
+Measured from 25 to 30 December 2026 on one machine: a Mac with an Apple M6 (12 GPU cores), 32 GB
 of memory and macOS 27.3. It was on AC power with low power mode off.
 
 | Engine | Version |
 |---|---|
-| Ulmium | commit `e0bce11` for text with Qwen3-0.6B and 4B, `11fa6ff` for Gemma 4, Qwen3-30B-A3B, Qwen3.6 and Qwen3.8, `e724a9e` for Gemma 3, `30d2015` for a draft model, `2858cb1` for a trained guesser, `5629370` for more guesses, `6600be2` for gpt-oss, Mistral, Qwen2.5, Llama and Qwen4 |
+| Ulmium | commit `e0bce11` for text with Qwen3-0.6B and 4B, `11fa6ff` for Gemma 4, Qwen3-30B-A3B, Qwen3.6 and Qwen3.8, `e724a9e` for Gemma 3, `30d2015` for a draft model, `2858cb1` for a trained guesser, `5629370` for more guesses, `6600be2` for gpt-oss, Mistral, Qwen2.5, Llama and Qwen4, `1b7ec16` for Gemma 4 E2B and E4B |
 | mlx-lm | 0.32.2, with MLX 0.33.0 |
 | vLLM | 0.35.0, with vllm-metal 0.35.0 and MLX 0.32.5 |
 | llama.cpp | b13712, the official macOS arm64 release |
@@ -30,6 +30,7 @@ settings and rests. **Bold** marks the best in a row.
 - With several requests to gpt-oss-20b, mlx-lm reads prompts 17 to 20% faster. Ulmium still finishes
   first, as it generates about twice as fast.
 - With a single request to Gemma 3 12B, mlx-lm needs less memory: 8.1 GB against 9.2.
+- With a single request to Gemma 4 E4B, generation is a tie with mlx-lm.
 
 ## Text generation
 
@@ -258,6 +259,37 @@ are the median of three rounds for gpt-oss-20b, Llama and Qwen2.5-0.5B, and of t
   prompts it is within 0.03% for all four. For gpt-oss-20b, both engines were compared with mlx-lm
   in 32-bit floats on two chats of 1,024 tokens: the mean KL divergence was 0.0067 for Ulmium and
   0.0076 for mlx-lm.
+
+### Gemma 4 E2B and E4B
+
+Measured on 30 December 2026 at commit `1b7ec16`, with `mlx-community/gemma-4-e2b-it-4bit` and
+`gemma-4-e4b-it-4bit`, and 128 generated tokens per request. Numbers are the median of three rounds,
+with the same rest before every run of either engine.
+
+| Model | Requests | Prompt | Total, s: Ulmium | mlx-lm | mlx-lm, 8-bit prompts | Prompt / generation, tok/s: Ulmium | mlx-lm | mlx-lm, 8-bit prompts |
+|---|---|---|---|---|---|---|---|---|
+| Gemma 4 E2B | 1 | 128 | **1.26** | 1.38 | 1.38 | 4674 / 103.0 | 3246 / 98.8 | 3393 / 98.8 |
+| | 1 | 1024 | **1.40** | 1.50 | 1.47 | 11923 / 96.9 | 8765 / 95.9 | 9649 / 95.8 |
+| | 8 | 128 | **1.44** | 1.82 | 1.83 | 11499 / 750 | 11107 / 601 | 12566 / 599 |
+| | 8 | 1024 | **2.21** | 2.83 | 2.71 | 13849 / 592 | 10335 / 515 | 11880 / 516 |
+| | 16 | 128 | **1.75** | 2.22 | 2.19 | 14663 / 1237 | 11512 / 1025 | 13074 / 1029 |
+| | 16 | 1024 | **3.21** | 4.23 | 4.02 | 13903 / 884 | 10249 / 786 | 11849 / 789 |
+| Gemma 4 E4B | 1 | 128 | **2.45** | 2.57 | 2.58 | 2650 / 53.0 | 1553 / 52.6 | 1714 / 52.1 |
+| | 1 | 1024 | **2.72** | 2.88 | 2.84 | 4452 / 51.1 | 3007 / 51.6 | 3517 / 51.5 |
+| | 8 | 128 | **2.89** | 3.41 | 3.36 | 4226 / 382 | 3452 / 334 | 4185 / 333 |
+| | 8 | 1024 | **4.71** | 6.42 | 5.88 | 4982 / 312 | 2837 / 293 | 3497 / 292 |
+| | 16 | 128 | **3.40** | 4.15 | 4.06 | 5122 / 666 | 3501 / 581 | 4245 / 581 |
+| | 16 | 1024 | **7.03** | 10.32 | 9.08 | 4966 / 480 | 2778 / 472 | 3496 / 472 |
+
+- **Close calls.** With one request to E4B, generation is a tie: the speeds are about 1% apart. So
+  it is for E2B with 1024 prompt tokens. The lower totals there come from reading the prompt faster.
+- **Reading prompts.** With 8 requests of 128 tokens to E2B, mlx-lm's 8-bit mode reads prompts 9%
+  faster than Ulmium.
+- **Not the same hour.** The engines ran in separate blocks between 11:40 and 16:01. Other programs
+  were open, and macOS had 7 to 11 GB of swap in use. Two of Ulmium's three runs of a row agree
+  within 3%, but in two rows of E4B the third took 11 to 15% longer.
+- **Quality.** On 2,044 tokens of text, perplexity differs from mlx-lm's by -0.01% for E2B and +0.26%
+  for E4B. The standard errors are 0.96% and 0.80%, so this shows no difference.
 
 ### Gemma 3 12B
 

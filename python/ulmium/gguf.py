@@ -363,6 +363,9 @@ class File:
         }
 
     def _gemma4(self) -> dict:
+        parts = "embedding_length_per_layer_input", "attention.shared_kv_layers"
+        if any(self.get(name) for name in parts):
+            raise EngineError("Gemma 4 E2B and E4B need an MLX checkpoint, not a GGUF file")
         sliding = self.need("attention.sliding_window_pattern")[: self.layers]
         kv_heads = self.need("attention.head_count_kv")
         if not isinstance(kv_heads, list):
@@ -387,8 +390,6 @@ class File:
             "num_global_key_value_heads": kinds[1].pop(),
             "attention_k_eq_v": all(shared),
             "final_logit_softcapping": self.get("final_logit_softcapping"),
-            "hidden_size_per_layer_input": self.get("embedding_length_per_layer_input"),
-            "num_kv_shared_layers": self.get("attention.shared_kv_layers"),
             "rope_parameters": {
                 "full_attention": self._rope(wide),
                 "sliding_attention": {
