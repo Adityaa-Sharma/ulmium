@@ -8,6 +8,8 @@ from pathlib import Path
 
 import numpy as np
 
+from . import gguf
+from .errors import EngineError
 from .ngrams import Ngrams
 
 HERE = Path(__file__).parent
@@ -61,7 +63,7 @@ class Config(C.Structure):
             for name in (
                 "kinds vocab dim hidden layers heads bits group qk_norm bfloat bias block_tokens "
                 "blocks max_blocks max_tokens max_outputs tensor int8 experts chosen "
-                "expert_hidden router_bits gemma gpt_oss gated delta_keys delta_values delta_sigmoid states "
+                "expert_hidden other_bits gemma gpt_oss gated delta_keys delta_values delta_sigmoid states "
                 "dense_router streams squeezed index_heads index_most"
             ).split()
         ]
@@ -73,10 +75,6 @@ class Config(C.Structure):
     def exact(self) -> bool:
         """Whether steps of up to 8 tokens of a sequence round like single ones, not only of 6."""
         return self.bits == 4 and self.group == 64 and not self.experts and self.states > 0
-
-
-class EngineError(RuntimeError):
-    pass
 
 
 def _library():
@@ -91,9 +89,11 @@ def _library():
         ("ulm_destroy", None, [p]),
         ("ulm_add_file", i, [p, s, C.c_uint64]),
         ("ulm_set_tensor", i, [p, s, i, C.c_uint64, C.c_uint64]),
+        ("ulm_set_data", i, [p, s, p, C.c_uint64]),
+        ("ulm_set_ggml", i, [p, s, i, C.c_uint64, i, i, i, p, p, i, i]),
         ("ulm_finalize", i, [p]),
         ("ulm_grow", i, [p, i]),
-        ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p, i, p, p]),
+        ("ulm_submit", i, [p, i, p, p, p, i, p, i, p, p, i, p, p, i, p, p, p]),
         ("ulm_wait", i, [p, i, p, C.POINTER(C.c_double)]),
         ("ulm_guess", i, [p, i, i, p, i, i, p, p, p, C.POINTER(C.c_double)]),
         ("ulm_logits", p, [p, i]),
@@ -232,6 +232,8 @@ def inverse_frequencies(cfg: dict, head_dim: int, layer_type: str = "") -> np.nd
     elif kind == "proportional":  # only the first elements of a head are rotated
         freq = freq / rope.get("factor", 1.0)
         freq[int(rope.get("partial_rotary_factor", 1.0) * head_dim) // 2 :] = 0
+    elif kind == "divided":  # what GGUF files have instead of any of these
+        freq = freq / np.array(rope["by"])
     elif kind != "default":
         raise EngineError(f"unsupported rope scaling: {kind}")
     return freq.astype(np.float32)
@@ -482,6 +484,12 @@ def from_bfloat(raw: np.ndarray) -> np.ndarray:
     return (np.asarray(raw).astype(np.uint32) << 16).view(np.float32)
 
 
+def to_bfloat(a: np.ndarray) -> np.ndarray:
+    """Rounds to the nearest one, or the even one of two."""
+    bits = np.ascontiguousarray(a, np.float32).view(np.uint32)
+    return ((bits + 0x7FFF + (bits >> 16 & 1)) >> 16).astype(np.uint16)
+
+
 def read_header(path: Path) -> tuple[dict, int]:
     """Returns a safetensors header and the offset of its tensor data."""
     with open(path, "rb") as f:
@@ -526,11 +534,12 @@ def matrix_rows(files: list[Path], name: str, rows: list[int], group: int = 64) 
 
 
 class Model:
-    """A quantized Llama, Mistral, Qwen or Gemma checkpoint in the MLX safetensors format."""
+    """A quantized Llama, Mistral, Qwen or Gemma checkpoint, in the MLX safetensors format or in
+    GGUF."""
 
     def __init__(
         self,
-        path: str | Path,
+        path: str | Path | gguf.File,
         max_context: int = 8192,
         max_seqs: int = 32,
         max_tokens: int = 1024,
@@ -550,8 +559,14 @@ class Model:
         of a model that only ranks documents, see rerank.py.
         """
         self._handle = None
-        path = Path(path)
-        cfg = json.loads((path / "config.json").read_text())
+        source = weights = None
+        if isinstance(path, gguf.File) or str(path).endswith(".gguf"):
+            source = path if isinstance(path, gguf.File) else gguf.File(path)
+            weights = source.weights()
+            cfg = source.config() | {"quantization": weights.quantization}
+        else:
+            path = Path(path)
+            cfg = json.loads((path / "config.json").read_text())
         # Models that also read images describe their text part separately, and name its
         # tensors like this, unless only that part was converted.
         prefix = "language_model." if "text_config" in cfg else ""
@@ -560,7 +575,7 @@ class Model:
         qwen4 = kind == "qwen4_moe_text"
         shares = qwen4 or kind == "qwen3_5_moe_text"  # one more expert, which all tokens go through
         hybrid = shares or kind == "qwen3_5_text"  # linear attention in most layers
-        gemma = {"gemma3_text": 3, "gemma4_text": 4}.get(kind, 0)
+        gemma = {"gemma3_text": 3, "gemma4_text": 4, "gemma4_unified_text": 4}.get(kind, 0)
         gpt_oss = kind == "gpt_oss"
         plain = gpt_oss or kind in ("llama", "mistral", "qwen2")  # no norms for queries and keys
         if not hybrid and not gemma and not plain and kind not in ("qwen3", "qwen3_moe"):
@@ -634,37 +649,22 @@ class Model:
         # Some embedding models have a vocabulary our output kernels cannot handle.
         # They have no use for the output layer, so they load without it.
         self.can_generate = vocab % 8 == 0
-        pooling = path / "1_Pooling" / "config.json"  # from sentence-transformers
-        self.can_embed = not pooling.exists() or bool(
-            json.loads(pooling.read_text()).get("pooling_mode_lasttoken")
-        )
-
-        files = sorted(path.glob("model*.safetensors"))
-        if not files:
-            raise EngineError(f"no safetensors files in {path}")
-        headers = [read_header(f) for f in files]
         self.can_rank = answers is not None
+        if source:
+            if self.can_rank:
+                raise EngineError("ranking documents needs an MLX checkpoint, not a GGUF file")
+            self.can_embed, files, headers, tensors = source.can_embed, [], [], {}
+            types = {"BF16"}
+        else:
+            files, headers = self._open(path, prefix)
+            tensors = {k: v for h, _ in headers for k, v in h.items()}
+            types = self._types(tensors)
         if self.can_rank:
             # Only two logits count, so the output layer is not needed.
             self.can_generate = self.can_embed = False
-            untied = any("lm_head.weight" in h for h, _ in headers)
-            head = "lm_head" if untied else "model.embed_tokens"
+            head = "lm_head" if "lm_head.weight" in tensors else "model.embed_tokens"
             yes, no = matrix_rows(files, head, list(answers), group)
             self.verdict = yes - no
-        if not any(k.startswith(prefix) for h, _ in headers for k in h):
-            prefix = ""
-        headers = [
-            ({k.removeprefix(prefix): v for k, v in h.items() if k.startswith(prefix)}, start)
-            for h, start in headers
-        ]
-        tensors = {k: v for h, _ in headers for k, v in h.items()}
-        types = {
-            v["dtype"]
-            for k, v in tensors.items()
-            if ("scal" in k and ".mlp.experts." not in k) or "norm" in k or k.endswith("_proj.bias")
-        }
-        if types not in ({"BF16"}, {"F16"}):
-            raise EngineError(f"unsupported scale types {sorted(types)}")
         attention = [kinds[i] for i in layer_kinds if i >= 0]
 
         score_scale = float(gemma == 4)  # 0 is what most models have
@@ -677,6 +677,8 @@ class Model:
         self.max_context = min(max_context, cfg.get("max_position_embeddings") or max_context)
         block_bytes = 4 * BLOCK_TOKENS * sum(a.kv_heads * a.head_dim for a in attention)
         self.bfloat = types == {"BF16"}
+        # Tokens of an image then see all of it, but only in the layers with a window.
+        self.sees_ahead = gemma == 4 and cfg.get("use_bidirectional_attention") == "vision"
         self.config = Config(
             attention=(Attention * 2)(*kinds),
             kinds=len(kinds),
@@ -699,7 +701,7 @@ class Model:
             experts=experts,
             chosen=chosen,
             expert_hidden=expert_hidden,
-            router_bits=router_bits(quant),
+            other_bits=quant.get("other_bits") or router_bits(quant),
             gemma=gemma,
             gpt_oss=gpt_oss,
             gated=hybrid,
@@ -715,11 +717,13 @@ class Model:
             if kinds[0].rotary > INDEX_DIM:
                 raise EngineError("selective attention cannot rotate that much of a head")
             block_bytes += 2 * (BLOCK_TOKENS + BLOCK_TOKENS // POOL) * INDEX_DIM * len(attention)
-        weights = sum(
+        size = sum(
             v["data_offsets"][1] - v["data_offsets"][0]
             for k, v in tensors.items()
             if ".ngram_embedding." not in k  # they stay in the file
         )
+        if source:
+            size = weights.bytes
         extra, frequencies, self.books = [], [], None
         if guesser:
             guesser = Path(guesser)
@@ -742,13 +746,17 @@ class Model:
                     ]
                 extra.append((file, {f"guesser.{k}": v for k, v in header.items()}, start))
                 sizes = [math.prod(v["shape"]) for v in header.values()]
-                weights += sum(sizes) * bits // 8 + sum(sizes) * 4 // group
+                size += sum(sizes) * bits // 8 + sum(sizes) * 4 // group
             if not self.books:
                 raise EngineError(f"no guesser in {guesser}")
             a = self.config.guesser.attention
             block_bytes += 4 * BLOCK_TOKENS * self.config.guesser.layers * a.kv_heads * a.head_dim
         tables = 0
-        if tensor and int8 and bits == 4 and group == 64:
+        if source:
+            tables = weights.table_bytes if tensor and int8 else 0
+            if tables < 0:
+                tables, self.config.int8 = 0, False
+        elif tensor and int8 and bits == 4 and group in (32, 64):
             # Those of the experts take the place of their scales and biases.
             tables = 4 * sum(
                 math.prod(v["shape"])
@@ -757,15 +765,19 @@ class Model:
                 and k.endswith(("_proj.scales", ".in_proj_qkv.scales", ".in_proj_z.scales"))
                 and ".switch_" not in k
             )
-        self._plan(weights, tables, block_bytes, max_seqs, kv_gb, layer_kinds.count(-1), reserved)
-        source = (HERE / "kernels.metal").read_bytes()
+        from .vision import tower_bytes  # which needs this module
+
+        # What images and sound take, or 0 if this model can use neither.
+        self.tower_bytes = 0 if source else tower_bytes(path)
+        self._plan(size, tables, block_bytes, max_seqs, kv_gb, layer_kinds.count(-1), reserved)
+        kernels = (HERE / "kernels.metal").read_bytes()
         freq = np.concatenate(
             [inverse_frequencies(cfg, a.head_dim, name) for name, a in zip(names, kinds)]
             + frequencies
         )
         self._handle = lib.ulm_create(
             C.byref(self.config),
-            source,
+            kernels,
             (C.c_int32 * len(layer_kinds))(*layer_kinds),
             freq.ctypes.data,
         )
@@ -778,11 +790,70 @@ class Model:
                 self._check(
                     lib.ulm_set_tensor(self._handle, name.encode(), index, first, last - first)
                 )
+        if source:
+            self._add_gguf(source, weights)
         self._check(lib.ulm_finalize(self._handle))
         self.device = lib.ulm_device_name(self._handle).decode()
         self.uses_tensor = bool(lib.ulm_uses_tensor(self._handle))
         self.uses_int8 = bool(lib.ulm_uses_int8(self._handle))
         self.has_accelerators = bool(lib.ulm_has_accelerators(self._handle))
+
+    def _open(self, path: Path, prefix: str) -> tuple[list[Path], list[tuple[dict, int]]]:
+        """Finds the safetensors files, and reads which tensors they have. Leaves out the prefix of
+        their names, and tensors without it."""
+        pooling = path / "1_Pooling" / "config.json"  # from sentence-transformers
+        self.can_embed = not pooling.exists() or bool(
+            json.loads(pooling.read_text()).get("pooling_mode_lasttoken")
+        )
+        files = sorted(path.glob("model*.safetensors"))
+        if not files:
+            raise EngineError(f"no safetensors files in {path}")
+        headers = [read_header(f) for f in files]
+        if not any(k.startswith(prefix) for h, _ in headers for k in h):
+            prefix = ""
+        return files, [
+            ({k.removeprefix(prefix): v for k, v in h.items() if k.startswith(prefix)}, start)
+            for h, start in headers
+        ]
+
+    @staticmethod
+    def _types(tensors: dict) -> set[str]:
+        """The type of the scales and norms, which is also that of the activations."""
+        types = {
+            v["dtype"]
+            for k, v in tensors.items()
+            if ("scal" in k and ".mlp.experts." not in k) or "norm" in k or k.endswith("_proj.bias")
+        }
+        if types not in ({"BF16"}, {"F16"}):
+            raise EngineError(f"unsupported scale types {sorted(types)}")
+        return types
+
+    def _add_gguf(self, source: gguf.File, weights: gguf.Weights):
+        lib = self._lib
+        files = [
+            self._check(lib.ulm_add_file(self._handle, str(f).encode(), 0)) for f in source.paths
+        ]
+        for name, vector in weights.vectors.items():
+            self._check(
+                lib.ulm_set_data(self._handle, name.encode(), vector.ctypes.data, vector.nbytes)
+            )
+        for name, m in weights.matrices.items():
+            t, (rows, columns) = m.tensor, m.shape
+            moved = [None if a is None else a.ctypes.data for a in (m.rows, m.columns)]
+            self._check(
+                lib.ulm_set_ggml(
+                    self._handle,
+                    name.encode(),
+                    files[t.file],
+                    t.offset,
+                    t.type,
+                    columns,
+                    rows,
+                    *moved,
+                    m.bits,
+                    m.symmetric,
+                )
+            )
 
     def _plan(self, weights, tables, block_bytes, max_seqs, kv_gb, linear_layers, reserved):
         """Sizes the KV cache, and says what had to give if the model is large."""
@@ -801,11 +872,21 @@ class Model:
         # The KV cache starts small, and the scheduler lets it grow. It is usually this large
         # at most, and the largest only if so many tokens are in use at the same time.
         self.usual_blocks = self.most_blocks = c.blocks
+        left = room - tables * fits - state * states
+        # The part for images is loaded with the first one. Until then the KV cache leaves room
+        # for it, unless one full context needs that.
+        rest = (left - self.tower_bytes) // block_bytes
+        self.can_see = rest >= (
+            math.ceil(self.max_context / BLOCK_TOKENS) if kv is None else c.blocks
+        )
+        self.can_see = self.can_see and self.tower_bytes > 0
         if kv is None:
-            left = room - tables * fits - state * states
             context = math.ceil(self.max_context / BLOCK_TOKENS)
             most = min(left // 2 // block_bytes, context * max_seqs)
             self.most_blocks = max(c.blocks, most)
+            if self.can_see:
+                self.usual_blocks = min(self.usual_blocks, rest)
+                self.most_blocks = min(self.most_blocks, rest)
             c.blocks = min(c.blocks, FIRST_BLOCKS)
         if kv is None and self.max_context < min(asked, MIN_CONTEXT):
             raise EngineError(
@@ -850,12 +931,15 @@ class Model:
         self.config.blocks = blocks
 
     def submit(
-        self, tokens, pos, seq, tables, out_rows, temperatures, seeds, hidden_rows=(), states=None
-    ) -> int:
+        self, tokens, pos, seq, tables, out_rows, temperatures, seeds, hidden_rows=(), states=None,
+        given=None,
+    ) -> int:  # fmt: skip
         """Submits a step and returns its slot. See ulm_submit for the arguments.
 
         states has a tuple like ulm_state for every sequence. Without it, each uses the
-        state with its own number.
+        state with its own number. given has the rows of tokens that are parts of images, their
+        vectors from stored(), and for all tokens the last position that they see. The last is
+        only used if images of this model are read in both directions.
         """
         arrays = [np.ascontiguousarray(a, dtype=np.int32) for a in (tokens, pos, seq, tables)]
         rows = np.asarray(out_rows, dtype=np.int32)
@@ -871,6 +955,17 @@ class Model:
             or len(states) != len(tables)
         ):
             raise ValueError("step arrays do not match")
+        given_rows, vectors, ends = given or ((), np.empty((0, self.config.dim), np.uint16), None)
+        given_rows = np.asarray(given_rows, dtype=np.int32)
+        vectors = np.ascontiguousarray(vectors)
+        if vectors.dtype != np.uint16 or vectors.shape != (len(given_rows), self.config.dim):
+            raise ValueError("the given vectors do not match")
+        if ends is not None and self.sees_ahead:
+            ends = np.ascontiguousarray(ends, dtype=np.int32)
+            if ends.shape != tokens.shape:
+                raise ValueError("step arrays do not match")
+        else:
+            ends = None
         return self._check(
             self._lib.ulm_submit(
                 self._handle,
@@ -886,8 +981,18 @@ class Model:
                 len(hidden),
                 hidden.ctypes.data,
                 states.ctypes.data,
+                len(given_rows),
+                given_rows.ctypes.data,
+                vectors.ctypes.data,
+                None if ends is None else ends.ctypes.data,
             )
         )
+
+    def stored(self, vectors: np.ndarray) -> np.ndarray:
+        """Vectors in the type that submit() takes."""
+        if self.bfloat:
+            return to_bfloat(vectors)
+        return np.asarray(vectors, np.float16).view(np.uint16)
 
     def guess(self, token: int, pos: int, table, size: int, count: int):
         """Lets the guesser work on the token at pos and the size - 1 after it, see ulm_guess.

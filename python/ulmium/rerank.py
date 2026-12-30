@@ -4,6 +4,7 @@ import json
 import re
 from pathlib import Path
 
+from . import gguf
 from .engine import EngineError
 from .text import Text
 
@@ -31,12 +32,14 @@ def _score_module(path: Path) -> dict | None:
     return None
 
 
-def answers_yes_or_no(name: str, path: Path, text: Text) -> bool:
+def answers_yes_or_no(name: str, path: Path | gguf.File, text: Text) -> bool:
     """Whether a language model was made for ranking.
 
     Its config looks like that of any chat model. So this looks for the module that scores, or
     a template for a query and a document. Many copies have neither, but only a name.
     """
+    if isinstance(path, gguf.File):
+        return "qwen3-reranker" in name.lower()  # which gets an error, see prepare
     if _score_module(path) is not None or _has_template(text):
         return True
     kind = _read(path / "config.json").get("model_type")
@@ -47,8 +50,10 @@ def _has_template(text: Text) -> bool:
     return bool(ROLE.search(text.template_source)) and '"yes" or "no"' in text.template_source
 
 
-def prepare(path: Path, text: Text) -> tuple[int, int]:
+def prepare(path: Path | gguf.File, text: Text) -> tuple[int, int]:
     """Lets text encode pairs for this model, and returns its tokens for yes and no."""
+    if isinstance(path, gguf.File):
+        raise EngineError("ranking documents needs an MLX checkpoint, not a GGUF file")
     module = _score_module(path) or {}
     find = text.tokenizer.token_to_id
     yes = module.get("true_token_id", find("yes"))

@@ -1,7 +1,6 @@
 """Tool calls in the formats of all model families, on text and through the server."""
 
 import json
-from pathlib import Path
 from types import SimpleNamespace
 
 import jsonschema
@@ -396,7 +395,7 @@ def ask(texts, tmp_path):  # noqa: F811
         plain = texts("qwen")
         folder = tmp_path / str(len(apps))
         folder.mkdir()
-        (folder / "tokenizer.json").write_text(Path(plain.file).read_text())
+        (folder / "tokenizer.json").write_text(plain.json)
         shape = "<function=" if kind == "xml" else ""
         template = f"{shape}{{{{ messages[-1].content }}}}{{% if tools %}}T{{% endif %}}"
         config = {"eos_token": "<eos>", "chat_template": template}
@@ -406,6 +405,9 @@ def ask(texts, tmp_path):  # noqa: F811
         app = create_app(Scheduler(model), text, "fake")
         apps.append(app)
         body = {"messages": [{"role": "user", "content": "hi"}], "tools": list(tools), **more}
+        # To this model, all other tokens are equally likely. If one had to be drawn, it could be
+        # <think>, and then it would think up to max_tokens.
+        body.setdefault("temperature", 0)
         with TestClient(app) as client:
             return client.post("/v1/chat/completions", json=body)
 
@@ -467,10 +469,9 @@ def test_server_enforces_calls(ask):
     for choice in ("required", named):
         answer = ask("Hello there", TOOLS, tool_choice=choice, max_tokens=300)
         choices = answer.json()["choices"][0]
-        if choice == named:
-            assert choices["finish_reason"] == "tool_calls"
-            [call] = choices["message"]["tool_calls"]
-            assert call["function"]["name"] == "now"
+        assert choices["finish_reason"] == "tool_calls"
+        names = [call["function"]["name"] for call in choices["message"]["tool_calls"]]
+        assert names == ["now"] if choice == named else names
     call = f"<tool_call>\n{XML.format('now', '')}\n</tool_call>"
     message = ask(call * 2, TOOLS[1:]).json()["choices"][0]["message"]
     assert len(message["tool_calls"]) == 2

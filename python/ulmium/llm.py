@@ -5,22 +5,68 @@ from pathlib import Path
 
 import numpy as np
 
+from . import gguf
 from .engine import BLOCK_TOKENS, EngineError, Model, is_trained_guesser
 from .guess import ALWAYS, GUESSES, MOST_GUESSES, Draft, Guesser, Trained
 from .guide import Guides
 from .rerank import answers_yes_or_no, prepare
 from .scheduler import Request, Scheduler
 from .text import Text
+from .vision import Senses, take_media
 
 
 def resolve(model: str) -> Path:
-    """Returns a local checkpoint folder, downloading it from Hugging Face if needed."""
+    """Returns a local checkpoint, downloading it from Hugging Face if needed.
+
+    That is a folder, or for models in GGUF format their file. A part of its name can stand after
+    a colon, as in "unsloth/Qwen3-14B-GGUF:Q4_0".
+    """
     path = Path(model).expanduser()
-    if path.is_dir():
+    if path.is_file() and path.suffix == ".gguf":
         return path
+    if path.is_dir():
+        return _find_gguf(path) or path
     from huggingface_hub import snapshot_download
 
-    return Path(snapshot_download(model, allow_patterns=["*.json", "*.safetensors", "*.jinja"]))
+    name, _, wanted = model.partition(":")
+    if not wanted and not name.lower().endswith("-gguf"):
+        kinds = ["*.json", "*.safetensors", "*.jinja"]
+        return Path(snapshot_download(name, allow_patterns=kinds))
+    from huggingface_hub import HfApi
+    from huggingface_hub.errors import HfHubHTTPError
+
+    try:
+        chosen = gguf.choose(HfApi().list_repo_files(name), wanted)
+    except (EngineError, HfHubHTTPError, ValueError):
+        raise
+    except Exception:  # there are many ways to be offline. It may be here already
+        for path in _snapshots(name):
+            found = [str(f.relative_to(path)) for f in path.rglob("*.gguf")]
+            if found:
+                return path / gguf.choose(found, wanted)[0]
+        raise
+    return Path(snapshot_download(name, allow_patterns=chosen)) / chosen[0]
+
+
+def _snapshots(name: str) -> list[Path]:
+    """What was downloaded of a model, the newest first."""
+    from huggingface_hub.constants import HF_HUB_CACHE
+
+    folder = Path(HF_HUB_CACHE) / f"models--{name.replace('/', '--')}" / "snapshots"
+    return sorted(folder.glob("*"), key=lambda path: path.stat().st_mtime, reverse=True)
+
+
+def _find_gguf(folder: Path) -> Path | None:
+    """The model of a folder with nothing but GGUF files."""
+    files = [f.name for f in folder.glob("*.gguf")]
+    if not files or (folder / "config.json").exists():
+        return None
+    return folder / gguf.choose(files)[0]
+
+
+def _open(path: Path) -> Path | gguf.File:
+    """Reads a GGUF file only once for both the tokenizer and the model."""
+    return gguf.File(path) if path.suffix == ".gguf" else path
 
 
 class LLM:
@@ -49,7 +95,7 @@ class LLM:
         """
         if guesses is not None and not 1 <= guesses <= MOST_GUESSES:
             raise EngineError(f"guesses must be from 1 to {MOST_GUESSES}")
-        path = resolve(model)
+        path = _open(resolve(model))
         self.text = Text(path)
         if rerank or (rerank is None and answers_yes_or_no(model, path, self.text)):
             options["answers"] = prepare(path, self.text)
@@ -58,7 +104,8 @@ class LLM:
         guesser = None
         if draft:
             guesser = resolve(draft)
-            if not is_trained_guesser(json.loads((guesser / "config.json").read_text())):
+            config = guesser / "config.json"
+            if not config.exists() or not is_trained_guesser(json.loads(config.read_text())):
                 guesser = None
         self.draft = self._load_draft(draft, options) if draft and not guesser else None
         try:
@@ -75,11 +122,12 @@ class LLM:
             guesses = MOST_GUESSES if guesser and self.model.config.exact else GUESSES
         self.scheduler = Scheduler(self.model, guesser=Guesser(helper, guesses) if helper else None)
         self.guides = Guides(self.text, self.model.config.vocab)
+        self.senses = Senses(path, self.model)
 
     def _load_draft(self, draft: str, options: dict) -> Model:
         if options.get("max_seqs", ALWAYS + 1) <= ALWAYS:
             raise EngineError(f"a draft model needs max_seqs of {ALWAYS + 1} or more")
-        path = resolve(draft)
+        path = _open(resolve(draft))
         if Text(path).tokenizer.get_vocab() != self.text.tokenizer.get_vocab():
             raise EngineError("the draft model has other tokens than the model")
         model = Model(path, **{**options, "max_seqs": 1, "kv_gb": None})
@@ -107,6 +155,24 @@ class LLM:
             for request in requests:
                 request.guide = self.guides.make(schema, request.prompt)
         return [self.text.decode(r.output) for r in self.run(requests)]
+
+    def chat(self, messages: list[dict], schema: dict | None = None, **sampling) -> str:
+        """Answers a chat, whose messages look like those of the OpenAI API.
+
+        Some models also take images and sounds, as parts of a message's content like
+        {"type": "image", "image": "photo.jpg"} and {"type": "audio", "audio": "voice.wav"}.
+        Both can be a path or the bytes of a file. An image can also be a PIL image, and a sound
+        a float array with 16,000 samples per second.
+        """
+        messages, media = take_media(messages, local=True)
+        if media:
+            prompt, inserts = self.senses.read(self.text, messages, media)
+        else:
+            prompt, inserts = self.text.encode_chat(messages), []
+        request = Request(prompt, stop_ids=self.text.stop_ids, inserts=inserts, **sampling)
+        if schema is not None:
+            request.guide = self.guides.make(schema, prompt)
+        return self.text.decode(self.run([request])[0].output)
 
     def embed(self, texts: list[str | list[int]], dimensions: int | None = None) -> np.ndarray:
         """Returns one unit-length vector per text, as rows of a float32 array."""
