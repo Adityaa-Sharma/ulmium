@@ -1,5 +1,5 @@
-"""Takes images out of messages, and turns them into vectors that a language model reads in
-place of tokens.
+"""Takes images and sounds out of messages, and turns them into vectors that a language model
+reads in place of tokens.
 
 csrc/vision.metal has the kernels and says how things lie in memory.
 """
@@ -15,16 +15,18 @@ from pathlib import Path
 
 import numpy as np
 
+from . import gguf
 from .diffusion import Checkpoint, turns
 from .engine import EngineError
 from .gpu import Gpu, Program
-from .scheduler import Image
+from .scheduler import Insert
+from .wav import MOST_SECONDS, RATE, SoundError, read_wav
 
 HERE = Path(__file__).parent
 FORMATS = ("JPEG", "PNG", "WEBP", "GIF")
 MOST_PIXELS = 64_000_000  # of an image that is still to be decoded
 MOST_BYTES = 32 << 20  # of its file
-KEPT = 32  # images whose vectors are remembered
+KEPT = 32  # images and sounds whose vectors are remembered
 TOGETHER = 4  # layers per command buffer, so that text can go on between them
 
 
@@ -289,11 +291,61 @@ class Tower:
         return (rms_norm(h, self.eps) @ self.project).astype(np.float32)
 
 
+class Patches:
+    """What the larger models without a tower have: Gemma 4 12B only projects large patches and
+    pieces of sound. That is little work, so the CPU does it."""
+
+    def __init__(self, path, tensor=True):
+        path = Path(path)
+        c, config = Checkpoint(path), json.loads((path / "config.json").read_text())
+        v, a = config.get("vision_config"), config.get("audio_config")
+        if v:
+            inputs, dim = 3 * v["model_patch_size"] ** 2, v["mm_embed_dim"]
+            self.eps = v["rms_norm_eps"]
+            self.dense = matrix(c, "vision_embedder.patch_dense", inputs).T
+            self.bias = c.read("vision_embedder.patch_dense.bias")
+            self.places = c.read("vision_embedder.pos_embedding")
+            self.norms = [
+                [c.read(f"vision_embedder.{name}.{x}") for x in ("weight", "bias")]
+                for name in ("patch_ln1", "patch_ln2", "pos_norm")
+            ]
+            self.project = matrix(c, "embed_vision.embedding_projection", dim).T
+        if a:
+            self.piece, self.sound_eps = a["audio_samples_per_token"], a["rms_norm_eps"]
+            self.project_sound = matrix(c, "embed_audio.embedding_projection", self.piece).T
+
+    def encode(self, picture) -> np.ndarray:
+        def layer_norm(x, weight, bias):
+            x = x - x.mean(-1, keepdims=True)
+            return x / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-5) * weight + bias
+
+        first, second, last = self.norms
+        y, x = np.divmod(np.arange(picture.tokens), picture.columns)
+        h = layer_norm(picture.patches(), *first) @ self.dense + self.bias
+        h = layer_norm(h, *second) + self.places[x, 0] + self.places[y, 1]
+        return rms_norm(layer_norm(h, *last), self.eps) @ self.project
+
+    def hear(self, sound) -> np.ndarray:
+        return rms_norm(sound.pieces, self.sound_eps) @ self.project_sound
+
+
+class Sound:
+    """A sound cut into the pieces that tokens stand for."""
+
+    def __init__(self, samples, piece):
+        self.tokens = -(-len(samples) // piece)
+        self.pieces = np.zeros((self.tokens, piece), np.float32)
+        self.pieces.reshape(-1)[: len(samples)] = samples
+        self.digest = hashlib.sha256(b"sound" + self.pieces.tobytes()).digest()
+
+
 def unsupported(config):
     """Why the images of a model cannot be used, or None if they can."""
     v = config.get("vision_config")
     if not v:
         return "this model cannot see images"
+    if config.get("model_type") == "gemma4_unified":
+        return None
     if v.get("model_type") != "gemma4_vision" or config.get("model_type") != "gemma4":
         return "images are not supported with this model yet"
     if v.get("use_clipped_linears"):
@@ -312,36 +364,52 @@ def unsupported(config):
     return None if simple else "this vision tower has a shape that is not supported"
 
 
+def deaf(config):
+    """Why the sounds that a model hears cannot be used, or None if they can."""
+    if not config.get("audio_config"):
+        return "this model cannot hear sound"
+    if config.get("model_type") != "gemma4_unified":
+        return "sound is not supported with this model yet"
+    return None
+
+
 def tower_bytes(path) -> int:
-    """About how much memory the images of a model take, or 0 if they cannot be used."""
+    """About how much memory the images and sounds of a model take, or 0 without any."""
     config = json.loads((Path(path) / "config.json").read_text())
-    return 0 if unsupported(config) else Tower.bytes_needed(path)
+    if unsupported(config) and deaf(config):
+        return 0
+    return 256 << 20 if config["model_type"] == "gemma4_unified" else Tower.bytes_needed(path)
 
 
 # ---------------------------------------------------------------- messages
 
 
-def take_images(messages, local=False):
-    """Replaces the images in the messages of a chat with parts that chat templates know.
+def take_media(messages, local=False):
+    """Replaces the images and sounds in the messages of a chat with parts that chat templates
+    know.
 
-    Returns the messages and the images, as open_image reads them. local is whether the
-    messages may name files. Those of a server's clients may not.
+    Returns the messages, and "image" or "audio" with the bytes or whatever else open_image reads
+    for each of them. local is whether the messages may name files. Those of a server's clients
+    may not.
     """
-    images = []
+    media = []
 
     def part_of(part):
         kind = part.get("type") if isinstance(part, dict) else None
-        if kind in ("input_audio", "audio", "audio_url"):
-            raise ValueError("sound is not supported yet")
         if kind in ("video", "video_url"):
             raise ValueError("videos are not supported in messages")
-        if kind not in ("image", "image_url"):
+        source = part.get(kind) if kind else None
+        if kind in ("image", "image_url"):
+            if kind == "image_url" and isinstance(source, dict):
+                source = source.get("url")
+            media.append(("image", _image(source, local)))
+        elif kind in ("audio", "input_audio"):
+            media.append(("audio", _sound(source, local)))
+        elif kind == "audio_url":
+            raise SoundError("sound must be sent as input_audio, with its data in base64")
+        else:
             return part
-        source = part.get(kind)
-        if kind == "image_url" and isinstance(source, dict):
-            source = source.get("url")
-        images.append(_source(source, local))
-        return {"type": "image"}
+        return {"type": media[-1][0]}
 
     def message_of(message):
         content = message.get("content") if isinstance(message, dict) else None
@@ -349,19 +417,23 @@ def take_images(messages, local=False):
             return message
         return message | {"content": [part_of(part) for part in content]}
 
-    return [message_of(m) for m in messages], images
+    return [message_of(m) for m in messages], media
 
 
-def _source(source, local):
+def _decode(data, error, what):
+    if len(data) > MOST_BYTES * 4 // 3 + 4:
+        raise error(f"{what} can have at most {MOST_BYTES >> 20} MB")
+    try:
+        return base64.b64decode(data, validate=True)
+    except ValueError:
+        raise error(f"the base64 data of {what} is broken") from None
+
+
+def _image(source, local):
     if isinstance(source, str):
         head, comma, data = source.partition(",")
         if head[:11].lower() == "data:image/" and head.lower().endswith(";base64") and comma:
-            if len(data) > MOST_BYTES * 4 // 3 + 4:
-                raise ImageError(f"images can have at most {MOST_BYTES >> 20} MB")
-            try:
-                return base64.b64decode(data, validate=True)
-            except ValueError:
-                raise ImageError("the base64 data of an image is broken") from None
+            return _decode(data, ImageError, "an image")
         if head[:5].lower() == "data:" or "://" in source[:16] or not local:
             raise ImageError(
                 "images must be sent in the message itself, as data:image/png;base64,... or "
@@ -372,65 +444,115 @@ def _source(source, local):
     return source
 
 
-class Eyes:
-    """Encodes images for a language model. Its tower is loaded when the first one comes."""
+def _sound(source, local):
+    if isinstance(source, dict):
+        if source.get("format") != "wav":
+            raise SoundError("the format of a sound must be wav")
+        if not isinstance(source.get("data"), str):
+            raise SoundError("input_audio needs data in base64")
+        return _decode(source["data"], SoundError, "a sound")
+    if not local or source is None:
+        raise SoundError("input_audio needs data in base64, and a format")
+    return source
+
+
+class Senses:
+    """Encodes images and sounds for a language model. What that needs is loaded when the first
+    one comes."""
 
     def __init__(self, path, model):
-        self.path, self.model = Path(path), model
-        self.config = json.loads((self.path / "config.json").read_text())
-        self.reason = unsupported(self.config)
-        if not self.reason and not model.can_see:
-            self.reason = (
-                "there is not enough memory for images: lower the context (--max-context) or the "
-                "size of the KV cache (--kv-gb)"
+        self.path, self.model = path, model
+        if isinstance(path, gguf.File):
+            self.config = {}
+            self.reasons = dict.fromkeys(
+                ("image", "audio"), "images and sound need an MLX checkpoint, not a GGUF file"
             )
+        else:
+            self.config = json.loads((Path(path) / "config.json").read_text())
+            self.reasons = {"image": unsupported(self.config), "audio": deaf(self.config)}
+        if not model.can_see:
+            for kind, reason in self.reasons.items():
+                self.reasons[kind] = reason or (
+                    "there is not enough memory for images and sound: lower the context "
+                    "(--max-context) or the size of the KV cache (--kv-gb)"
+                )
         self._tower = None
         self._lock = threading.Lock()
         self._known = OrderedDict()  # digest -> vectors, last used last
 
-    def _picture(self, source) -> Picture:
+    def _open(self, kind, source):
+        """A Picture or a Sound."""
+        if self.reasons[kind]:
+            raise ValueError(self.reasons[kind])
+        if kind == "audio":
+            piece = self.config["audio_config"]["audio_samples_per_token"]
+            return Sound(self._samples(source), piece)
         v = self.config["vision_config"]
-        return Picture(
-            open_image(source),
-            v["patch_size"],
-            v["pooling_kernel_size"],
-            v["default_output_length"],
-        )
+        if "model_patch_size" in v:
+            sizes = v["model_patch_size"], 1, v["num_soft_tokens"]
+        else:
+            sizes = v["patch_size"], v["pooling_kernel_size"], v["default_output_length"]
+        return Picture(open_image(source), *sizes)
 
-    def _encode(self, picture) -> np.ndarray:
+    @staticmethod
+    def _samples(source):
+        if isinstance(source, np.ndarray):
+            if source.ndim != 1 or not source.size or source.dtype.kind != "f":
+                raise SoundError(f"an array of sound must have floats, {RATE} per second")
+            if len(source) > MOST_SECONDS * RATE:
+                raise SoundError(f"a sound can have at most {MOST_SECONDS} seconds")
+            if not np.isfinite(source).all():
+                raise SoundError("the array of sound has samples that are no numbers")
+            return source
+        if not isinstance(source, (bytes, bytearray, memoryview)):
+            try:
+                source = Path(source).read_bytes()
+            except OSError as e:
+                raise SoundError(f"cannot read the sound: {e}") from None
+        return read_wav(source)
+
+    def _encode(self, item) -> np.ndarray:
         with self._lock:
-            vectors = self._known.pop(picture.digest, None)
+            vectors = self._known.pop(item.digest, None)
             if vectors is None:
                 if self._tower is None:
-                    self._tower = Tower(self.path, self.model.config.tensor)
-                vectors = self.model.stored(self._tower.encode(picture))
-            self._known[picture.digest] = vectors
+                    unified = self.config["model_type"] == "gemma4_unified"
+                    self._tower = (Patches if unified else Tower)(
+                        self.path, self.model.config.tensor
+                    )
+                make = self._tower.hear if isinstance(item, Sound) else self._tower.encode
+                vectors = self.model.stored(make(item))
+            self._known[item.digest] = vectors
             if len(self._known) > KEPT:
                 self._known.popitem(last=False)
             return vectors
 
-    def read(self, text, messages, sources, **kwargs) -> tuple[list[int], list[Image]]:
-        """The tokens and images of a chat, from what take_images returned."""
-        if self.reason:
-            raise ValueError(self.reason)
+    def read(self, text, messages, media, **kwargs) -> tuple[list[int], list[Insert]]:
+        """The tokens and inserts of a chat, from what take_media returned."""
         limit = self.model.max_context
-        pictures, count = [], 0
-        for source in sources:
-            pictures.append(self._picture(source))
-            count += pictures[-1].tokens + 2
+        items, count = [], 0
+        for kind, source in media:
+            items.append(self._open(kind, source))
+            count += items[-1].tokens + 2
             if count >= limit:
                 raise ValueError(
-                    f"the images have more than {limit - 1} tokens, which is the limit"
+                    f"the images and sounds have more than {limit - 1} tokens, which is the limit"
                 )
-        c = self.config
-        begin, one, end = (c[f"{name}_token_id"] for name in ("boi", "image", "eoi"))
-        tokens, starts = text.encode_seen(
-            messages,
-            [[begin, *[one] * p.tokens, end] for p in pictures],
-            text.tokenizer.id_to_token(one),
-            **kwargs,
-        )
+        c, tokens_of = self.config, {}
+        for kind, names in (("image", "boi image eoi"), ("audio", "boa audio eoa")):
+            # Some configs name the last one like this.
+            ids = [c.get(f"{x}_token_id", c.get(f"{x}_token_index")) for x in names.split()]
+            tokens_of[kind] = ids
+        parts = []
+        for (kind, _), item in zip(media, items):
+            begin, one, end = tokens_of[kind]
+            mark = text.tokenizer.id_to_token(one)
+            parts.append((mark, [begin, *[one] * item.tokens, end]))
+        tokens, starts = text.encode_media(messages, parts, **kwargs)
         if len(tokens) >= limit:  # before the work is done
             raise ValueError(f"the prompt has {len(tokens)} tokens, the limit is {limit - 1}")
-        images = [Image(start + 1, self._encode(p), p.digest) for start, p in zip(starts, pictures)]
-        return tokens, images
+        inserts = [
+            Insert(start + 1, self._encode(item), item.digest, not isinstance(item, Sound))
+            for start, item in zip(starts, items)
+        ]
+        return tokens, inserts

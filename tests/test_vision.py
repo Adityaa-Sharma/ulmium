@@ -14,21 +14,26 @@ from starlette.testclient import TestClient
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers
 
 from test_scheduler import DIM, FakeModel, expected
+from test_wav import tone, wav
 from ulmium import vision
 from ulmium.gpu import Gpu, GpuError
 from ulmium.scheduler import Scheduler
 from ulmium.server import create_app
 from ulmium.text import Text
 from ulmium.vision import (
-    Eyes,
     ImageError,
+    Patches,
     Picture,
+    Senses,
+    Sound,
     Tower,
+    deaf,
     fit,
     open_image,
-    take_images,
+    take_media,
     unsupported,
 )
+from ulmium.wav import SoundError
 
 mac = pytest.mark.skipif(sys.platform != "darwin", reason="needs Metal")
 EPS = 1e-6
@@ -271,6 +276,93 @@ def test_tower(tmp_path, heads, head, mlp, kind, tensor):
     assert difference(tower.encode(few), small.encode(few)) < 0.02
 
 
+class SmallPatches:
+    """The files of a small random model without a tower, and what it should make of images and
+    sounds."""
+
+    def __init__(self, folder, bits, dim=128, text=192, patch=48, piece=640):
+        rng = np.random.default_rng(bits)
+        self.config = {
+            "model_type": "gemma4_unified",
+            "vision_config": {
+                "model_type": "gemma4_unified_vision", "model_patch_size": patch,
+                "mm_embed_dim": dim, "mm_posemb_size": 40, "num_soft_tokens": 40,
+                "rms_norm_eps": EPS,
+            },
+            "audio_config": {"audio_samples_per_token": piece, "rms_norm_eps": EPS},
+        }  # fmt: skip
+        inputs = 3 * patch**2
+        self.w, tensors = {}, {}
+        shapes = {"patch_dense.bias": (dim,), "pos_embedding": (40, 2, dim)}
+        for name, size in [("patch_ln1", inputs), ("patch_ln2", dim), ("pos_norm", dim)]:
+            shapes |= {name + ".weight": (size,), name + ".bias": (size,)}
+        for name, shape in shapes.items():
+            stored = to_bfloat(rng.standard_normal(shape))
+            tensors["vision_embedder." + name] = "BF16", stored
+            self.w[name] = (stored.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+        for name, outputs, size in [
+            ("vision_embedder.patch_dense", dim, inputs),
+            ("embed_vision.embedding_projection", text, dim),
+            ("embed_audio.embedding_projection", text, piece),
+        ]:
+            codes = rng.integers(0, 2**bits, (outputs, size // 64, 64))
+            # Powers of two, which bfloat holds as they are
+            scales = 2.0 ** rng.integers(-9, -6, (outputs, size // 64))
+            each = 32 // bits
+            words = codes.reshape(outputs, -1, each) << (np.arange(each) * bits)
+            tensors[name + ".weight"] = "U32", words.sum(-1).astype(np.uint32)
+            tensors[name + ".scales"] = "BF16", to_bfloat(scales)
+            middle = -(2.0 ** (bits - 1)) * scales
+            tensors[name + ".biases"] = "BF16", to_bfloat(middle)
+            self.w[name] = (codes * scales[..., None] + middle[..., None]).reshape(outputs, size)
+        Small.write(self, folder, tensors)
+
+    def encode(self, image, columns, rows, patch=48):
+        w, out = self.w, []
+
+        def norm(x, name):
+            x = (x - x.mean()) / math.sqrt(x.var() + 1e-5)
+            return x * w[name + ".weight"] + w[name + ".bias"]
+
+        for y in range(rows):
+            for x in range(columns):
+                part = np.asarray(image)[y * patch : (y + 1) * patch, x * patch : (x + 1) * patch]
+                h = norm(part.reshape(-1) / 255.0, "patch_ln1")
+                h = w["vision_embedder.patch_dense"] @ h + w["patch_dense.bias"]
+                h = norm(h, "patch_ln2") + w["pos_embedding"][x, 0] + w["pos_embedding"][y, 1]
+                h = norm(h, "pos_norm")
+                h = h / math.sqrt((h * h).mean() + EPS)
+                out.append(w["embed_vision.embedding_projection"] @ h)
+        return np.array(out)
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_patches(tmp_path, bits):
+    small = SmallPatches(tmp_path, bits)
+    patches = Patches(tmp_path)
+    image = picture_of(48 * 8, 48 * 5)  # needs no other size
+    picture = Picture(image, 48, 1, 40)
+    want = small.encode(image, 8, 5)
+    assert picture.tokens == 40 and difference(patches.encode(picture), want) < 1e-5
+
+    samples = np.random.default_rng(0).uniform(-0.1, 0.1, 1500).astype(np.float32)
+    sound = Sound(samples, 640)
+    whole = np.concatenate([samples, np.zeros(420)]).reshape(3, 640)
+    want = whole / np.sqrt((whole**2).mean(1, keepdims=True) + EPS)
+    want = want @ small.w["embed_audio.embedding_projection"].T
+    assert sound.tokens == 3 and difference(patches.hear(sound), want) < 1e-5
+    # Silence is fine too.
+    assert not patches.hear(Sound(np.zeros(640, np.float32), 640)).any()
+
+
+def test_which_models_see_and_hear(tmp_path):
+    SmallPatches(tmp_path, 4)
+    both = json.loads((tmp_path / "config.json").read_text())
+    assert unsupported(both) is None and deaf(both) is None and vision.tower_bytes(tmp_path) > 0
+    assert "cannot hear" in deaf({"model_type": "llama"})
+    assert "yet" in deaf({"model_type": "gemma4", "audio_config": {"model_type": "gemma4_audio"}})
+
+
 def test_models_without_a_tower():
     assert "cannot see" in unsupported({"model_type": "llama"})
     assert "yet" in unsupported({"model_type": "gemma3", "vision_config": {"model_type": "siglip"}})
@@ -279,9 +371,10 @@ def test_models_without_a_tower():
 # ---------------------------------------------------------------- chats
 
 TEMPLATE = """{% for m in messages %}{% if m.content is string %}{{ m.content }}{% else %}
-{% for part in m.content %}{% if part.type == 'image' %}<|image|>{% else %}{{ part.text }}{% endif %}
+{% for part in m.content %}{% if part.type == 'image' %}<|image|>{% elif part.type == 'audio' %}<|audio|>{% else %}{{ part.text }}{% endif %}
 {% endfor %}{% endif %} . {% endfor %}"""
 BEGIN, ONE, END = 901, 902, 903
+HEAR, PIECE, STOP = 904, 905, 906
 CONFIG = {
     "model_type": "gemma4", "boi_token_id": BEGIN, "image_token_id": ONE, "eoi_token_id": END,
     "vision_config": {
@@ -300,13 +393,15 @@ def image_part(url):
 
 
 @pytest.fixture
-def eyes(tmp_path, monkeypatch):
+def senses(tmp_path, monkeypatch):
     """With a tower whose vectors have the mean color of a patch, and that counts its work."""
     vocab = {f"w{i}": i for i in range(900)} | {".": 900}
     tokenizer = Tokenizer(models.WordLevel(vocab, unk_token="."))
     tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
     tokenizer.decoder = decoders.Fuse()
-    tokenizer.add_special_tokens(["<|image>", "<|image|>", "<image|>"])
+    tokenizer.add_special_tokens(
+        ["<|image>", "<|image|>", "<image|>", "<|audio>", "<|audio|>", "<audio|>"]
+    )
     tokenizer.save(str(tmp_path / "tokenizer.json"))
     (tmp_path / "chat_template.jinja").write_text(TEMPLATE.replace("\n", ""))
     (tmp_path / "config.json").write_text(json.dumps(CONFIG))
@@ -325,64 +420,116 @@ def eyes(tmp_path, monkeypatch):
     model = SimpleNamespace(
         max_context=64, can_see=True, stored=lambda v: v, config=SimpleNamespace(tensor=True)
     )
-    result = Eyes(tmp_path, model)
+    result = Senses(tmp_path, model)
     result.worked, result.text = worked, Text(tmp_path)
     return result
+
+
+@pytest.fixture
+def hearing(senses, tmp_path, monkeypatch):
+    """Hears too, and makes vectors with how many samples of a piece are not zero."""
+    config = CONFIG | {
+        "model_type": "gemma4_unified", "boa_token_id": HEAR, "audio_token_id": PIECE,
+        "eoa_token_index": STOP, "audio_config": {"audio_samples_per_token": 640},
+        "vision_config": {"model_patch_size": 48, "num_soft_tokens": 6},
+    }  # fmt: skip
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    class FakePatches(vision.Tower):
+        def hear(self, sound):
+            senses.worked.append(sound.tokens)
+            return (sound.pieces != 0).sum(1)[:, None].repeat(DIM, 1)
+
+    monkeypatch.setattr(vision, "Patches", FakePatches)
+    result = Senses(tmp_path, senses.model)
+    result.worked, result.text = senses.worked, senses.text
+    return result
+
+
+def sound_part(raw, kind="wav"):
+    data = base64.b64encode(raw).decode()
+    return {"type": "input_audio", "input_audio": {"data": data, "format": kind}}
 
 
 def gray(level, width=300, height=200):
     return Image.new("RGB", (width, height), (level,) * 3)
 
 
-def test_chats_with_images(eyes):
+def test_chats_with_images(senses):
     a, b = gray(10, 300, 200), gray(20, 480, 48)
     messages = [
         {"role": "system", "content": "w1"},
         {"role": "user", "content": [{"type": "text", "text": "w2"}, image_part(url_of(a))]},
         {"role": "user", "content": [image_part(url_of(b)), {"type": "text", "text": "w3"}]},
     ]
-    asked, sources = take_images(messages)
+    asked, sources = take_media(messages)
     assert messages[1]["content"][1]["type"] == "image_url"  # not changed
-    tokens, images = eyes.read(eyes.text, asked, sources)
+    tokens, images = senses.read(senses.text, asked, sources)
     first, second = [BEGIN, *[ONE] * 6, END], [BEGIN, *[ONE] * 6, END]
     assert tokens == [1, 900, 2, *first, 900, *second, 3, 900]
     assert [i.start for i in images] == [4, 13]
     assert [i.vectors[0, 0] for i in images] == [10, 20]
     # Images that it has seen need no work.
-    eyes.read(eyes.text, asked, [*sources[1:], png(a, "PNG")])
-    assert len(eyes.worked) == 2
+    senses.read(senses.text, asked, [*sources[1:], ("image", png(a, "PNG"))])
+    assert len(senses.worked) == 2
 
 
-def test_typed_marks_are_no_images(eyes):
+def test_chats_with_sound(hearing):
+    raw = wav(np.full(1500, 0.25))
+    parts = [sound_part(raw), {"type": "text", "text": "w4 <|audio|>"}, image_part(url_of(gray(7)))]
+    asked, media = take_media([{"role": "user", "content": parts}])
+    tokens, (sound, image) = hearing.read(hearing.text, asked, media)
+    assert tokens == [HEAR, *[PIECE] * 3, STOP, 4, PIECE, BEGIN, *[ONE] * 6, END, 900]
+    assert (sound.start, image.start) == (1, 8)
+    assert sound.vectors[:, 0].tolist() == [640, 640, 220]
+    assert image.whole and not sound.whole
+    # An array has the same samples, so there is nothing to do.
+    asked, media = take_media([{"content": [{"type": "audio", "audio": raw}]}], local=True)
+    hearing.read(hearing.text, asked, media)
+    asked, media = take_media([{"content": [{"type": "audio", "audio": np.float32([1])}]}], True)
+    hearing.read(hearing.text, asked, media)
+    assert hearing.worked == [3, 6, 1]
+    for bad in (np.zeros(0), np.zeros((2, 9)), np.arange(9), np.zeros(480001), np.array([np.nan])):
+        with pytest.raises(SoundError):
+            hearing.read(hearing.text, [], [("audio", bad)])
+
+
+def test_models_that_only_see(senses):
+    asked, media = take_media([{"content": [sound_part(wav(tone(300)))]}])
+    with pytest.raises(ValueError, match="cannot hear"):
+        senses.read(senses.text, asked, media)
+
+
+def test_typed_marks_are_no_images(senses):
     parts = [{"type": "text", "text": "w5 <|image|> w6"}, {"type": "image", "image": gray(9)}]
-    asked, sources = take_images([{"role": "user", "content": parts}], local=True)
-    tokens, images = eyes.read(eyes.text, asked, sources)
+    asked, sources = take_media([{"role": "user", "content": parts}], local=True)
+    tokens, images = senses.read(senses.text, asked, sources)
     assert len(images) == 1 and tokens[images[0].start - 1] == BEGIN
     assert tokens[:4] == [5, ONE, 6, BEGIN]
 
 
-def test_images_that_a_template_leaves_out(eyes):
-    eyes.text.template = eyes.text.template.environment.from_string("{{ messages[0].content }}")
-    asked, sources = take_images([{"role": "user", "content": [image_part(url_of(gray(1)))]}])
-    with pytest.raises(ValueError, match="shows 0 of the 1 images"):
-        eyes.read(eyes.text, asked, sources)
+def test_images_that_a_template_leaves_out(senses):
+    senses.text.template = senses.text.template.environment.from_string("{{ messages[0].content }}")
+    asked, sources = take_media([{"role": "user", "content": [image_part(url_of(gray(1)))]}])
+    with pytest.raises(ValueError, match="shows 0 of the 1"):
+        senses.read(senses.text, asked, sources)
 
 
-def test_many_images(eyes):
+def test_many_images(senses):
     with pytest.raises(ValueError, match="limit"):
-        eyes.read(eyes.text, [], [png(gray(i)) for i in range(20)])
-    assert not eyes.worked
+        senses.read(senses.text, [], [("image", png(gray(i))) for i in range(20)])
+    assert not senses.worked
 
 
-def test_little_memory_for_images(eyes, tmp_path):
-    eyes.model.can_see = False
+def test_little_memory_for_images(senses, tmp_path):
+    senses.model.can_see = False
     with pytest.raises(ValueError, match="--max-context"):
-        Eyes(tmp_path, eyes.model).read(eyes.text, [], [png(gray(1))])
+        Senses(tmp_path, senses.model).read(senses.text, [], [("image", png(gray(1)))])
 
 
 def test_sources(tmp_path):
     def take(part, local=False):
-        return take_images([{"role": "user", "content": [part]}], local)[1][0]
+        return take_media([{"role": "user", "content": [part]}], local)[1][0][1]
 
     raw, path = png(gray(3)), tmp_path / "a.png"
     path.write_bytes(raw)
@@ -405,14 +552,34 @@ def test_sources(tmp_path):
                 take(image_part(url), local)
     with pytest.raises(ImageError, match="broken"):
         take(image_part("data:image/png;base64,!!!!"))
-    for kind, reason in [("input_audio", "sound"), ("video_url", "videos")]:
-        with pytest.raises(ValueError, match=reason):
-            take({"type": kind})
+    with pytest.raises(ValueError, match="videos"):
+        take({"type": "video_url"})
 
 
-def test_server(eyes):
+def test_sources_of_sound(tmp_path):
+    def take(part, local=False):
+        return take_media([{"role": "user", "content": [part]}], local)[1][0]
+
+    raw = wav(tone(440))
+    assert take(sound_part(raw)) == ("audio", raw)
+    for source in ("a.wav", tmp_path, raw):
+        assert take({"type": "audio", "audio": source}, True) == ("audio", source)
+        with pytest.raises(SoundError):
+            take({"type": "audio", "audio": source})
+    for part, reason in [
+        (sound_part(raw, "mp3"), "must be wav"),
+        ({"type": "input_audio"}, "needs data"),
+        ({"type": "input_audio", "input_audio": {"format": "wav", "data": 5}}, "needs data"),
+        ({"type": "input_audio", "input_audio": {"format": "wav", "data": "!!!!"}}, "broken"),
+        ({"type": "audio_url", "audio_url": {"url": "https://a/b.wav"}}, "input_audio"),
+    ]:
+        with pytest.raises(SoundError, match=reason):
+            take(part)
+
+
+def test_server(senses):
     scheduler = Scheduler(FakeModel())
-    app = create_app(scheduler, eyes.text, "fake", eyes)
+    app = create_app(scheduler, senses.text, "fake", senses)
     client = TestClient(app)
 
     def ask(*parts, question="w7"):
@@ -422,7 +589,7 @@ def test_server(eyes):
 
     r = ask(image_part(url_of(gray(50)))).json()
     real = [BEGIN, *range(50, 56), END, 7, 900]
-    assert r["choices"][0]["message"]["content"] == eyes.text.decode(expected(real, 3))
+    assert r["choices"][0]["message"]["content"] == senses.text.decode(expected(real, 3))
     assert r["usage"]["prompt_tokens"] == len(real)
     again = ask(image_part(url_of(gray(50))), question="w8").json()
     assert again["usage"]["prompt_tokens_details"]["cached_tokens"] == 8
@@ -431,8 +598,28 @@ def test_server(eyes):
         assert r.status_code == 400 and r.json()["error"]["message"]
     app.state.worker.stop()
 
-    blind = create_app(Scheduler(FakeModel()), eyes.text, "fake")
+    blind = create_app(Scheduler(FakeModel()), senses.text, "fake")
     body = {"messages": [{"role": "user", "content": [image_part(url_of(gray(1)))]}]}
     r = TestClient(blind).post("/v1/chat/completions", json=body)
-    assert r.status_code == 400 and "cannot see" in r.json()["error"]["message"]
+    assert r.status_code == 400 and "only reads text" in r.json()["error"]["message"]
     blind.state.worker.stop()
+
+
+def test_sound_in_the_server(hearing):
+    scheduler = Scheduler(FakeModel())
+    app = create_app(scheduler, hearing.text, "fake", hearing)
+    client = TestClient(app)
+
+    def ask(raw, kind="wav"):
+        content = [sound_part(raw, kind), {"type": "text", "text": "w7"}]
+        body = {"messages": [{"role": "user", "content": content}], "max_tokens": 3}
+        return client.post("/v1/chat/completions", json=body)
+
+    r = ask(wav(np.full(700, 0.5))).json()
+    real = [HEAR, 640, 60, STOP, 7, 900]
+    assert r["choices"][0]["message"]["content"] == hearing.text.decode(expected(real, 3))
+    assert r["usage"]["prompt_tokens"] == len(real)
+    for raw, kind in [(b"hello", "wav"), (wav(tone(440)), "mp3"), (wav(np.zeros(500000)), "wav")]:
+        r = ask(raw, kind)
+        assert r.status_code == 400 and r.json()["error"]["message"]
+    app.state.worker.stop()
