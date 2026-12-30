@@ -267,8 +267,9 @@ class Tower:
         if kind not in ("BF16", "F16"):
             raise EngineError(f"cannot run a vision tower whose weights are {kind}")
         self.bfloat = kind == "BF16"
-        # With layer norm or ranges, all numbers are small enough for the more precise type.
-        small = self.biases or self.clips
+        # With layer norm or ranges, all numbers are small enough for the more precise type. In
+        # Mistral Small, the largest one was 11,520, and this type ends at 65,504.
+        small = self.biases or self.clips or self.plain
         self.type = "bfloat" if self.bfloat and not small else "half"
         source = "".join((HERE / name).read_text() for name in self.sources)
         head = (
