@@ -238,6 +238,7 @@ Ulmium loads 4-bit and 8-bit MLX checkpoints of these families of language model
 | Qwen4 mixture of experts | Qwen4-35B-A3B |
 | Gemma 3 | 12B |
 | Gemma 4 | 26B-A4B |
+| Gemma 4 E2B and E4B, text only | tested with random weights only |
 | gpt-oss, with experts in MXFP4 | gpt-oss-20b |
 | Qwen2 and 2.5 | Qwen2.5-0.5B, Qwen2.5-Coder-7B |
 | Mistral | Mistral-7B-Instruct-v0.3 |
@@ -289,7 +290,6 @@ Ulmium is young and changes quickly. These are missing:
 - Changing images, starting videos from an image, and LoRAs
 - Images and videos through the server
 - Reranking models, and embedding models that average their tokens
-- The smallest Gemma 4 models (E2B and E4B)
 
 ## Develop
 

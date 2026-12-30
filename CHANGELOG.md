@@ -1,5 +1,10 @@
 # Changelog
 
+## Not released yet
+
+- Gemma 4 E2B and E4B, text only. The layers without a KV cache of their own leave out all prompt
+  tokens but the last.
+
 ## 0.2.0
 
 More models, answers that follow a JSON schema, tool calls, and single answers of large Qwen models

@@ -142,7 +142,7 @@ class Checkpoint:
             "model_type": "qwen3" if qk_norm else "qwen2" if bias else "llama",
             "hidden_size": DIM,
             "intermediate_size": hidden,
-            "num_hidden_layers": LAYERS,
+            "num_hidden_layers": len(self.attention),
             "num_attention_heads": heads,
             "num_key_value_heads": kv_heads,
             "head_dim": HEAD_DIM,
@@ -330,7 +330,7 @@ class Checkpoint:
             return np.concatenate([a * cos - b * sin, a * sin + b * cos, rest], -1)
 
         def project(name):
-            return linear(x, p + name) + w.get(p + name + ".bias", 0)
+            return linear(self.read(x, layer, name), p + name) + w.get(p + name + ".bias", 0)
 
         q = project("q_proj").reshape(n, heads, -1)
         k = project("k_proj").reshape(n, kv_heads, head_dim)
@@ -359,8 +359,15 @@ class Checkpoint:
             a = a * sigmoid(gate)
         return linear(a.reshape(n, -1), p + "o_proj") + w.get(p + "o_proj.bias", 0)
 
+    def read(self, x, layer, name):
+        """What this matrix of a layer's attention is multiplied by."""
+        return x
+
     def unseen(self, x, layer, linear):
         return False
+
+    def add_inputs(self, h, layer, linear):
+        return h
 
     def gemma_mlps(self, h, layer, linear):
         w = self.w
@@ -372,6 +379,7 @@ class Checkpoint:
             out = norm(out, w[layer + "post_feedforward_layernorm_1"])
             out = out + norm(mixed, w[layer + "post_feedforward_layernorm_2"])
         h = h + norm(out, w[layer + "post_feedforward_layernorm"])
+        h = self.add_inputs(h, layer, linear)
         return h * w[layer + "layer_scalar"] if self.gemma == 4 else h
 
     def mlps(self, x, layer, linear):
@@ -418,6 +426,69 @@ class Checkpoint:
         if self.gemma:
             shares *= self.w[layer + "router.per_expert_scale"][best]
         return best, shares
+
+
+class SmallGemma(Checkpoint):
+    """Gemma 4 E2B and E4B: every layer also has inputs of its own, which come straight from the
+    tokens. The last layers read the KV cache of the last one of their kind before them."""
+
+    def __init__(self, path, attention, shared, wide=1, size=64, heads=4, scale=0.1, kind="F16"):
+        self.shared, self.wide, self.size, self.seen = shared, wide, size, {}
+        super().__init__(
+            path, 4, True, kind, True, 64, heads, 2, scale, attention=attention, gemma=4
+        )
+
+    def make_gemma(self):
+        layers = len(self.attention)
+        self.sources = list(range(layers))
+        own = layers - self.shared
+        for i, attention in enumerate(self.attention):
+            p = f"model.layers.{i}."
+            self.linear(p + "per_layer_input_gate", self.size, DIM)
+            self.linear(p + "per_layer_projection", DIM, self.size)
+            self.vector(p + "post_per_layer_input_norm", DIM)
+            if i < own:
+                continue
+            self.sources[i] = max(k for k in range(own) if self.attention[k] == attention)
+            for name in ("k_proj", "v_proj", "k_norm"):
+                self.w[p + "self_attn." + name] = self.w[
+                    f"model.layers.{self.sources[i]}.self_attn.{name}"
+                ]
+                for key in [k for k in self.raw if k.startswith(p + "self_attn." + name)]:
+                    del self.raw[key]
+            self.linear(p + "mlp.gate_proj", self.wide * HIDDEN, DIM)
+            self.linear(p + "mlp.up_proj", self.wide * HIDDEN, DIM)
+            self.linear(p + "mlp.down_proj", DIM, self.wide * HIDDEN)
+        self.linear("model.embed_tokens_per_layer", VOCAB, layers * self.size, 1.0)
+        self.linear("model.per_layer_model_projection", layers * self.size, DIM)
+        self.vector("model.per_layer_projection_norm", self.size)
+        self.cfg |= {
+            "hidden_size_per_layer_input": self.size,
+            "vocab_size_per_layer_input": VOCAB,
+            "num_kv_shared_layers": self.shared,
+            "use_double_wide_mlp": self.wide == 2,
+        }
+        super().make_gemma()
+
+    def hidden(self, tokens, rounded=None):
+        w, shape = self.w, (len(tokens), len(self.attention), self.size)
+        made = w["model.embed_tokens"][tokens] @ w["model.per_layer_model_projection"].T
+        own = w["model.embed_tokens_per_layer"][tokens].reshape(shape) * np.sqrt(self.size)
+        self.inputs = own + norm(made.reshape(shape), w["model.per_layer_projection_norm"])
+        self.inputs /= np.sqrt(2)
+        return super().hidden(tokens, rounded)
+
+    def read(self, x, layer, name):
+        self.seen[layer] = x
+        return self.seen[self.sources[layer]] if name in ("k_proj", "v_proj") else x
+
+    def add_inputs(self, h, layer, linear):
+        """The engine never rounds these to 8 bits."""
+        gate = h @ self.w[layer + "per_layer_input_gate"].T
+        gate = gate * (1 + np.tanh(np.sqrt(2 / np.pi) * (gate + 0.044715 * gate**3))) / 2
+        made = gate * self.inputs[:, int(layer.split(".")[2])]
+        made = made @ self.w[layer + "per_layer_projection"].T
+        return h + norm(made, self.w[layer + "post_per_layer_input_norm"])
 
 
 class Hybrid(Checkpoint):
@@ -915,6 +986,12 @@ CASES |= {
     "gemma-128-experts": two_kinds(
         [(1, 512, 0, True), (2, 256, 40, False)], 4, 4, 0.1, "F16", (64, 128, 8)
     ),
+    "gemma-small": lambda path: SmallGemma(
+        path, [(1, 256, 20, False), (1, 512, 0, False)] * 2 + [(1, 256, 20, False)], 2, wide=2
+    ),
+    "gemma-small-bfloat": lambda path: SmallGemma(
+        path, [(2, 256, 40, False), (2, 512, 0, False)] * 2, 2, size=256, heads=8, kind="BF16"
+    ),
     "gpt-oss": GptOss,
     "gpt-oss-f16": lambda path: GptOss(path, 4, "F16", heads=4, window=20, sink=4.0),
     "gpt-oss-clamped": lambda path: GptOss(path, kind="F16", window=300, large=8.0),
@@ -1001,6 +1078,7 @@ def matrices(checkpoint):
         names["o"] = "linear_attn.out_proj"
     names |= {a: f"{checkpoint.plain}{a}_proj" for a in ("gate", "up", "down")}
     names["router"] = checkpoint.router
+    names |= {"input_gate": "per_layer_input_gate", "input_up": "per_layer_projection"}
     return {a: name for a, name in names.items() if f"model.layers.0.{name}" in checkpoint.w}
 
 
@@ -1013,11 +1091,19 @@ def test_multiply(loaded, n):
     for name, full in matrices(checkpoint).items():
         w = checkpoint.w[f"model.layers.0.{full}"]
         x = rng.normal(size=(n, w.shape[1])) * rng.choice([0.01, 1, 30], (n, w.shape[1]))
-        x[0, :64] = 0
+        x[0, : min(64, w.shape[1] // 2)] = 0
         stored, x = checkpoint.small(x.astype(np.float32))
         got = run(model, checkpoint.kind, name, stored, len(w))
         want = x @ w.T
-        exact = name in ("gate", "up", "router", "fade", "rate")  # see test_mlp for the first two
+        exact = name in (
+            "gate",
+            "up",
+            "router",
+            "fade",
+            "rate",
+            "input_gate",
+            "input_up",
+        )  # see test_mlp for the first two
         rows = None if exact else rounded(model, n)
         if rows is not None and rows.any():
             # The rounding error only meets the part of a weight above the 8th level.
@@ -1092,6 +1178,44 @@ def test_logits(loaded, chunk):
         got = model.logits(slot, 0)
         close(got, want[pos[-1]], None if near is None else near[pos[-1]])
         assert out[0] == got.argmax()
+
+
+@pytest.mark.parametrize("n", [3, 40, 60])
+def test_any_row_can_be_read(loaded, n):
+    """Logits and hidden states of a few tokens in the middle of two texts, in any order, and
+    after a step of which nothing is read. The last layers may leave out the other tokens."""
+    checkpoint, model = loaded
+    texts = np.random.default_rng(n).integers(0, VOCAB, (2, n + 9))
+    blocks = np.concatenate([table(model, 5, 2, 9), table(model, 1, 7, 3)])
+    states = [(0, -1, 0, 0), (1, -1, 0, 0)] if model.config.states else None
+    wants = [(checkpoint.forward(t), checkpoint.hidden(t)) for t in texts]
+    nears = [(checkpoint.swapped(t), checkpoint.swapped(t, "hidden")) for t in texts]
+    if model.uses_int8:
+        mask = np.concatenate([rounded(model, 2 * n), rounded(model, 18)])
+        mask = np.concatenate([mask[:n], mask[2 * n : 2 * n + 9]])
+        nears = [(checkpoint.forward(t, mask), checkpoint.hidden(t, mask)) for t in texts]
+    for start, size, outs, kept in [
+        (0, n, [], []),
+        (n, 9, [16, 2, 9], [9, 8, 1, 17]),
+        (0, n, [n + 1, 0], [2]),
+        (n, 9, [], [4]),
+        (0, n, [2 * n - 1], []),
+    ]:
+        pos = np.tile(np.arange(start, start + size), 2)
+        seq = np.repeat([0, 1], size)
+        zeros = [0] * len(outs)
+        slot = model.submit(
+            texts[seq, pos], pos, seq, blocks, outs, zeros, zeros, hidden_rows=kept, states=states
+        )
+        out, _ = model.wait(slot, len(outs))
+        for what, rows in enumerate((outs, kept)):
+            for i, row in enumerate(rows):
+                got = model.logits(slot, i) if what == 0 else model.hidden(slot, len(kept))[i]
+                near = nears[seq[row]][what]
+                close(
+                    got, wants[seq[row]][what][pos[row]], None if near is None else near[pos[row]]
+                )
+                assert what or out[i] == got.argmax()
 
 
 @pytest.mark.parametrize("lengths", [(3, 40, 17), (3, 99, 26)], ids=["short", "full"])
@@ -1254,7 +1378,9 @@ def test_unaligned_file(tmp_path, case, offset):
     model.close()
 
 
-@pytest.mark.parametrize("case", ["qwen3-sharp-f16", "gemma-window-40-sharp", "hybrid", "qwen4"])
+@pytest.mark.parametrize(
+    "case", ["qwen3-sharp-f16", "gemma-window-40-sharp", "gemma-small", "hybrid", "qwen4"]
+)
 def test_unused_rows_decide_nothing(tmp_path, case):
     """The prompt kernel's tiles have 16 rows. Those past the last token hold what an earlier
     step left, and the same step must give the same bits whatever that is."""
@@ -1382,14 +1508,14 @@ def test_hidden_states(loaded, n):
         with pytest.raises(ValueError):
             llm.hidden_states(tokens.tolist())
         return
-    got, near = llm.hidden_states(tokens.tolist()), [None] * (LAYERS + 1)
+    got, near = llm.hidden_states(tokens.tolist()), [None] * (model.config.layers + 1)
     if checkpoint.swapped(tokens, "hidden") is not None:
         near = checkpoint.trace
     if model.uses_int8:
         checkpoint.hidden(tokens, np.arange(n) // 128 * 128 + 32 < n)  # steps of 33 or more
         near = checkpoint.trace
     checkpoint.hidden(tokens)
-    assert got.shape == (LAYERS + 1, n, DIM)
+    assert got.shape == (model.config.layers + 1, n, DIM)
     for i, (want, rows) in enumerate(zip(checkpoint.trace, checkpoint.settled)):
         if rows.any():
             close(got[i][rows], want[rows], None if near[i] is None else near[i][rows])
@@ -1571,7 +1697,7 @@ def test_guesses_change_nothing(loaded, tmp_path, path, temperature):
     [
         *("qwen3-4bit", "qwen3-8bit", "llama-4bit-f16", "qwen3-wide", "hybrid", "hybrid-24-heads"),
         *("mixture-4bit", "mixture-128-experts", "mixture-8bit", "hybrid-mixture", "gemma-mixture"),
-        *("qwen4", "qwen4-chooses", "gpt-oss"),
+        *("qwen4", "qwen4-chooses", "gpt-oss", "gemma-small", "gemma-small-bfloat"),
     ],
 )
 def test_small_steps_round_the_same(tmp_path, path, case):

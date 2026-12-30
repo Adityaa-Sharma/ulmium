@@ -78,6 +78,10 @@ typedef struct {
   int32_t squeezed;      // size of what their mixtures are made from
   int32_t index_heads;   // of the small attention that picks what the full one reads, or 0
   int32_t index_most;    // groups of 4 tokens that it picks
+  int32_t shared;        // last layers that read the KV cache of the last one of their kind
+                         // before them, and have none of their own
+  int32_t shared_hidden; // size of the plain MLP in these
+  int32_t layer_input;   // numbers that a token brings along for every layer, or 0
   float eps;
   float softcap;         // limit of the logits, or 0
   float score_scale;     // of the attention scores, or 0 for 1 / sqrt(head_dim)
