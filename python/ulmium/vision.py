@@ -27,6 +27,7 @@ FORMATS = ("JPEG", "PNG", "WEBP", "GIF")
 MOST_PIXELS = 64_000_000  # of an image that is still to be decoded
 MOST_BYTES = 32 << 20  # of its file
 KEPT = 32  # images and sounds whose vectors are remembered
+WB = "weight", "bias"
 TOGETHER = 4  # layers per command buffer, so that text can go on between them
 
 
@@ -76,12 +77,15 @@ def fit(width, height, unit, most):
 class Picture:
     """An image cut into patches, whose rows hold y, x and then the color, from 0 to 1."""
 
-    def __init__(self, image, patch, pool, most):
+    def __init__(self, image, patch, pool, most, side=None):
+        """most is how many tokens it can have. With side, it gets this width and height, whatever
+        its shape."""
         from PIL import Image
 
-        size = fit(image.width, image.height, patch * pool, most)
+        size = (side, side) if side else fit(image.width, image.height, patch * pool, most)
         if image.size != size:
-            image = image.resize(size, Image.Resampling.BICUBIC)
+            how = Image.Resampling.BILINEAR if side else Image.Resampling.BICUBIC
+            image = image.resize(size, how)
         pixels = np.asarray(image, np.uint8)
         self.columns, self.rows = size[0] // patch, size[1] // patch
         self.tokens = self.columns * self.rows // pool**2
@@ -109,8 +113,17 @@ def rms_norm(x, eps):
     return x / np.sqrt(np.mean(x * x, -1, keepdims=True) + eps)
 
 
+def layer_norm(x, weight, bias, eps=1e-5):
+    x = x - x.mean(-1, keepdims=True)
+    return x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * weight + bias
+
+
 class Tower:
     """The vision transformer of Gemma 4."""
+
+    biases = False  # and LayerNorm in place of RMSNorm
+    names = "vision_tower.encoder.layers.{}."
+    linear = ".linear.weight"  # the end of the names of matrices
 
     def __init__(self, path, tensor=True):
         """path is the folder of the whole model."""
@@ -137,25 +150,29 @@ class Tower:
         self.wide = -(-self.mlp // 64) * 64
         self.room = -(-self.most * self.pool**2 // 64) * 64
 
-    @staticmethod
-    def bytes_needed(path):
+    @classmethod
+    def bytes_needed(cls, path):
         """About how much memory the tower of a model takes."""
-        t = Tower.__new__(Tower)
+        t = cls.__new__(cls)
         t.read_config(path)
-        weights = t.layers * 2 * t.dim * (4 * t.dim + 3 * t.wide)
+        products = 2 if t.biases else 3
+        weights = t.layers * 2 * t.dim * (4 * t.dim + products * t.wide)
         heads = t.heads * 2 * (2 * -(-t.head // 16) * 16 + -(-t.head // 64) * 64)
         return weights + t.room * (14 * t.dim + 4 * t.wide + heads) + (64 << 20)
 
     def _compile(self):
         c = self.checkpoint
-        kind = c.kind("vision_tower.encoder.layers.0.self_attn.q_proj.linear.weight")
+        kind = c.kind(self.names.format(0) + "self_attn.q_proj" + self.linear)
         if kind not in ("BF16", "F16"):
             raise EngineError(f"cannot run a vision tower whose weights are {kind}")
-        self.stored = np.uint16 if kind == "BF16" else np.float16
+        self.bfloat = kind == "BF16"
+        # With layer norm, all numbers are small enough for the more precise type.
+        self.type = "bfloat" if self.bfloat and not self.biases else "half"
         source = (HERE / "vision.metal").read_text()
         head = (
-            f"#define T {'bfloat' if kind == 'BF16' else 'half'}\n#define DIM {self.dim}\n"
+            f"#define T {self.type}\n#define DIM {self.dim}\n"
             f"#define HEADS {self.heads}\n#define HEAD {self.head}\n#define EPS {self.eps!r}f\n"
+            f"#define BIASES {int(self.biases)}\n"
         )
         if self.tensor:
             self.library = self.gpu.compile(f"{head}#define TENSOR 1\n#line 1\n{source}")
@@ -171,24 +188,33 @@ class Tower:
 
     def _put(self, name, outputs, inputs):
         """Puts a matrix into GPU memory, with zeros up to a multiple of 64 on both sides."""
-        file, start, size, _, shape = self.checkpoint._find(name + ".linear.weight")
+        file, start, size, _, shape = self.checkpoint._find(name + self.linear)
         if list(shape) != [outputs, inputs]:
             raise EngineError(f"{name} has the shape {shape}, not {[outputs, inputs]}")
         rows, columns = (-(-n // 64) * 64 for n in shape)
         memory = self.gpu.memory(rows * columns * 2)
-        stored = np.fromfile(file, self.stored, size // 2, offset=start)
-        memory.array(self.stored, rows, columns)[:outputs, :inputs] = stored.reshape(shape)
+        stored = np.fromfile(file, np.uint16, size // 2, offset=start)
+        if self.bfloat and self.type == "half":
+            stored = (stored.astype(np.uint32) << 16).view(np.float32).astype(np.float16)
+            stored = stored.view(np.uint16)
+        memory.array(np.uint16, rows, columns)[:outputs, :inputs] = stored.reshape(shape)
         return memory
 
+    def _floats(self, name, size=None):
+        """A vector, with zeros up to a size."""
+        x = self.checkpoint.read(name).astype(np.float32)
+        return self.gpu.put(np.pad(x, (0, (size or len(x)) - len(x))))
+
     def _load(self):
-        c, gpu, dim = self.checkpoint, self.gpu, self.dim
+        self._load_layers()
+        self._load_ends()
+        self._make_room()
 
-        def floats(name):
-            return gpu.put(c.read(name).astype(np.float32))
-
+    def _load_layers(self):
+        dim, floats = self.dim, self._floats
         self.weights = []
         for i in range(self.layers):
-            p = f"vision_tower.encoder.layers.{i}."
+            p = self.names.format(i)
             layer = {x: self._put(f"{p}self_attn.{x}_proj", dim, dim) for x in "qkvo"}
             layer["gate"] = self._put(p + "mlp.gate_proj", self.mlp, dim)
             layer["up"] = self._put(p + "mlp.up_proj", self.mlp, dim)
@@ -198,6 +224,9 @@ class Tower:
             for x in ("input", "post_attention", "pre_feedforward", "post_feedforward"):
                 layer[x] = floats(f"{p}{x}_layernorm.weight")
             self.weights.append(layer)
+
+    def _load_ends(self):
+        c = self.checkpoint
         embedder = "vision_tower.patch_embedder."
         self.embed = c.read(embedder + "input_proj.weight").T
         side = self.most * self.pool
@@ -205,7 +234,10 @@ class Tower:
         if self.standardize:
             self.bias = c.read("vision_tower.std_bias")
             self.scale = c.read("vision_tower.std_scale")
-        self.project = matrix(c, "embed_vision.embedding_projection", dim).T
+        self.project = matrix(c, "embed_vision.embedding_projection", self.dim).T
+
+    def _make_room(self):
+        gpu, dim = self.gpu, self.dim
         n, half = self.room, self.heads * self.room * 2
         self.stream = gpu.memory(n * dim * 4)
         self.x, self.made, self.q, self.k, self.v = (gpu.memory(n * dim * 2) for _ in range(5))
@@ -237,7 +269,10 @@ class Tower:
             self._product(p, n, dim, dim, self.x, layer[x], getattr(self, x), i == 0)
         for i, x in enumerate("qkv"):
             pipeline = gpu.pipeline(lib, "rotate", 0, 0, 0, int(x == "v"))
-            norm = self.ones if x == "v" else layer[x + "_norm"]
+            if self.biases:
+                norm = layer[x + "_bias"]
+            else:
+                norm = self.ones if x == "v" else layer[x + "_norm"]
             memory = [getattr(self, x), norm, self.turns, getattr(self, "heads_" + x)]
             p.add(pipeline, memory, [self.room], (n, self.heads), 32, (), i == 0)
         pipeline = gpu.pipeline(lib, "attention", 0, 0, 0, 0)
@@ -291,6 +326,108 @@ class Tower:
         return (rms_norm(h, self.eps) @ self.project).astype(np.float32)
 
 
+class Siglip(Tower):
+    """The vision transformer of Gemma 3. All images get the same size."""
+
+    biases = True
+    names = "vision_tower.vision_model.encoder.layers.{}."
+    linear = ".weight"
+
+    def read_config(self, path):
+        c = json.loads((Path(path) / "config.json").read_text())
+        reason = unsupported(c)
+        if reason:
+            raise EngineError(reason)
+        v = c["vision_config"]
+        self.dim, self.heads = v["hidden_size"], v["num_attention_heads"]
+        self.head, self.mlp = self.dim // self.heads, v["intermediate_size"]
+        self.layers, self.eps = v["num_hidden_layers"], v.get("layer_norm_eps", 1e-6)
+        self.wide = -(-self.mlp // 64) * 64
+        self.side = v["image_size"] // v["patch_size"]
+        self.pool = self.side // math.isqrt(c.get("mm_tokens_per_image", 256))
+        self.room = -(-(self.side**2) // 64) * 64
+
+    def _load_layers(self):
+        dim, mlp = self.dim, self.mlp
+        self.weights = []
+        for i in range(self.layers):
+            p = self.names.format(i)
+            layer = {}
+            for x, name in zip("qkvo", ("q_proj", "k_proj", "v_proj", "out_proj")):
+                layer[x] = self._put(f"{p}self_attn.{name}", dim, dim)
+                layer[x + "_bias"] = self._floats(f"{p}self_attn.{name}.bias")
+            layer["up"] = self._put(p + "mlp.fc1", mlp, dim)
+            layer["up_bias"] = self._floats(p + "mlp.fc1.bias", self.wide)
+            layer["down"] = self._put(p + "mlp.fc2", dim, mlp)
+            layer["down_bias"] = self._floats(p + "mlp.fc2.bias")
+            for x in ("1", "2"):
+                layer["scale" + x] = self._floats(f"{p}layer_norm{x}.weight")
+                layer["shift" + x] = self._floats(f"{p}layer_norm{x}.bias")
+            self.weights.append(layer)
+
+    def _load_ends(self):
+        c = self.checkpoint
+        embeddings = "vision_tower.vision_model.embeddings."
+        embed = c.read(embeddings + "patch_embedding.weight")
+        if embed.shape[-1] != 3:  # only MLX has the colors last
+            embed = embed.transpose(0, 2, 3, 1)
+        self.embed = embed.reshape(self.dim, -1).T
+        self.bias = c.read(embeddings + "patch_embedding.bias")
+        self.places = c.read(embeddings + "position_embedding.weight")
+        self.last = [c.read(f"vision_tower.vision_model.post_layernorm.{x}") for x in WB]
+        # Like the other norms of Gemma 3, this one is stored without the 1 in it.
+        self.soft = 1 + c.read("multi_modal_projector.mm_soft_emb_norm.weight")
+        self.project = c.read("multi_modal_projector.mm_input_projection_weight")
+
+    def _make_room(self):
+        gpu, dim, n, half = self.gpu, self.dim, self.room, self.heads * self.room * 2
+        self.stream = gpu.memory(n * dim * 4)
+        self.x, self.made, self.q, self.k, self.v = (gpu.memory(n * dim * 2) for _ in range(5))
+        self.upped = gpu.memory(n * self.wide * 2)
+        self.heads_q, self.heads_k = (gpu.memory(half * -(-self.head // 16) * 16) for _ in range(2))
+        self.heads_v = gpu.memory(half * -(-self.head // 64) * 64)
+        self.turns = gpu.memory(n * self.head * 4)
+        self.turns.array(np.float32, n, self.head // 2, 2)[:] = 1, 0  # no rotation
+
+    def _prepare(self, p, n, made, bias, layer, norm):
+        pipeline = self.gpu.pipeline(self.library, "prepare", 0, 0, int(made is not None), 0)
+        scale, shift = layer["scale" + norm], layer["shift" + norm]
+        memory = [self.stream, made or self.x, bias or scale, scale, self.x, shift]
+        p.add(pipeline, memory, [], (n,), self.dim // 4, (256,))
+
+    def _mlp(self, p, n, layer):
+        self._product(p, n, self.dim, self.wide, self.x, layer["up"], self.upped)
+        count, threads = n * self.wide // 4, 256
+        p.add(self.gpu.pipeline(self.library, "gate", 0, self.wide, 0, 0),
+              [self.upped, layer["up_bias"], self.upped], [count], (-(-count // threads),), threads)  # fmt: skip
+        self._product(p, n, self.wide, self.dim, self.upped, layer["down"], self.q)
+
+    def _run(self, h):
+        """What all layers make of the patches."""
+        n = len(h)
+        self.stream.array(np.float32, n, self.dim)[:] = h
+        p = Program()
+        made = bias = None
+        for i, layer in enumerate(self.weights):
+            self._prepare(p, n, made, bias, layer, "1")
+            self._attention(p, n, layer)
+            self._prepare(p, n, self.q, layer["o_bias"], layer, "2")
+            self._mlp(p, n, layer)
+            made, bias = self.q, layer["down_bias"]
+            if i % TOGETHER == TOGETHER - 1:
+                p.split()
+        self._prepare(p, n, made, bias, layer, "1")
+        self.gpu.run(p)
+        return self.stream.array(np.float32, n, self.dim)
+
+    def encode(self, picture) -> np.ndarray:
+        h = self._run((2 * picture.patches() - 1) @ self.embed + self.bias + self.places)
+        h = layer_norm(h, *self.last, self.eps)
+        k, m = self.pool, self.side // self.pool
+        h = h.reshape(m, k, m, k, self.dim).mean((1, 3)).reshape(-1, self.dim)
+        return (rms_norm(h, self.eps) * self.soft @ self.project).astype(np.float32)
+
+
 class Patches:
     """What the larger models without a tower have: Gemma 4 12B only projects large patches and
     pieces of sound. That is little work, so the CPU does it."""
@@ -306,7 +443,7 @@ class Patches:
             self.bias = c.read("vision_embedder.patch_dense.bias")
             self.places = c.read("vision_embedder.pos_embedding")
             self.norms = [
-                [c.read(f"vision_embedder.{name}.{x}") for x in ("weight", "bias")]
+                [c.read(f"vision_embedder.{name}.{x}") for x in WB]
                 for name in ("patch_ln1", "patch_ln2", "pos_norm")
             ]
             self.project = matrix(c, "embed_vision.embedding_projection", dim).T
@@ -315,15 +452,15 @@ class Patches:
             self.project_sound = matrix(c, "embed_audio.embedding_projection", self.piece).T
 
     def encode(self, picture) -> np.ndarray:
-        def layer_norm(x, weight, bias):
-            x = x - x.mean(-1, keepdims=True)
-            return x / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-5) * weight + bias
-
         first, second, last = self.norms
         y, x = np.divmod(np.arange(picture.tokens), picture.columns)
         h = layer_norm(picture.patches(), *first) @ self.dense + self.bias
         h = layer_norm(h, *second) + self.places[x, 0] + self.places[y, 1]
         return rms_norm(layer_norm(h, *last), self.eps) @ self.project
+
+    @staticmethod
+    def bytes_needed(path):
+        return 256 << 20
 
     def hear(self, sound) -> np.ndarray:
         return rms_norm(sound.pieces, self.sound_eps) @ self.project_sound
@@ -346,6 +483,14 @@ def unsupported(config):
         return "this model cannot see images"
     if config.get("model_type") == "gemma4_unified":
         return None
+    if config.get("model_type") == "gemma3" and v.get("model_type") == "siglip_vision_model":
+        side = v["image_size"] // v["patch_size"]
+        simple = (
+            v.get("hidden_act", "gelu_pytorch_tanh") == "gelu_pytorch_tanh"
+            and not v.get("vision_use_head")
+            and side % math.isqrt(config.get("mm_tokens_per_image", 256)) == 0
+        )
+        return None if simple else "this vision tower has a shape that is not supported"
     if v.get("model_type") != "gemma4_vision" or config.get("model_type") != "gemma4":
         return "images are not supported with this model yet"
     if v.get("use_clipped_linears"):
@@ -373,12 +518,17 @@ def deaf(config):
     return None
 
 
+def tower_of(config):
+    """The class that encodes the images and sounds of a model."""
+    return {"gemma4_unified": Patches, "gemma3": Siglip}.get(config["model_type"], Tower)
+
+
 def tower_bytes(path) -> int:
     """About how much memory the images and sounds of a model take, or 0 without any."""
     config = json.loads((Path(path) / "config.json").read_text())
     if unsupported(config) and deaf(config):
         return 0
-    return 256 << 20 if config["model_type"] == "gemma4_unified" else Tower.bytes_needed(path)
+    return tower_of(config).bytes_needed(path)
 
 
 # ---------------------------------------------------------------- messages
@@ -490,6 +640,10 @@ class Senses:
         v = self.config["vision_config"]
         if "model_patch_size" in v:
             sizes = v["model_patch_size"], 1, v["num_soft_tokens"]
+        elif "image_size" in v:
+            tokens = self.config.get("mm_tokens_per_image", 256)
+            pool = v["image_size"] // v["patch_size"] // math.isqrt(tokens)
+            sizes = v["patch_size"], pool, tokens, v["image_size"]
         else:
             sizes = v["patch_size"], v["pooling_kernel_size"], v["default_output_length"]
         return Picture(open_image(source), *sizes)
@@ -516,10 +670,8 @@ class Senses:
             vectors = self._known.pop(item.digest, None)
             if vectors is None:
                 if self._tower is None:
-                    unified = self.config["model_type"] == "gemma4_unified"
-                    self._tower = (Patches if unified else Tower)(
-                        self.path, self.model.config.tensor
-                    )
+                    make = tower_of(self.config)
+                    self._tower = make(self.path, self.model.config.tensor)
                 make = self._tower.hear if isinstance(item, Sound) else self._tower.encode
                 vectors = self.model.stored(make(item))
             self._known[item.digest] = vectors
@@ -546,8 +698,11 @@ class Senses:
         parts = []
         for (kind, _), item in zip(media, items):
             begin, one, end = tokens_of[kind]
-            mark = text.tokenizer.id_to_token(one)
-            parts.append((mark, [begin, *[one] * item.tokens, end]))
+            # In Gemma 3, the template writes the first token, and newlines belong around it all.
+            old = self.config["model_type"] == "gemma3"
+            mark = text.tokenizer.id_to_token(begin if old else one)
+            around = "\n\n" if old else ""
+            parts.append((mark, around, [begin, *[one] * item.tokens, end]))
         tokens, starts = text.encode_media(messages, parts, **kwargs)
         if len(tokens) >= limit:  # before the work is done
             raise ValueError(f"the prompt has {len(tokens)} tokens, the limit is {limit - 1}")

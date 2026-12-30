@@ -147,12 +147,12 @@ class Text:
     def _encode_part(self, text: str) -> list[int]:
         return self.tokenizer.encode(text, add_special_tokens=False).ids
 
-    def encode_media(self, messages: list[dict], media: list[tuple[str, list[int]]], **kwargs):
+    def encode_media(self, messages: list[dict], media: list[tuple[str, str, list[int]]], **kwargs):
         """Like encode_chat, for messages with images and sounds. The template writes a mark for
-        every one, and its tokens take the place of that. media has both. Also returns where
-        the tokens start."""
+        every one, and its tokens take the place of that. media has both, and between them the
+        text that belongs around the tokens. Also returns where the tokens start."""
         # Someone may have typed a mark, and that is no image.
-        typed = {mark: f"\ue000{secrets.token_hex(16)}\ue000" for mark, _ in media}
+        typed = {mark: f"\ue000{secrets.token_hex(16)}\ue000" for mark, _, _ in media}
 
         def hide(value):
             if isinstance(value, str):
@@ -165,7 +165,7 @@ class Text:
 
         found = "|".join(re.escape(mark) for mark in typed)
         parts = re.split(f"({found})", self._render(hide(messages), hide(kwargs)))
-        if parts[1::2] != [mark for mark, _ in media]:
+        if parts[1::2] != [mark for mark, _, _ in media]:
             raise ValueError(
                 f"the chat template of this model shows {len(parts) // 2} of the {len(media)} "
                 "images and sounds, or in another order"
@@ -174,10 +174,13 @@ class Text:
         for i, part in enumerate(parts[::2]):
             for mark, hidden in typed.items():
                 part = part.replace(hidden, mark)
-            tokens += self._encode_part(part)
+            # Its newlines can form one token with those of the text next to it.
+            before = media[i - 1][1] if i else ""
+            after = media[i][1] if i < len(media) else ""
+            tokens += self._encode_part(before + part + after)
             if i < len(media):
                 starts.append(len(tokens))
-                tokens += media[i][1]
+                tokens += media[i][2]
         return tokens, starts
 
     def _render(self, messages: list[dict], kwargs: dict) -> str:

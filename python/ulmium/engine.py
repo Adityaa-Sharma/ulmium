@@ -692,7 +692,9 @@ class Model:
         block_bytes = 4 * BLOCK_TOKENS * sum(a.kv_heads * a.head_dim for a in attention)
         self.bfloat = types == {"BF16"}
         # Tokens of an image then see all of it, but only in the layers with a window.
-        self.sees_ahead = gemma == 4 and cfg.get("use_bidirectional_attention") == "vision"
+        self.sees_ahead = gemma == 3 or (
+            gemma == 4 and cfg.get("use_bidirectional_attention") == "vision"
+        )
         self.config = Config(
             attention=(Attention * 2)(*kinds),
             kinds=len(kinds),

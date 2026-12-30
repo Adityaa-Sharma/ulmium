@@ -104,8 +104,8 @@ print(llm.generate(["The capital of France is"], max_tokens=16))
 
 ### Questions about images and sound
 
-Gemma 4 12B and 26B-A4B can see, and the 12B can also hear. In the server, images are part of a
-message, as in the OpenAI API:
+Gemma 3 and Gemma 4 12B and 26B-A4B can see, and Gemma 4 12B can also hear. In the server, images
+are part of a message, as in the OpenAI API:
 
 ```sh
 echo '{"messages": [{"role": "user", "content": [
@@ -135,8 +135,9 @@ Sound works the same way, with `{"type": "input_audio", "input_audio": {"data": 
   card](https://ai.google.dev/gemma/docs/core/model_card_4) also has a prompt for transcripts.
 - An image takes up to 280 tokens, and a second of sound takes 25. Another question about the same
   image does not read it again.
-- What the 26B needs for images takes 1.3 GB, and is loaded with the first one. If there is no room
-  for it, a smaller `--max-context` helps. The 12B needs only 0.2 GB.
+- What a model needs for images is loaded with the first one: 1.1 GB for Gemma 3, and 1.3 GB for
+  Gemma 4 26B-A4B. If there is no room for it, a smaller `--max-context` helps. Gemma 4 12B needs only
+  0.2 GB.
 - Requests with images or sound do not use `--draft`.
 
 ### Faster single answers
@@ -482,8 +483,8 @@ template come from the file. If a model is split into several files, give any of
 Ulmium is young and changes quickly. These are missing:
 
 - GGUF files with 2-bit or 3-bit weights, or of gpt-oss, Qwen4 and Mistral Small 3
-- Prompts with images for models other than Gemma 4 12B and 26B-A4B, prompts with sound for
-  models other than the 12B, and either of them with GGUF files
+- Prompts with images for models other than Gemma 3 and Gemma 4 12B and 26B-A4B, prompts with
+  sound for models other than Gemma 4 12B, and either of them with GGUF files
 - The smallest Gemma 4 models (E2B and E4B)
 
 ## Develop

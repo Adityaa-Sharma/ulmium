@@ -25,6 +25,7 @@ from ulmium.vision import (
     Patches,
     Picture,
     Senses,
+    Siglip,
     Sound,
     Tower,
     deaf,
@@ -276,6 +277,119 @@ def test_tower(tmp_path, heads, head, mlp, kind, tensor):
     assert difference(tower.encode(few), small.encode(few)) < 0.02
 
 
+class SmallSiglip:
+    """The files of a small random SigLIP tower for Gemma 3, and what it should make of an image."""
+
+    def __init__(self, folder, heads, head, mlp, kind="BF16", layers=5, text=96, side=16, pool=2):
+        rng = np.random.default_rng(heads)
+        dim = heads * head
+        self.heads, self.head, self.layers, self.dim = heads, head, layers, dim
+        self.side, self.pool = side, pool
+        tokens = (side // pool) ** 2
+        self.config = {
+            "model_type": "gemma3", "mm_tokens_per_image": tokens,
+            "vision_config": {
+                "model_type": "siglip_vision_model", "hidden_size": dim, "image_size": side * 14,
+                "num_attention_heads": heads, "intermediate_size": mlp,
+                "num_hidden_layers": layers, "patch_size": 14, "vision_use_head": False,
+            },
+        }  # fmt: skip
+        tower = "vision_tower.vision_model."
+        shapes = {
+            tower + "embeddings.patch_embedding.weight": (dim, 14, 14, 3),
+            tower + "embeddings.patch_embedding.bias": (dim,),
+            tower + "embeddings.position_embedding.weight": (side**2, dim),
+            tower + "post_layernorm.weight": (dim,),
+            tower + "post_layernorm.bias": (dim,),
+            "multi_modal_projector.mm_soft_emb_norm.weight": (dim,),
+            "multi_modal_projector.mm_input_projection_weight": (dim, text),
+        }
+        for i in range(layers):
+            p = f"{tower}encoder.layers.{i}."
+            for x in ("q_proj", "k_proj", "v_proj", "out_proj"):
+                shapes[f"{p}self_attn.{x}.weight"] = dim, dim
+                shapes[f"{p}self_attn.{x}.bias"] = (dim,)
+            for x, size in (("fc1", (mlp, dim)), ("fc2", (dim, mlp))):
+                shapes[f"{p}mlp.{x}.weight"] = size
+                shapes[f"{p}mlp.{x}.bias"] = size[:1]
+            for x in ("layer_norm1", "layer_norm2"):
+                shapes[f"{p}{x}.weight"] = shapes[f"{p}{x}.bias"] = (dim,)
+        self.w, tensors = {}, {}
+        for name, shape in shapes.items():
+            size = 0.5 if len(shape) == 1 else np.prod(shape[1:]) ** -0.5
+            a = rng.standard_normal(shape) * size + ("norm" in name and name.endswith("weight"))
+            if kind == "BF16":
+                stored = to_bfloat(a)
+                self.w[name] = (stored.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+            else:
+                stored = a.astype(np.float16)
+                self.w[name] = stored.astype(np.float64)
+            tensors[name] = kind, stored
+        Small.write(self, folder, tensors)
+
+    def encode(self, image):
+        w, tower, n = self.w, "vision_tower.vision_model.", self.side**2
+
+        def norm(x, name):
+            x = x - x.mean(-1, keepdims=True)
+            x = x / np.sqrt((x * x).mean(-1, keepdims=True) + EPS)
+            return x * w[f"{tower}{name}.weight"] + w[f"{tower}{name}.bias"]
+
+        def product(x, name):
+            return x @ w[f"{tower}{name}.weight"].T + w[f"{tower}{name}.bias"]
+
+        pixels = np.asarray(image) / 127.5 - 1
+        patches = pixels.reshape(self.side, 14, self.side, 14, 3).swapaxes(1, 2)
+        p = tower + "embeddings."
+        h = patches.reshape(n, -1) @ w[p + "patch_embedding.weight"].reshape(self.dim, -1).T
+        h = h + w[p + "patch_embedding.bias"] + w[p + "position_embedding.weight"]
+        for i in range(self.layers):
+            p = f"encoder.layers.{i}."
+            x = norm(h, p + "layer_norm1")
+            q, k, v = (
+                product(x, f"{p}self_attn.{a}_proj").reshape(n, self.heads, -1) for a in "qkv"
+            )
+            scores = np.einsum("ihd,jhd->hij", q, k) / math.sqrt(self.head)
+            scores = np.exp(scores - scores.max(-1, keepdims=True))
+            scores /= scores.sum(-1, keepdims=True)
+            made = np.einsum("hij,jhd->ihd", scores, v).reshape(n, -1)
+            h = h + product(made, p + "self_attn.out_proj")
+            g = product(norm(h, p + "layer_norm2"), p + "mlp.fc1")
+            g = 0.5 * g * (1 + np.tanh(math.sqrt(2 / math.pi) * (g + 0.044715 * g**3)))
+            h = h + product(g, p + "mlp.fc2")
+        h, tokens = norm(h, "post_layernorm"), self.side // self.pool
+        h = h.reshape(tokens, self.pool, tokens, self.pool, -1).mean((1, 3)).reshape(-1, self.dim)
+        h = h / np.sqrt((h * h).mean(-1, keepdims=True) + EPS)
+        h = h * (1 + w["multi_modal_projector.mm_soft_emb_norm.weight"])
+        return h @ w["multi_modal_projector.mm_input_projection_weight"]
+
+
+@mac
+@pytest.mark.parametrize("tensor", [True, False])
+@pytest.mark.parametrize(
+    "heads, head, mlp, kind", [(8, 72, 1100, "BF16"), (2, 64, 256, "BF16"), (4, 32, 200, "F16")]
+)
+def test_siglip(tmp_path, heads, head, mlp, kind, tensor):
+    try:
+        Gpu()
+    except GpuError as e:
+        pytest.skip(str(e))
+    small = SmallSiglip(tmp_path, heads, head, mlp, kind)
+    tower = Siglip(tmp_path, tensor=tensor)
+    if tensor and not tower.tensor:
+        pytest.skip("needs a GPU with neural accelerators")
+    for seed in range(2):
+        image = picture_of(224, 224, seed)
+        got = tower.encode(Picture(image, 14, 2, 64, 224))
+        assert got.shape == (64, 96) and difference(got, small.encode(image)) < 0.02
+
+
+def test_all_images_of_gemma3_get_the_same_size():
+    for size in ((10, 500), (896, 896), (2000, 1000)):
+        picture = Picture(picture_of(*size), 14, 4, 256, 896)
+        assert (picture.columns, picture.rows, picture.tokens) == (64, 64, 256)
+
+
 class SmallPatches:
     """The files of a small random model without a tower, and what it should make of images and
     sounds."""
@@ -365,7 +479,7 @@ def test_which_models_see_and_hear(tmp_path):
 
 def test_models_without_a_tower():
     assert "cannot see" in unsupported({"model_type": "llama"})
-    assert "yet" in unsupported({"model_type": "gemma3", "vision_config": {"model_type": "siglip"}})
+    assert "yet" in unsupported({"model_type": "llava", "vision_config": {"model_type": "siglip"}})
 
 
 # ---------------------------------------------------------------- chats
@@ -498,6 +612,34 @@ def test_models_that_only_see(senses):
     asked, media = take_media([{"content": [sound_part(wav(tone(300)))]}])
     with pytest.raises(ValueError, match="cannot hear"):
         senses.read(senses.text, asked, media)
+
+
+def test_newlines_around_images(senses, tmp_path, monkeypatch):
+    """In Gemma 3, they can form one token with those of the text."""
+    config = CONFIG | {
+        "model_type": "gemma3", "mm_tokens_per_image": 4,
+        "vision_config": {
+            "model_type": "siglip_vision_model", "image_size": 56, "patch_size": 14,
+        },
+    }  # fmt: skip
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    monkeypatch.setattr(vision, "Siglip", vision.Tower)  # the fake one
+    gemma, seen = Senses(tmp_path, senses.model), []
+    text = SimpleNamespace(
+        tokenizer=senses.text.tokenizer,
+        encode_media=lambda messages, parts: (seen.extend(parts), ([0] * 9, [2]))[1],
+    )
+    _, (image,) = gemma.read(text, [], [("image", png(gray(4)))])
+    assert seen == [("<|image>", "\n\n", [BEGIN, *[ONE] * 4, END])]
+    assert (image.start, len(image.vectors)) == (3, 4)
+
+    read = []
+    senses.text._encode_part = lambda part: read.append(part) or [len(read)]
+    senses.text._render = lambda messages, kwargs: "a\n<|image>\nb<|image>"
+    tokens, starts = senses.text.encode_media(
+        [], [("<|image>", "\n\n", [7]), ("<|image>", "", [8])]
+    )
+    assert read == ["a\n\n\n", "\n\n\nb", ""] and tokens == [1, 7, 2, 8, 3] and starts == [1, 3]
 
 
 def test_typed_marks_are_no_images(senses):
