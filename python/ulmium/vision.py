@@ -164,10 +164,12 @@ class Tower:
         kind = c.kind(self.names.format(0) + "self_attn.q_proj" + self.linear)
         if kind not in ("BF16", "F16"):
             raise EngineError(f"cannot run a vision tower whose weights are {kind}")
-        self.stored = np.uint16 if kind == "BF16" else np.float16
+        self.bfloat = kind == "BF16"
+        # With layer norm, all numbers are small enough for the more precise type.
+        self.type = "bfloat" if self.bfloat and not self.biases else "half"
         source = (HERE / "vision.metal").read_text()
         head = (
-            f"#define T {'bfloat' if kind == 'BF16' else 'half'}\n#define DIM {self.dim}\n"
+            f"#define T {self.type}\n#define DIM {self.dim}\n"
             f"#define HEADS {self.heads}\n#define HEAD {self.head}\n#define EPS {self.eps!r}f\n"
             f"#define BIASES {int(self.biases)}\n"
         )
@@ -190,8 +192,11 @@ class Tower:
             raise EngineError(f"{name} has the shape {shape}, not {[outputs, inputs]}")
         rows, columns = (-(-n // 64) * 64 for n in shape)
         memory = self.gpu.memory(rows * columns * 2)
-        stored = np.fromfile(file, self.stored, size // 2, offset=start)
-        memory.array(self.stored, rows, columns)[:outputs, :inputs] = stored.reshape(shape)
+        stored = np.fromfile(file, np.uint16, size // 2, offset=start)
+        if self.bfloat and self.type == "half":
+            stored = (stored.astype(np.uint32) << 16).view(np.float32).astype(np.float16)
+            stored = stored.view(np.uint16)
+        memory.array(np.uint16, rows, columns)[:outputs, :inputs] = stored.reshape(shape)
         return memory
 
     def _floats(self, name, size=None):
