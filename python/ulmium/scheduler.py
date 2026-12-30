@@ -18,6 +18,7 @@ state from there. So copies are kept at the end of each prompt, for the next tur
 and where two requests turned out to have a common start.
 """
 
+import math
 import random
 import sys
 from collections import OrderedDict, deque
@@ -42,10 +43,29 @@ class Insert:
     digest: bytes  # the same for the same vectors only
     # The tokens of an image see each other, so all that are still to be computed go into one step.
     whole: bool = True
+    # Rows and columns, if the model gives the tokens of an image places in height and width. The
+    # text after it then goes on from the largest of them, and not from the number of tokens.
+    grid: tuple[int, int] | None = None
 
     @property
     def end(self) -> int:
         return self.start + len(self.vectors)
+
+
+def places_of(request):
+    """Places in time, height and width of the prompt's tokens, and the shift after them."""
+    places = np.empty((len(request.prompt), 3), np.int32)
+    at = place = 0
+    for part in [*request.inserts, None]:
+        end = part.start if part else len(places)
+        places[at:end] = np.arange(place, place + end - at)[:, None]
+        at, place = end, place + end - at
+        if part and part.grid:
+            rows, columns = part.grid
+            y, x = np.divmod(np.arange(rows * columns), columns)
+            places[at : part.end] = place + np.stack([np.zeros_like(x), y, x], 1)
+            at, place = part.end, place + max(part.grid)
+    return places, place - at
 
 
 @dataclass(eq=False)
@@ -69,6 +89,10 @@ class Request:
 
     # Scheduler state.
     pos: int = field(default=0, init=False)  # tokens whose KV has been submitted
+    # Of the prompt's tokens in time, height and width, if they are not just their positions, and
+    # how far those of the tokens after it are from their positions.
+    places: np.ndarray | None = field(default=None, init=False)
+    shift: int = field(default=0, init=False)
     pending: int = field(default=0, init=False)  # samples submitted but not yet read
     blocks: list[int] = field(default_factory=list, init=False)
     state: int = field(default=-1, init=False)  # number of its state, with linear attention
@@ -178,6 +202,8 @@ class Scheduler:
                 f"the prompt has {len(request.prompt)} tokens, the limit is {limit - 1}"
             )
         self._check_inserts(request)
+        if any(part.grid for part in request.inserts):
+            request.places, request.shift = places_of(request)
         room = 1 if request.embed else limit - len(request.prompt)
         request.max_tokens = min(request.max_tokens, room)
         self.waiting.append(request)
@@ -193,6 +219,8 @@ class Scheduler:
                     f"an image takes {len(part.vectors)} tokens, too many for steps of "
                     f"{self.max_tokens} with {self.max_outputs} requests"
                 )
+            if part.grid and math.prod(part.grid) != len(part.vectors):
+                raise ValueError("the rows and columns of an image do not match its tokens")
 
     def cancel(self, request: Request):
         if request.finish_reason is None:
@@ -485,6 +513,7 @@ class Scheduler:
         hidden_rows, embeds = [], []
         given_rows, vectors = [], []  # those of images
         ends = np.empty(total, np.int32)  # the last position that each token sees
+        places = None
         states = [self._use_state(r, n) for r, n in batch]
         at = 0
         for i, (r, n) in enumerate(batch):
@@ -495,6 +524,15 @@ class Scheduler:
             pos[at:end] = ends[at:end] = np.arange(r.pos, r.pos + n)
             seq[at:end] = i
             tables[i, : len(r.blocks)] = r.blocks
+            if r.places is not None:
+                if places is None:
+                    places = np.empty((total, 3), np.int32)
+                    places[:at] = pos[:at, None]
+                places[at:end] = pos[at:end, None] + r.shift
+                known = r.places[r.pos : r.pos + n]
+                places[at : at + len(known)] = known
+            elif places is not None:
+                places[at:end] = pos[at:end, None]
             for part in r.inserts:
                 first, last = max(r.pos, part.start), min(r.pos + n, part.end)
                 if first < last:
@@ -519,6 +557,8 @@ class Scheduler:
         more = {}
         if given_rows:
             more["given"] = given_rows, np.concatenate(vectors), ends
+        if places is not None:
+            more["places"] = places
         slot = self.model.submit(
             tokens, pos, seq, tables, rows, temperatures, seeds, hidden_rows, states, **more
         )

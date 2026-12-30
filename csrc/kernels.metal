@@ -2424,10 +2424,18 @@ kernel void delta_gate(device const Four* y [[buffer(0)]],
 
 constant constexpr int PER = HEAD_DIM / 32;  // head elements per simd lane
 
+// Tokens of the step have places in time, height and width that are not their positions.
+constant bool PLACED [[function_constant(9)]];
+
+// Where a token is for the rotary embedding. The frequencies take turns with the three places.
+inline int3 place_of(int pos, device const packed_int3* places, int tok) {
+  return PLACED ? int3(places[tok]) : int3(pos);
+}
+
 // One lane's share of a head vector after optional RMS norm and rotary embedding. Models with
 // BIAS have a number to add to every element instead of a norm.
 inline void head_vector(device const T* v, device const T* norm, device const float* inv_freq,
-                        float pos, uint lane, thread float* out) {
+                        int3 place, uint lane, thread float* out) {
   float inv = 1.0f;
 #if QK_NORM
   float ss = 0;
@@ -2450,7 +2458,8 @@ inline void head_vector(device const T* v, device const T* norm, device const fl
       out[i] = a;
       continue;
     }
-    float cs, sn = sincos(pos * inv_freq[low ? e : o], cs);
+    const int f = low ? e : o;
+    float cs, sn = sincos(float(PLACED ? place[f % 3] : place.x) * inv_freq[f], cs);
     out[i] = low ? a * cs - b * sn : a * cs + b * sn;
   }
 }
@@ -2472,13 +2481,15 @@ kernel void kv_write(device const T* k [[buffer(0)]],
 #if BIAS
                      device const T* v_bias [[buffer(9)]],
 #endif
+                     device const packed_int3* places [[buffer(10), function_constant(PLACED)]],
                      uint2 tg [[threadgroup_position_in_grid]],
                      uint lane [[thread_index_in_simdgroup]]) {
   const int src = (tg.y * KV_HEADS + tg.x) * HEAD_DIM;
   const int p = pos[tg.y];
   const ulong dst = kv_offset(tables + seq[tg.y] * MAX_BLOCKS, p, tg.x) + lane * PER;
   float r[PER];
-  head_vector(k + src, norm + (BIAS ? tg.x * HEAD_DIM : 0), inv_freq, float(p), lane, r);
+  norm += BIAS ? tg.x * HEAD_DIM : 0;
+  head_vector(k + src, norm, inv_freq, place_of(p, places, tg.y), lane, r);
   v += src + lane * PER;
 #if GEMMA == 4  // values have a norm without weights
   float ss = 0;
@@ -2505,12 +2516,14 @@ kernel void rotate(device const T* q [[buffer(0)]],
                    device const float* inv_freq [[buffer(2)]],
                    device const int* pos [[buffer(3)]],
                    device T* out [[buffer(4)]],
+                   device const packed_int3* places [[buffer(10), function_constant(PLACED)]],
                    uint2 tg [[threadgroup_position_in_grid]],
                    uint lane [[thread_index_in_simdgroup]]) {
   const int src = (tg.y * HEADS + tg.x) * HEAD_DIM;
   float r[PER];
   norm += BIAS ? tg.x * HEAD_DIM : 0;
-  head_vector(q + src * (GATED ? 2 : 1), norm, inv_freq, float(pos[tg.y]), lane, r);
+  const int3 place = place_of(pos[tg.y], places, tg.y);
+  head_vector(q + src * (GATED ? 2 : 1), norm, inv_freq, place, lane, r);
   for (int i = 0; i < PER; i++) out[src + lane * PER + i] = T(r[i] * SCORE_SCALE);
 }
 

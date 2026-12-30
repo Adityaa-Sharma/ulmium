@@ -122,6 +122,7 @@ struct Attention {
   id<MTLComputePipelineState> kv_write, rotate, single, prompt = nil;
   id<MTLComputePipelineState> single_chosen = nil, prompt_chosen = nil;  // after choose_groups
   id<MTLComputePipelineState> single_ahead = nil, prompt_ahead = nil;  // see ulm_submit's ends
+  id<MTLComputePipelineState> write_placed = nil, rotate_placed = nil;  // and its places
   int share = 1;  // query heads per threadgroup
   int split = 1;  // simdgroups per query in the prompt kernel
   int sgs = 16;   // simdgroups per threadgroup of the single-token kernel
@@ -349,9 +350,10 @@ struct ulm_engine {
 
   id<MTLComputePipelineState> build(id<MTLLibrary> from, const char* name,
                                     MTLFunctionConstantValues* values, bool choose = false,
-                                    bool ahead = false) {
+                                    bool ahead = false, bool placed = false) {
     [values setConstantValue:&choose type:MTLDataTypeBool atIndex:7];
     [values setConstantValue:&ahead type:MTLDataTypeBool atIndex:8];
+    [values setConstantValue:&placed type:MTLDataTypeBool atIndex:9];
     NSError* error = nil;
     id<MTLFunction> f = [from newFunctionWithName:@(name) constantValues:values error:&error];
     id<MTLComputePipelineState> p =
@@ -915,7 +917,8 @@ void encode_queries(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, id<
 // Writes keys and values, from k and v to the KV cache.
 void encode_kv(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, int n) {
   const Attention& a = m->attention[l.kind];
-  [e setComputePipelineState:a.kv_write];
+  [e setComputePipelineState:s.placed ? a.write_placed : a.kv_write];
+  if (s.placed) bind(e, 10, s.places);
   bind(e, 0, m->k);
   bind(e, 1, a.c.shared_values ? m->k : m->v);
   bind(e, 2, l.k_norm.buffer ? l.k_norm : l.k_bias.buffer ? l.k_bias : l.attention_norm);
@@ -976,7 +979,8 @@ void encode_attention(ulm_engine* m, Encoder e, const Layer& l, const Slot& s, i
   barrier(e);
 
   encode_kv(m, e, l, s, n);
-  [e setComputePipelineState:a.rotate];
+  [e setComputePipelineState:s.placed ? a.rotate_placed : a.rotate];
+  if (s.placed) bind(e, 10, s.places);
   bind(e, 0, m->q);
   bind(e, 1, l.q_norm.buffer ? l.q_norm : l.q_bias.buffer ? l.q_bias : l.attention_norm);
   bind(e, 2, a.inv_freq);
@@ -2563,7 +2567,7 @@ int ulm_grow(ulm_engine* m, int blocks) {
 }
 
 // Makes what only steps with given vectors or ends need.
-bool prepare_given(ulm_engine* m, Slot& s, bool given, bool ahead) {
+bool prepare_given(ulm_engine* m, Slot& s, bool given, bool ahead, bool placed) {
   const ulm_config& c = m->c;
   const auto make = [&](id<MTLBuffer> __strong& b, uint64_t bytes) {
     if (!b) b = [m->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
@@ -2573,6 +2577,17 @@ bool prepare_given(ulm_engine* m, Slot& s, bool given, bool ahead) {
     if (!m->place && !(m->place = m->pipeline("place"))) return false;
     if (!make(s.given, (uint64_t)c.max_tokens * c.dim * 2)) return false;
     if (!make(s.given_rows, c.max_tokens * 4)) return false;
+  }
+  if (placed) {
+    if (!make(s.places, c.max_tokens * 12)) return false;
+    for (int i = 0; i < c.kinds; i++) {
+      Attention& a = m->attention[i];
+      const auto build = [&](const char* name) {
+        return m->build(a.library, name, [MTLFunctionConstantValues new], false, false, true);
+      };
+      if (!a.write_placed && !(a.write_placed = build("kv_write"))) return false;
+      if (!a.rotate_placed && !(a.rotate_placed = build("rotate"))) return false;
+    }
   }
   if (!ahead) return true;
   // Kernels read whole runs, also past the last token.
@@ -2601,7 +2616,7 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
               int n_seqs, const int32_t* tables, int n_out, const int32_t* out_rows,
               const ulm_sample* samples, int n_hidden, const int32_t* hidden_rows,
               const ulm_state* states, int n_given, const int32_t* given_rows,
-              const uint16_t* given, const int32_t* ends) {
+              const uint16_t* given, const int32_t* ends, const int32_t* places) {
   @autoreleasepool {
     const ulm_config& c = m->c;
     if (n < 1 || n > c.max_tokens || n_seqs < 1 || n_seqs > c.max_tokens || n_out < 0 ||
@@ -2626,6 +2641,7 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
     if (n_given < 0 || n_given > n) return fail("too many given vectors");
     for (int i = 0; i < n_given; i++)
       if (given_rows[i] < 0 || given_rows[i] >= n) return fail("given row out of range");
+    if (places && m->index_tokens) return fail("this model has no places for tokens of images");
     bool ahead = false;
     for (int i = 0; ends && i < n; i++) {
       if (ends[i] < pos[i]) return fail("a token must see itself");
@@ -2670,9 +2686,11 @@ int ulm_submit(ulm_engine* m, int n, const int32_t* tokens, const int32_t* pos, 
     const int index = m->next_slot;
     Slot& s = m->slots[index];
     if (s.commands) return fail("too many steps in flight");
-    if ((n_given || ahead) && !prepare_given(m, s, n_given, ahead)) return -1;
+    if ((n_given || ahead || places) && !prepare_given(m, s, n_given, ahead, places)) return -1;
     s.n_given = n_given;
     s.ahead = ahead;
+    s.placed = places;
+    if (places) memcpy(s.places.contents, places, n * 12);
     if (n_given) {
       memcpy(s.given.contents, given, (size_t)n_given * c.dim * 2);
       memcpy(s.given_rows.contents, given_rows, n_given * 4);
