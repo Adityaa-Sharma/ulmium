@@ -199,6 +199,7 @@ constexpr int kCell = 128, kTaps = 4;
 constexpr int kLate = 8, kFew = 8, kNotes = kLate - 1 + 2 * kFew, kRing = kTaps - 1 + kFew;
 // Tokens that the convolution of lookups needs from before a step, per step of its own, and the
 // tokens before it whose ids a state remembers.
+constexpr int kLongestRow = 4096;  // bytes of a row that is looked up in a GGUF file
 constexpr int kLookTaps = 4, kSaid = 16;
 // Groups of tokens that selective attention picks, the size of its heads, and how many tokens
 // pick at the same time, as each needs a score for every group.
@@ -333,8 +334,14 @@ struct ulm_engine {
   struct Table {
     int fd[3] = {};          // the files with its weights, scales and biases
     uint64_t parts[3] = {};  // and where they are
+    int ggml = -1;           // or else the type of its rows in a GGUF file, which has all in one
   };
   std::vector<Table> tables;
+  struct GgmlTable {
+    int file, type, in;
+    uint64_t offset, rows;
+  };
+  std::map<std::string, GgmlTable> ggml_tables;  // the same by name, until they are found
   std::vector<std::array<int32_t, kSaid>> said;  // the last tokens of each state, by position
   // up becomes the input of the down product, in 16 bits or rounded to 8.
   id<MTLBuffer> h, x, q, rotated, k, v, a, d, gate, up, last, sums;
@@ -1853,10 +1860,12 @@ bool find_streams(ulm_engine* m, const std::string& p, bool shares, Streams& s) 
   const int width = c.dim * c.streams, rows = c.squeezed + (shares ? c.streams : 0);
   const int padded_rows = (c.squeezed + c.streams + 63) / 64 * 64;
   const std::string down = p + "input_mix_weight_down";
-  const std::pair<const char*, uint64_t> parts[] = {{".weight", (uint64_t)width * c.bits / 8},
+  const int bits = m->bits_of(down, (uint64_t)rows * width);
+  const std::pair<const char*, uint64_t> parts[] = {{".weight", (uint64_t)width * bits / 8},
                                                     {".scales", (uint64_t)width / c.group * 2},
                                                     {".biases", (uint64_t)width / c.group * 2}};
   for (const auto& [part, row] : parts) {
+    if (m->symmetric.count(down) && !strcmp(part, ".biases")) break;
     Span from;
     if (!m->find(down + part, rows * row, from)) return false;
     id<MTLBuffer> b = m->allocate(padded_rows * row);
@@ -1870,17 +1879,55 @@ bool find_streams(ulm_engine* m, const std::string& p, bool shares, Streams& s) 
          m->find(p + "input_mix_weight_up", c.squeezed, width, s.up, kNever);
 }
 
+// Puts the rows of two matrices together, which have the same bits.
+bool join(ulm_engine* m, const std::string& name, const std::string& first,
+          const std::string& second) {
+  const bool symmetric = m->symmetric.count(first);
+  if (symmetric != (bool)m->symmetric.count(second)) return !fail("cannot join " + first);
+  for (const char* part : {".weight", ".scales", ".biases"}) {
+    if (symmetric && !strcmp(part, ".biases")) break;
+    Span spans[2];
+    uint64_t sizes[2];
+    for (int i = 0; i < 2; i++) {
+      const auto it = m->tensors.find((i ? second : first) + part);
+      if (it == m->tensors.end()) return !fail("missing tensor " + (i ? second : first) + part);
+      sizes[i] = it->second.size, spans[i] = it->second.span;
+    }
+    id<MTLBuffer> b = m->allocate(sizes[0] + sizes[1]);
+    if (!b) return !fail("not enough memory for the model");
+    for (int i = 0; i < 2; i++)
+      memcpy((char*)b.contents + (i ? sizes[0] : 0),
+             (const char*)spans[i].buffer.contents + spans[i].offset, sizes[i]);
+    m->tensors[name + part] = Tensor{0, 0, sizes[0] + sizes[1], {b, 0}};
+  }
+  if (symmetric) m->symmetric.insert(name);
+  return true;
+}
+
 bool find_index(ulm_engine* m, const std::string& p, Layer& l) {
   const int out = (m->c.index_heads + 1) * kIndexDim;
+  if (m->tensors.count(p + "index_q_proj.weight") &&  // GGUF files have them apart
+      !join(m, p + "index_qk_proj", p + "index_q_proj", p + "index_k_proj"))
+    return false;
   return m->find(p + "index_qk_proj", m->c.dim, out, l.index, kAlone) &&
          m->find(p + "q_layernorm.weight", kIndexDim * 2, l.index_q_norm) &&
          m->find(p + "k_layernorm.weight", kIndexDim * 2, l.index_k_norm);
 }
 
-// Bytes of a table's row: weights, scales and biases.
-std::array<uint64_t, 3> row_parts(const ulm_config& c) {
+// Bytes of a table's row: weights, scales and biases. The types in GGUF files may need 8 bits.
+std::array<uint64_t, 3> row_parts(ulm_engine* m) {
+  const ulm_config& c = m->c;
   const uint64_t numbers = c.lookup.width / c.group * 2;
-  return {(uint64_t)c.lookup.width * c.bits / 8, numbers, numbers};
+  return {(uint64_t)c.lookup.width * (m->ggml_tables.empty() ? c.bits : 8) / 8, numbers, numbers};
+}
+
+// Opens a file for reading a row now and then.
+bool open_table(File& file) {
+  if (file.fd >= 0) return true;
+  file.fd = open(file.path.c_str(), O_RDONLY);
+  if (file.fd < 0) return !fail("cannot read " + file.path);
+  fcntl(file.fd, F_RDAHEAD, 0);  // the rows are all over the file
+  return true;
 }
 
 int table_count(const ulm_lookup& l) { return l.size ? (l.size - 1) * l.each : 0; }
@@ -1897,10 +1944,23 @@ bool find_lookup(ulm_engine* m) {
       !m->find(p + "norm_conv.weight", width * 2, l.made_norm) ||
       !m->find(p + "conv1d.weight", width * kLookTaps * 2, l.conv))
     return false;
-  const auto parts = row_parts(c);
+  const auto parts = row_parts(m);
   for (int i = 0; i < table_count(c.lookup); i++) {
     const std::string name = p + "ple_embedding.ngram_embedding." + std::to_string(i);
     ulm_engine::Table table;
+    if (!m->ggml_tables.empty()) {
+      const auto it = m->ggml_tables.find(name);
+      if (it == m->ggml_tables.end() || it->second.in != c.lookup.width ||
+          it->second.rows != (uint64_t)c.lookup.rows[i])
+        return !fail("missing table, or wrong size of " + name);
+      File& file = m->files[it->second.file];
+      if (!open_table(file)) return false;
+      table.fd[0] = file.fd;
+      table.parts[0] = it->second.offset;
+      table.ggml = it->second.type;
+      m->tables.push_back(table);
+      continue;
+    }
     const char* suffixes[] = {".weight", ".scales", ".biases"};
     for (int k = 0; k < 3; k++) {
       const auto it = m->tensors.find(name + suffixes[k]);
@@ -1908,17 +1968,14 @@ bool find_lookup(ulm_engine* m) {
       if (it == m->tensors.end() || it->second.size != c.lookup.rows[i] * parts[k])
         return m->find(name + suffixes[k], c.lookup.rows[i] * parts[k], none);
       File& file = m->files[it->second.file];
-      if (file.fd < 0) {
-        file.fd = open(file.path.c_str(), O_RDONLY);
-        if (file.fd < 0) return !fail("cannot read " + file.path);
-        fcntl(file.fd, F_RDAHEAD, 0);  // the rows are all over the file
-      }
+      if (!open_table(file)) return false;
       table.fd[k] = file.fd;
       table.parts[k] = it->second.offset;
     }
     m->tables.push_back(table);
   }
-  m->look_up = m->pipeline("look_up");
+  m->look_up = m->pipeline("look_up", 0, 0, false, 1, 1, 1, false,
+                           parts[0] == (uint64_t)c.lookup.width * c.bits / 8 ? 0 : kOtherBits);
   m->gate_lookups = m->pipeline("gate_lookups");
   m->convolve_lookups = m->pipeline("convolve_lookups");
   m->keep_lookups = m->pipeline("keep_lookups");
@@ -1935,13 +1992,27 @@ bool find_lookup(ulm_engine* m) {
 
 // Reads the rows that the tokens of a step find in the tables.
 bool read_rows(ulm_engine* m, const std::vector<std::array<uint64_t, ULM_TABLES>>& rows, char* to) {
-  const auto parts = row_parts(m->c);
+  const auto parts = row_parts(m);
   const size_t row = parts[0] + parts[1] + parts[2], count = m->tables.size();
   std::atomic<bool> ok{true}, *done = &ok;  // a block cannot hold it itself
   dispatch_apply(rows.size() * count, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
                  ^(size_t i) {
                    const ulm_engine::Table& table = m->tables[i % count];
                    char* at = to + i * row;
+                   if (table.ggml >= 0) {
+                     const int width = m->c.lookup.width;
+                     const uint64_t size = ggml::row_bytes(table.ggml, width);
+                     uint8_t data[kLongestRow];
+                     const uint64_t from = table.parts[0] + rows[i / count][i % count] * size;
+                     if (pread(table.fd[0], data, size, from) != (ssize_t)size) {
+                       *done = false;
+                       return;
+                     }
+                     ggml::write_groups(table.ggml, data, nullptr, width / ggml::kGroup, 8,
+                                        (uint8_t*)at, (uint16_t*)(at + parts[0]),
+                                        (uint16_t*)(at + parts[0] + parts[1]));
+                     return;
+                   }
                    for (int k = 0; k < 3; k++) {
                      const uint64_t from = table.parts[k] + rows[i / count][i % count] * parts[k];
                      if (pread(table.fd[k], at, parts[k], from) != (ssize_t)parts[k]) *done = false;
@@ -2373,7 +2444,7 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
       s.states = m->allocate(n * sizeof(ulm_state));
       s.stretches = m->allocate(n * 8);
       if (found) {
-        const auto parts = row_parts(c);
+        const auto parts = row_parts(m);
         s.looked = m->allocate(n * table_count(c.lookup) * (parts[0] + parts[1] + parts[2]));
       }
       s.tables = m->allocate((uint64_t)c.max_tokens * c.max_blocks * 4);
@@ -2530,12 +2601,15 @@ int ulm_set_ggml(ulm_engine* m, const char* name, int file, uint64_t offset, int
     if (file < 0 || file >= (int)m->files.size()) return fail("no such file");
     if (m->c.group != ggml::kGroup || !m->c.bfloat) return fail("GGUF needs groups of 32");
     const uint64_t row = ggml::row_bytes(type, in), groups = (uint64_t)rows * (in / ggml::kGroup);
-    if (!row || (bits != 8 && (bits != 4 || !ggml::has_four_bits(type))) ||
-        (symmetric && !ggml::is_symmetric(type)))
+    const bool tiny = type == ggml::MXFP4;
+    if (!row || (bits != 8 && (bits != 4 || !(tiny || ggml::has_four_bits(type)))) ||
+        (symmetric && !ggml::is_symmetric(type)) ||
+        (tiny && (bits != 4 || from_columns || !symmetric)))
       return fail(std::string("cannot read the type of ") + name);
     // The weights, then the scales, then the biases, if there are any.
     const uint64_t weights = (uint64_t)rows * in * bits / 8;
-    id<MTLBuffer> b = m->allocate(weights + groups * (symmetric ? 2 : 4));
+    const uint64_t scales = groups * (tiny ? 1 : 2);
+    id<MTLBuffer> b = m->allocate(weights + scales * (symmetric ? 1 : 2));
     if (!b) return fail("not enough memory for the model");
     const File& f = m->files[file];
     char* to = (char*)b.contents;
@@ -2545,11 +2619,27 @@ int ulm_set_ggml(ulm_engine* m, const char* name, int file, uint64_t offset, int
       return fail(std::string("cannot read ") + name + " from " + f.path);
     const std::string n = name;
     m->tensors[n + ".weight"] = Tensor{0, 0, weights, {b, 0}};
-    m->tensors[n + ".scales"] = Tensor{0, 0, groups * 2, {b, weights}};
+    m->tensors[n + ".scales"] = Tensor{0, 0, scales, {b, weights}};
+    if (tiny) return 0;
     if (symmetric) m->symmetric.insert(n);
     else m->tensors[n + ".biases"] = Tensor{0, 0, groups * 2, {b, weights + groups * 2}};
     return 0;
   }
+}
+
+int ulm_set_ggml_table(ulm_engine* m, const char* name, int file, uint64_t offset, int type,
+                       int in, uint64_t first, uint64_t rows) {
+  if (file < 0 || file >= (int)m->files.size()) return fail("no such file");
+  const File& f = m->files[file];
+  const uint64_t row = ggml::row_bytes(type, in);
+  if (!row || row > kLongestRow || type == ggml::MXFP4 || m->c.group != ggml::kGroup ||
+      (m->c.bits != 8 && m->c.other_bits != 8))
+    return fail(std::string("cannot read the type of ") + name);
+  const uint64_t start = f.data_start + offset;
+  if (start > f.size || first + rows > (f.size - start) / row)
+    return fail(std::string("bad offset for ") + name);
+  m->ggml_tables[name] = {file, type, in, start + first * row, rows};
+  return 0;
 }
 
 int ulm_finalize(ulm_engine* m) {
@@ -2747,7 +2837,8 @@ int ulm_finalize(ulm_engine* m) {
         return fail("this GPU runs too few threads per threadgroup");
     }
     if (c.layer_input) {
-      m->make_inputs = m->pipeline("make_layer_inputs");
+      m->make_inputs = m->pipeline("make_layer_inputs", 0, 0, false, 1, 1, 1, false,
+                                   m->input_table.variant);
       m->gate_input = m->pipeline("gate_layer_input");
       m->gather_inputs = m->pipeline("gather", inputs);
       if (!m->make_inputs || !m->gate_input || !m->gather_inputs) return -1;
