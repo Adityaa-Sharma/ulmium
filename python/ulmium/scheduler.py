@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from .blocks import BlockPool
-from .engine import FEW, EngineError
+from .engine import FEW, POOL, EngineError
 from .guess import noise
 from .guide import Guide, GuideError
 
@@ -50,6 +50,15 @@ class Insert:
     @property
     def end(self) -> int:
         return self.start + len(self.vectors)
+
+
+def places_at(request, pos):
+    """Places of the tokens at these positions, which may be after the prompt."""
+    if request.places is None:
+        return pos[:, None].repeat(3, 1)
+    known = request.places[np.minimum(pos, len(request.places) - 1)]
+    after = pos >= len(request.places)
+    return np.where(after[:, None], pos[:, None] + request.shift, known)
 
 
 def places_of(request):
@@ -527,7 +536,6 @@ class Scheduler:
         hidden_rows, embeds = [], []
         given_rows, vectors = [], []  # those of images
         ends = np.empty(total, np.int32)  # the last position that each token sees
-        places = None
         states = [self._use_state(r, n) for r, n in batch]
         at = 0
         for i, (r, n) in enumerate(batch):
@@ -538,15 +546,6 @@ class Scheduler:
             pos[at:end] = ends[at:end] = np.arange(r.pos, r.pos + n)
             seq[at:end] = i
             tables[i, : len(r.blocks)] = r.blocks
-            if r.places is not None:
-                if places is None:
-                    places = np.empty((total, 3), np.int32)
-                    places[:at] = pos[:at, None]
-                places[at:end] = pos[at:end, None] + r.shift
-                known = r.places[r.pos : r.pos + n]
-                places[at : at + len(known)] = known
-            elif places is not None:
-                places[at:end] = pos[at:end, None]
             for part in r.inserts:
                 first, last = max(r.pos, part.start), min(r.pos + n, part.end)
                 if first < last:
@@ -570,12 +569,11 @@ class Scheduler:
             at = end
         more = {}
         if given_rows:
-            # The smallest Gemma 4 models look up more than the vector that is replaced, and get
-            # that of the padding token.
-            tokens[given_rows] = 0
             more["given"] = given_rows, np.concatenate(vectors), ends
-        if places is not None:
-            more["places"] = places
+        if any(r.places is not None for r, _ in batch):
+            for name, tokens_at in (("places", pos), ("group_places", pos // POOL * POOL)):
+                parts = [places_at(r, tokens_at[seq == i]) for i, (r, _) in enumerate(batch)]
+                more[name] = np.concatenate(parts)
         slot = self.model.submit(
             tokens, pos, seq, tables, rows, temperatures, seeds, hidden_rows, states, **more
         )

@@ -26,6 +26,7 @@ from ulmium.vision import (
     ImageError,
     Patches,
     Picture,
+    Pixtral,
     Senses,
     Siglip,
     Sound,
@@ -37,7 +38,9 @@ from ulmium.vision import (
     near,
     open_image,
     take_media,
+    tower_of,
     unsupported,
+    within,
 )
 from ulmium.wav import SoundError
 
@@ -622,7 +625,9 @@ def test_siglip(tmp_path, heads, head, mlp, kind, tensor):
 class SmallGrid:
     """The files of a small random tower of Qwen3.5, and what it should make of an image."""
 
-    def __init__(self, folder, heads, head, mlp, kind="BF16", layers=5, text=96, side=6):
+    def __init__(
+        self, folder, heads, head, mlp, kind="BF16", layers=5, text=96, side=6, qwen4=False
+    ):
         rng = np.random.default_rng(heads)
         dim = heads * head
         self.heads, self.head, self.layers, self.dim, self.side = heads, head, layers, dim, side
@@ -667,7 +672,12 @@ class SmallGrid:
             else:
                 stored = a.astype(np.float16)
                 self.w[name] = stored.astype(np.float64)
-            tensors["vision_tower." + name] = kind, stored
+            if qwen4 and len(shape) == 5:  # a matrix with the colors first
+                stored = np.moveaxis(stored, -1, 1).reshape(dim, -1)
+            tensors["model." * qwen4 + "vision_tower." + name] = kind, stored
+        if qwen4:
+            self.config["model_type"] = "qwen4_moe"
+            self.config["vision_config"]["model_type"] = "qwen4_moe_vision"
         Small.write(self, folder, tensors)
 
     def encode(self, image):
@@ -730,14 +740,20 @@ class SmallGrid:
 @mac
 @pytest.mark.parametrize("tensor", [True, False])
 @pytest.mark.parametrize(
-    "heads, head, mlp, kind", [(8, 72, 1100, "BF16"), (2, 64, 256, "BF16"), (4, 32, 200, "F16")]
+    "heads, head, mlp, kind, qwen4",
+    [
+        (8, 72, 1100, "BF16", False),
+        (2, 64, 256, "BF16", False),
+        (4, 32, 200, "F16", False),
+        (4, 64, 300, "BF16", True),
+    ],
 )
-def test_grid(tmp_path, heads, head, mlp, kind, tensor):
+def test_grid(tmp_path, heads, head, mlp, kind, qwen4, tensor):
     try:
         Gpu()
     except GpuError as e:
         pytest.skip(str(e))
-    small = SmallGrid(tmp_path, heads, head, mlp, kind)
+    small = SmallGrid(tmp_path, heads, head, mlp, kind, qwen4=qwen4)
     tower = Grid(tmp_path, tensor, 80)
     if tensor and not tower.tensor:
         pytest.skip("needs a GPU with neural accelerators")
@@ -747,6 +763,200 @@ def test_grid(tmp_path, heads, head, mlp, kind, tensor):
         got = tower.encode(picture)
         assert picture.grid == (height // 32, width // 32) and got.shape == (picture.tokens, 96)
         assert difference(got, small.encode(image)) < 0.02
+
+
+class SmallPixtral:
+    """The files of a small random tower of Mistral Small, and what it should make of an image."""
+
+    def __init__(self, folder, heads, head, mlp, kind="BF16", layers=5, text=128, bits=False):
+        rng = np.random.default_rng(heads)
+        dim = heads * head
+        self.heads, self.head, self.layers, self.dim = heads, head, layers, dim
+        self.config = {
+            "model_type": "mistral3", "image_token_index": ONE, "spatial_merge_size": 2,
+            "text_config": {"hidden_size": text, "rms_norm_eps": 1e-5},
+            "vision_config": {
+                "model_type": "pixtral", "hidden_size": dim, "num_attention_heads": heads,
+                "head_dim": head, "intermediate_size": mlp, "num_hidden_layers": layers,
+                "patch_size": 14, "image_size": 1540, "rope_theta": 10000.0, "hidden_act": "gelu",
+            },
+        }  # fmt: skip
+        vision, project = "vision_tower.vision_model.", "multi_modal_projector."
+        shapes = {
+            vision + "patch_conv.weight": (dim, 14, 14, 3),
+            vision + "ln_pre.weight": (dim,),
+            project + "norm.weight": (dim,),
+            project + "patch_merger.merging_layer.weight": (dim, 4 * dim),
+            project + "linear_1.weight": (text, dim),
+            project + "linear_2.weight": (text, text),
+        }
+        for i in range(layers):
+            p = f"{vision}transformer.layers.{i}."
+            shapes |= {f"{p}attention.{x}_proj.weight": (dim, dim) for x in "qkvo"}
+            shapes |= {
+                p + "feed_forward.gate_proj.weight": (mlp, dim),
+                p + "feed_forward.up_proj.weight": (mlp, dim),
+                p + "feed_forward.down_proj.weight": (dim, mlp),
+                p + "attention_norm.weight": (dim,),
+                p + "ffn_norm.weight": (dim,),
+            }
+        self.w, tensors = {}, {}
+        for name, shape in shapes.items():
+            plain = name.removesuffix(".weight")
+            if len(shape) == 2 and (project in name or bits):
+                self.w[plain] = quantized(rng, tensors, plain, *shape)
+                continue
+            size = 0.3 if len(shape) == 1 else np.prod(shape[1:]) ** -0.5
+            a = rng.standard_normal(shape) * size + (len(shape) == 1)
+            if kind == "BF16":
+                stored = to_bfloat(a)
+                self.w[plain] = (stored.astype(np.uint32) << 16).view(np.float32).astype(float)
+            else:
+                stored = a.astype(np.float16)
+                self.w[plain] = stored.astype(float)
+            tensors[name] = kind, stored
+        self.tensors = tensors
+        Small.write(self, folder, tensors)
+
+    def encode(self, image):
+        w, vision = self.w, "vision_tower.vision_model."
+        columns, rows = image.width // 14, image.height // 14
+        n, half = rows * columns, self.head // 2
+
+        def norm(x, name):
+            return x / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-5) * w[name]
+
+        mean = [0.48145466, 0.4578275, 0.40821073]
+        deviation = [0.26862954, 0.26130258, 0.27577711]
+        pixels = (np.asarray(image) / 255 - mean) / deviation
+        h, angles = [], []
+        freq = 1e4 ** (-np.arange(half) / half)
+        for r in range(rows):
+            for c in range(columns):
+                patch = pixels[r * 14 : r * 14 + 14, c * 14 : c * 14 + 14]
+                h.append(np.einsum("dyxc,yxc->d", w[vision + "patch_conv"], patch))
+                angles.append(np.concatenate([r * freq[0::2], c * freq[1::2]]))
+        h, angles = norm(np.array(h), vision + "ln_pre"), np.array(angles)[:, None]
+
+        def rotate(x):
+            a, b = np.split(x, 2, -1)
+            cos, sin = np.cos(angles), np.sin(angles)
+            return np.concatenate([a * cos - b * sin, a * sin + b * cos], -1)
+
+        for i in range(self.layers):
+            p = f"{vision}transformer.layers.{i}."
+            x = norm(h, p + "attention_norm")
+            q, k, v = (
+                (x @ w[f"{p}attention.{a}_proj"].T).reshape(n, self.heads, self.head) for a in "qkv"
+            )
+            scores = np.einsum("ihd,jhd->hij", rotate(q), rotate(k)) / math.sqrt(self.head)
+            scores = np.exp(scores - scores.max(-1, keepdims=True))
+            scores /= scores.sum(-1, keepdims=True)
+            made = np.einsum("hij,jhd->ihd", scores, v).reshape(n, -1)
+            h = h + made @ w[p + "attention.o_proj"].T
+            x = norm(h, p + "ffn_norm")
+            gate = x @ w[p + "feed_forward.gate_proj"].T
+            made = gate / (1 + np.exp(-gate)) * (x @ w[p + "feed_forward.up_proj"].T)
+            h = h + made @ w[p + "feed_forward.down_proj"].T
+        h = norm(h, "multi_modal_projector.norm").reshape(rows, columns, -1)
+        four = [h[i::2, j::2] for i in range(2) for j in range(2)]
+        h = np.stack(four, -1).reshape(n // 4, -1)  # each number of all four patches together
+        h = h @ w["multi_modal_projector.patch_merger.merging_layer"].T
+        h = h @ w["multi_modal_projector.linear_1"].T
+        h = h * 0.5 * (1 + np.vectorize(math.erf)(h / math.sqrt(2)))
+        return h @ w["multi_modal_projector.linear_2"].T
+
+
+@mac
+@pytest.mark.parametrize("tensor", [True, False])
+@pytest.mark.parametrize(
+    "heads, head, mlp, kind, bits",
+    [
+        (4, 64, 1100, "BF16", False),
+        (2, 64, 256, "F16", False),
+        (4, 32, 192, "BF16", False),
+        (4, 64, 320, "BF16", True),
+    ],
+)
+def test_pixtral(tmp_path, heads, head, mlp, kind, bits, tensor):
+    try:
+        Gpu()
+    except GpuError as e:
+        pytest.skip(str(e))
+    small = SmallPixtral(tmp_path, heads, head, mlp, kind, bits=bits)
+    tower = Pixtral(tmp_path, tensor, 80)
+    if tensor and not tower.tensor:
+        pytest.skip("needs a GPU with neural accelerators")
+    for width, height in [(280, 224), (56, 448), (560, 28), (280, 224)]:
+        image = picture_of(width, height)
+        picture = Picture(image, 14, 2, 80, edge=1540)
+        assert picture.grid == (height // 28, width // 28)
+        got = tower.encode(picture)
+        assert got.shape == (picture.tokens, 128)
+        assert difference(got, small.encode(image)) < 0.02
+
+
+def test_mistral_without_a_description_of_its_tower(tmp_path):
+    """Some files have a tower and do not say so, and others say so and have none."""
+    small = SmallPixtral(tmp_path, 16, 64, 4096, layers=1)
+    del small.config["vision_config"]
+    Small.write(small, tmp_path, small.tensors)
+    config = vision.read_config(tmp_path)
+    assert config["vision_config"] == vision.PIXTRAL and tower_of(config) is Pixtral
+    small.config["vision_config"] = vision.PIXTRAL
+    Small.write(small, tmp_path, {"x": small.tensors["multi_modal_projector.norm.weight"]})
+    assert "vision_config" not in vision.read_config(tmp_path)
+    assert vision.tower_bytes(tmp_path) == 0
+
+
+def test_chat_template_in_a_file_of_its_own(senses, tmp_path):
+    """The first files of Mistral Small 3.1 have it only there."""
+    messages = [{"role": "user", "content": [{"type": "text", "text": "w1 w2"}]}]
+    want = senses.text.encode_chat(messages)
+    template = (tmp_path / "chat_template.jinja").read_text()
+    (tmp_path / "chat_template.jinja").unlink()
+    (tmp_path / "chat_template.json").write_text(json.dumps({"chat_template": template}))
+    assert Text(tmp_path).encode_chat(messages) == want
+
+
+def test_sizes_for_mistral():
+    """Those that transformers gives, if they do not have more tokens than allowed."""
+    assert within(100, 50, 28, 1540, 1024) == (112, 56)
+    assert within(1540, 1540, 28, 1540, 4096) == (1540, 1540)
+    assert within(3000, 1000, 28, 1540, 4096) == (1540, 532)
+    assert within(1, 5000, 28, 1540, 4096) == (28, 1540)
+    rng = np.random.default_rng(0)
+    for width, height in [(20000, 100), *rng.integers(1, 5000, (500, 2)).tolist()]:
+        for most in (1, 64, 1024):
+            w, h = within(width, height, 28, 1540, most)
+            assert w % 28 == h % 28 == 0 and 0 < w * h // 784 <= most and max(w, h) <= 1540
+
+
+def test_images_of_mistral(senses, tmp_path, monkeypatch):
+    """A token ends every row, and each row of vectors has a place of its own."""
+    SmallPixtral(tmp_path, 2, 64, 256)
+    tokenizer = senses.text.tokenizer
+    after, end = (tokenizer.token_to_id(x) for x in ("[IMG_BREAK]", "[IMG_END]"))
+
+    class FakePixtral(Pixtral):
+        def __init__(self, path, tensor, most):
+            assert most == 80
+
+        def encode(self, picture):
+            return np.arange(picture.tokens)[:, None].repeat(DIM, 1)
+
+    monkeypatch.setattr(vision, "Pixtral", FakePixtral)
+    model = SimpleNamespace(**vars(senses.model) | {"max_context": 99, "image_tokens": 80})
+    mistral, seen = Senses(tmp_path, model), []
+    text = SimpleNamespace(
+        tokenizer=tokenizer,
+        encode_media=lambda messages, parts: (seen.extend(parts), ([0] * 9, [2]))[1],
+    )
+    _, rows = mistral.read(text, [], [("image", png(gray(4, 84, 50)))])
+    assert seen == [("<|image|>", "", [*[ONE] * 3, after, *[ONE] * 3, end])]
+    assert [r.start for r in rows] == [2, 6] and rows[0].digest != rows[1].digest
+    assert [r.vectors[:, 0].tolist() for r in rows] == [[0, 1, 2], [3, 4, 5]]
+    assert not any(r.whole for r in rows) and all(r.grid is None for r in rows)
 
 
 def test_sizes_for_qwen():
@@ -914,7 +1124,16 @@ def senses(tmp_path, monkeypatch):
     tokenizer.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
     tokenizer.decoder = decoders.Fuse()
     tokenizer.add_special_tokens(
-        ["<|image>", "<|image|>", "<image|>", "<|audio>", "<|audio|>", "<audio|>"]
+        [
+            "<|image>",
+            "<|image|>",
+            "<image|>",
+            "<|audio>",
+            "<|audio|>",
+            "<audio|>",
+            "[IMG_BREAK]",
+            "[IMG_END]",
+        ]
     )
     tokenizer.save(str(tmp_path / "tokenizer.json"))
     (tmp_path / "chat_template.jinja").write_text(TEMPLATE.replace("\n", ""))

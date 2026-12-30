@@ -200,8 +200,8 @@ def main():
             "--image-tokens",
             type=int,
             default=1024,
-            help="most tokens of an image with Qwen3.5 and later, from 64 to 16384. Each stands for "
-            "32 by 32 pixels, and larger images are scaled down. More show finer details, but "
+            help="most tokens of an image with Qwen3.5 and later and Mistral Small, from 64 to 16384. Each "
+            "stands for 32 by 32 pixels, or 28 by 28 with Mistral, and larger images are scaled down. More show finer details, but "
             "twice as many take four times as long to look at. 0 turns images and sound off for all "
             "models, which leaves more memory for text (default: 1024)",
         )

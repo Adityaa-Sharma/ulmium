@@ -58,6 +58,8 @@ class Text:
             cfg = self._read(path / "tokenizer_config.json")
             if (path / "chat_template.jinja").exists():
                 cfg["chat_template"] = (path / "chat_template.jinja").read_text()
+            elif not cfg.get("chat_template"):  # some older files only have it here
+                cfg |= self._read(path / "chat_template.json")
             generation = self._read(path / "generation_config.json")
             eos = generation.get("eos_token_id")
             eos = eos or self._read(path / "config.json").get("eos_token_id")
