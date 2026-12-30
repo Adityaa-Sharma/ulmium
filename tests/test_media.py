@@ -338,11 +338,12 @@ def test_kind_of_gguf():
 def test_kind_of_downloaded(tmp_path, monkeypatch):
     """Only some files of a repository are there, and there is no network."""
     import huggingface_hub
+    from huggingface_hub import constants
 
     from ulmium.cli import kind_of
     from ulmium.videos import FILES
 
-    monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_CACHE", str(tmp_path))
+    monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
     monkeypatch.setattr(huggingface_hub, "list_repo_files", lambda model: ["config.json"])
     folder = tmp_path / "models--some--video"
     (folder / "snapshots" / "abc").mkdir(parents=True)
