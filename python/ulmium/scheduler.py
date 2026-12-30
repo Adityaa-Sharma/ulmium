@@ -470,6 +470,8 @@ class Scheduler:
         before = request.published
         # If another request went on differently from there, more may do so.
         places = [known] if self.pool.continues(prefix) else []
+        if request.inserts:  # and there may be more questions about an image
+            places = sorted([*places, request.inserts[-1].end // self.block_tokens])
         for blocks in [*places, (len(request.tokens) - 1) // self.block_tokens]:
             if blocks >= before + STATE_GAP:
                 request.keep_at.append(blocks * self.block_tokens)

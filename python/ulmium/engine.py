@@ -511,6 +511,7 @@ class Model:
         int8: bool = True,
         reserved: int = 0,
         guesser: str | Path | None = None,
+        image_tokens: int = 1024,
     ):
         """tensor=False keeps to the kernels for GPUs without neural accelerators.
 
@@ -518,6 +519,8 @@ class Model:
         accelerators can do. Prompts are read faster, with slightly different results.
         reserved is memory in bytes that another model takes. guesser is a small model that was
         trained to guess what this one says, see guess.py.
+        image_tokens is how many an image can have with Qwen3.5 and later. Larger ones are scaled
+        down. Other models have a limit of their own.
         """
         self._handle = None
         path = Path(path)
@@ -723,10 +726,13 @@ class Model:
                 and k.endswith(("_proj.scales", ".in_proj_qkv.scales", ".in_proj_z.scales"))
                 and ".switch_" not in k
             )
-        from .vision import tower_bytes  # which needs this module
+        from .vision import LEAST_TOKENS, MOST_TOKENS, tower_bytes  # which need this module
 
         # What images and sound take, or 0 if this model can use neither.
-        self.tower_bytes = tower_bytes(path)
+        if not LEAST_TOKENS <= image_tokens <= MOST_TOKENS:
+            raise EngineError(f"an image can have {LEAST_TOKENS} to {MOST_TOKENS} tokens")
+        self.image_tokens = image_tokens
+        self.tower_bytes = tower_bytes(path, image_tokens)
         self._plan(weights, tables, block_bytes, max_seqs, kv_gb, layer_kinds.count(-1), reserved)
         source = (HERE / "kernels.metal").read_bytes()
         freq = np.concatenate(

@@ -456,6 +456,17 @@ def test_images_are_reused():
     assert_no_leak(scheduler)
 
 
+def test_states_after_images_are_kept():
+    """So the second question about an image does not need to read it again."""
+    scheduler = Scheduler(FakeModel(states=8, max_tokens=16))
+    image = tuple(range(40, 72))
+    for question, cached in ((range(1, 20), 0), (range(20, 30), 32)):
+        request, real = with_images([1, image, *question], 3)
+        run(scheduler, [request])
+        assert request.output == expected(real, 3) and request.cached_tokens == cached
+    assert_no_leak(scheduler)
+
+
 def test_images_do_not_wait_for_ever():
     """Next to requests that generate, a step has less room for prompts than an image needs."""
     scheduler = Scheduler(FakeModel(blocks=256, max_tokens=16, max_outputs=4))

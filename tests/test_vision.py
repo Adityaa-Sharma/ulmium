@@ -21,6 +21,7 @@ from ulmium.scheduler import Scheduler
 from ulmium.server import create_app
 from ulmium.text import Text
 from ulmium.vision import (
+    Grid,
     ImageError,
     Patches,
     Picture,
@@ -30,6 +31,8 @@ from ulmium.vision import (
     Tower,
     deaf,
     fit,
+    gelu,
+    near,
     open_image,
     take_media,
     unsupported,
@@ -384,6 +387,155 @@ def test_siglip(tmp_path, heads, head, mlp, kind, tensor):
         assert got.shape == (64, 96) and difference(got, small.encode(image)) < 0.02
 
 
+class SmallGrid:
+    """The files of a small random tower of Qwen3.5, and what it should make of an image."""
+
+    def __init__(self, folder, heads, head, mlp, kind="BF16", layers=5, text=96, side=6):
+        rng = np.random.default_rng(heads)
+        dim = heads * head
+        self.heads, self.head, self.layers, self.dim, self.side = heads, head, layers, dim, side
+        self.config = {
+            "model_type": "qwen3_5", "image_token_id": ONE,
+            "text_config": {
+                "rope_parameters": {"mrope_interleaved": True, "mrope_section": [11, 11, 10]}
+            },
+            "vision_config": {
+                "model_type": "qwen3_5", "hidden_size": dim, "num_heads": heads, "depth": layers,
+                "intermediate_size": mlp, "num_position_embeddings": side**2, "patch_size": 16,
+                "spatial_merge_size": 2, "temporal_patch_size": 2, "out_hidden_size": text,
+                "deepstack_visual_indexes": [],
+            },
+        }  # fmt: skip
+        shapes = {
+            "patch_embed.proj.weight": (dim, 2, 16, 16, 3),
+            "pos_embed.weight": (side**2, dim),
+            "merger.norm.weight": (dim,),
+            "merger.linear_fc1.weight": (4 * dim, 4 * dim),
+            "merger.linear_fc2.weight": (text, 4 * dim),
+        }
+        for i in range(layers):
+            shapes |= {
+                f"blocks.{i}.norm1.weight": (dim,),
+                f"blocks.{i}.norm2.weight": (dim,),
+                f"blocks.{i}.attn.qkv.weight": (3 * dim, dim),
+                f"blocks.{i}.attn.proj.weight": (dim, dim),
+                f"blocks.{i}.mlp.linear_fc1.weight": (mlp, dim),
+                f"blocks.{i}.mlp.linear_fc2.weight": (dim, mlp),
+            }
+        for name, shape in list(shapes.items()):
+            if name != "pos_embed.weight":
+                shapes[name.replace("weight", "bias")] = shape[:1]
+        self.w, tensors = {}, {}
+        for name, shape in shapes.items():
+            size = 0.5 if len(shape) == 1 else np.prod(shape[1:]) ** -0.5
+            a = rng.standard_normal(shape) * size + ("norm" in name and name.endswith("weight"))
+            if kind == "BF16":
+                stored = to_bfloat(a)
+                self.w[name] = (stored.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+            else:
+                stored = a.astype(np.float16)
+                self.w[name] = stored.astype(np.float64)
+            tensors["vision_tower." + name] = kind, stored
+        Small.write(self, folder, tensors)
+
+    def encode(self, image):
+        w = self.w
+        columns, rows = image.width // 16, image.height // 16
+
+        def norm(x, name):
+            x = x - x.mean(-1, keepdims=True)
+            x = x / np.sqrt((x * x).mean(-1, keepdims=True) + 1e-6)
+            return x * w[name + ".weight"] + w[name + ".bias"]
+
+        def product(x, name):
+            return x @ w[name + ".weight"].T + w[name + ".bias"]
+
+        # One patch after another, in the order of the tokens that they become.
+        order = [
+            (r + i, c + j)
+            for r in range(0, rows, 2) for c in range(0, columns, 2)
+            for i in range(2) for j in range(2)
+        ]  # fmt: skip
+        pixels = np.asarray(image) / 127.5 - 1
+        table = w["pos_embed.weight"].reshape(self.side, self.side, -1)
+        h, angles = [], []
+        half = self.head // 2
+        freq = 1e4 ** (-np.arange(half // 2) / (half // 2))
+        for r, c in order:
+            patch = pixels[r * 16 : r * 16 + 16, c * 16 : c * 16 + 16]
+            x = np.einsum("dtyxc,yxc->d", w["patch_embed.proj.weight"], patch)
+            y_at, x_at = r * (self.side - 1) / (rows - 1), c * (self.side - 1) / (columns - 1)
+            for y in range(self.side):
+                for z in range(self.side):
+                    share = max(0, 1 - abs(y - y_at)) * max(0, 1 - abs(z - x_at))
+                    x = x + share * table[y, z]
+            h.append(x + w["patch_embed.proj.bias"])
+            angles.append(np.concatenate([r * freq, c * freq]))
+        h, angles = np.array(h), np.array(angles)[:, None]
+        n = len(h)
+
+        def rotate(x):
+            a, b = np.split(x, 2, -1)
+            cos, sin = np.cos(angles), np.sin(angles)
+            return np.concatenate([a * cos - b * sin, a * sin + b * cos], -1)
+
+        for i in range(self.layers):
+            p = f"blocks.{i}."
+            made = product(norm(h, p + "norm1"), p + "attn.qkv")
+            q, k, v = made.reshape(n, 3, self.heads, self.head).swapaxes(0, 1)
+            scores = np.einsum("ihd,jhd->hij", rotate(q), rotate(k)) / math.sqrt(self.head)
+            scores = np.exp(scores - scores.max(-1, keepdims=True))
+            scores /= scores.sum(-1, keepdims=True)
+            h = h + product(np.einsum("hij,jhd->ihd", scores, v).reshape(n, -1), p + "attn.proj")
+            g = product(norm(h, p + "norm2"), p + "mlp.linear_fc1")
+            g = 0.5 * g * (1 + np.tanh(math.sqrt(2 / math.pi) * (g + 0.044715 * g**3)))
+            h = h + product(g, p + "mlp.linear_fc2")
+        h = product(norm(h, "merger.norm").reshape(n // 4, -1), "merger.linear_fc1")
+        h = h * 0.5 * (1 + np.vectorize(math.erf)(h / math.sqrt(2)))
+        return product(h, "merger.linear_fc2")
+
+
+@mac
+@pytest.mark.parametrize("tensor", [True, False])
+@pytest.mark.parametrize(
+    "heads, head, mlp, kind", [(8, 72, 1100, "BF16"), (2, 64, 256, "BF16"), (4, 32, 200, "F16")]
+)
+def test_grid(tmp_path, heads, head, mlp, kind, tensor):
+    try:
+        Gpu()
+    except GpuError as e:
+        pytest.skip(str(e))
+    small = SmallGrid(tmp_path, heads, head, mlp, kind)
+    tower = Grid(tmp_path, tensor, 80)
+    if tensor and not tower.tensor:
+        pytest.skip("needs a GPU with neural accelerators")
+    for width, height in [(320, 256), (64, 512), (640, 64), (320, 256)]:
+        image = picture_of(width, height)
+        picture = Picture(image, 16, 2, 80, None, 4)
+        got = tower.encode(picture)
+        assert picture.grid == (height // 32, width // 32) and got.shape == (picture.tokens, 96)
+        assert difference(got, small.encode(image)) < 0.02
+
+
+def test_sizes_for_qwen():
+    """Those that transformers gives, and never more tokens than allowed."""
+    assert near(1200, 800, 32, 64, 16384) == (1216, 800)
+    assert near(1920, 1080, 32, 64, 1024) == (1344, 736)
+    assert near(100, 50, 32, 64, 1024) == (384, 192)
+    rng = np.random.default_rng(0)
+    for width, height in [(20000, 100), (100, 20000), *rng.integers(30, 5000, (500, 2)).tolist()]:
+        w, h = near(width, height, 32, 64, 1024)
+        assert w % 32 == h % 32 == 0 and 64 <= w * h // 1024 <= 1024
+    with pytest.raises(ImageError, match="200 times"):
+        near(2010, 10, 32, 64, 1024)
+
+
+def test_gelu():
+    x = np.linspace(-9, 9, 5001).astype(np.float32)
+    want = [v * 0.5 * math.erfc(-v / math.sqrt(2)) for v in x.tolist()]
+    np.testing.assert_allclose(gelu(x), want, atol=2e-6)
+
+
 def test_all_images_of_gemma3_get_the_same_size():
     for size in ((10, 500), (896, 896), (2000, 1000)):
         picture = Picture(picture_of(*size), 14, 4, 256, 896)
@@ -640,6 +792,31 @@ def test_newlines_around_images(senses, tmp_path, monkeypatch):
         [], [("<|image>", "\n\n", [7]), ("<|image>", "", [8])]
     )
     assert read == ["a\n\n\n", "\n\n\nb", ""] and tokens == [1, 7, 2, 8, 3] and starts == [1, 3]
+
+
+def test_images_of_qwen(senses, tmp_path, monkeypatch):
+    """The template writes the tokens around an image, and its tokens have rows and columns."""
+    small = SmallGrid(tmp_path, 2, 64, 256)
+    made = []
+
+    class FakeGrid(vision.Tower):
+        def __init__(self, path, tensor, most):
+            made.append(most)
+
+    monkeypatch.setattr(vision, "Grid", FakeGrid)
+    model = SimpleNamespace(**vars(senses.model), image_tokens=80)
+    qwen, seen = Senses(tmp_path, model), []
+    monkeypatch.setattr(FakeGrid, "encode", lambda self, p: np.zeros((p.tokens, 96)))
+    text = SimpleNamespace(
+        tokenizer=senses.text.tokenizer,
+        encode_media=lambda messages, parts: (seen.extend(parts), ([0] * 9, [2]))[1],
+    )
+    _, (image,) = qwen.read(text, [], [("image", png(gray(4, 640, 256)))])
+    assert small.config["image_token_id"] == ONE and made == [80]
+    # At least 64 tokens, so it is made larger than its 20 by 8.
+    assert image.grid[0] * image.grid[1] == len(image.vectors) and image.grid[1] > image.grid[0]
+    assert seen == [("<|image|>", "", [ONE] * len(image.vectors))]
+    assert image.start == 2 and not image.whole
 
 
 def test_typed_marks_are_no_images(senses):

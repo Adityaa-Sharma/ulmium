@@ -104,8 +104,8 @@ print(llm.generate(["The capital of France is"], max_tokens=16))
 
 ### Questions about images and sound
 
-Gemma 3 and Gemma 4 12B and 26B-A4B can see, and Gemma 4 12B can also hear. In the server, images
-are part of a message, as in the OpenAI API:
+Gemma 3, Gemma 4 12B and 26B-A4B, and Qwen3.5, 3.6 and 3.8 can see, and Gemma 4 12B can also hear.
+In the server, images are part of a message, as in the OpenAI API:
 
 ```sh
 echo '{"messages": [{"role": "user", "content": [
@@ -133,10 +133,13 @@ Sound works the same way, with `{"type": "input_audio", "input_audio": {"data": 
 - Sound must be a WAV file of up to 30 seconds. Its channels are mixed into one.
 - Google recommends to put images before the text, and sound after it. Its [model
   card](https://ai.google.dev/gemma/docs/core/model_card_4) also has a prompt for transcripts.
-- An image takes up to 280 tokens, and a second of sound takes 25. Another question about the same
-  image does not read it again.
-- What a model needs for images is loaded with the first one: 1.1 GB for Gemma 3, and 1.3 GB for
-  Gemma 4 26B-A4B. If there is no room for it, a smaller `--max-context` helps. Gemma 4 12B needs only
+- With Gemma, an image takes up to 280 tokens, and a second of sound takes 25. Another question
+  about the same image does not read it again.
+- With Qwen, an image has a token for every 32 by 32 pixels, and at most 1,024. Larger ones are
+  scaled down. `--image-tokens` allows up to 16,384, for finer details. But looking at an image
+  takes about 1 second with 1,024 tokens, 4 with 2,048 and 19 with 4,096 on an M6.
+- What a model needs for images is loaded with the first one: 1.1 GB for Gemma 3 and Qwen, and
+  1.3 GB for Gemma 4 26B-A4B. If there is no room for it, a smaller `--max-context` helps. Gemma 4 12B needs only
   0.2 GB.
 - Requests with images or sound do not use `--draft`.
 
@@ -323,8 +326,9 @@ Read the licenses of the models before you use them: that of LTX-2.3 has conditi
 Ulmium is young and changes quickly. These are missing:
 
 - GGUF files. For those, use llama.cpp.
-- Prompts with images for models other than Gemma 3 and Gemma 4 12B and 26B-A4B, and prompts with
-  sound for models other than Gemma 4 12B
+- Prompts with images for models other than Gemma 3, Gemma 4 12B and 26B-A4B, and Qwen3.5, 3.6 and
+  3.8, and prompts with sound for models other than Gemma 4 12B
+- Prompts with videos
 - Changing images, starting videos from an image, and LoRAs
 - Images and videos through the server
 - Reranking models, and embedding models that average their tokens

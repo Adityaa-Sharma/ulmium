@@ -28,8 +28,11 @@ MOST_BYTES = 32 << 20  # of its file
 KEPT = 32  # images and sounds whose vectors are remembered
 WB = "weight", "bias"
 QWEN = "qwen3_5", "qwen3_5_moe"
-LEAST_TOKENS, MOST_TOKENS = 64, 4096  # of an image with Qwen
-TOGETHER = 4  # layers per command buffer, so that text can go on between them
+# Tokens of an image with Qwen: the least, how many a user can allow, and how many are usual.
+LEAST_TOKENS, MOST_TOKENS, USUAL_TOKENS = 64, 16384, 1024
+# Layers per command buffer, so that text can go on between them, and with how many patches each
+# gets its own.
+TOGETHER, LARGE = 4, 4096
 
 
 class ImageError(ValueError):
@@ -188,9 +191,10 @@ class Tower:
         self.room = -(-self.most * self.pool**2 // 64) * 64
 
     @classmethod
-    def bytes_needed(cls, path):
+    def bytes_needed(cls, path, **options):
         """About how much memory the tower of a model takes."""
         t = cls.__new__(cls)
+        vars(t).update(options)
         t.read_config(path)
         products = 2 if t.biases else 3
         weights = t.layers * 2 * t.dim * (4 * t.dim + products * t.wide)
@@ -453,7 +457,7 @@ class Siglip(Tower):
             self._prepare(p, n, self.q, layer["o_bias"], layer, "2")
             self._mlp(p, n, layer)
             made, bias = self.q, layer["down_bias"]
-            if i % TOGETHER == TOGETHER - 1:
+            if i % TOGETHER == TOGETHER - 1 or n > LARGE:
                 p.split()
         self._prepare(p, n, made, bias, layer, "1")
         self.gpu.run(p)
@@ -475,6 +479,11 @@ class Grid(Siglip):
     first = "attn.qkv"
     eps, theta = 1e-6, 10000.0
 
+    def __init__(self, path, tensor=True, most=USUAL_TOKENS):
+        """most is how many tokens an image can have."""
+        self.most = most
+        super().__init__(path, tensor)
+
     def read_config(self, path):
         c = json.loads((Path(path) / "config.json").read_text())
         reason = unsupported(c)
@@ -485,7 +494,7 @@ class Grid(Siglip):
         self.head, self.mlp = self.dim // self.heads, v["intermediate_size"]
         self.wide = -(-self.mlp // 64) * 64
         self.pool, self.side = v["spatial_merge_size"], math.isqrt(v["num_position_embeddings"])
-        self.room = -(-MOST_TOKENS * self.pool**2 // 64) * 64
+        self.room = -(-self.most * self.pool**2 // 64) * 64
 
     def _load_layers(self):
         dim, mlp = self.dim, self.mlp
@@ -659,12 +668,13 @@ def tower_of(config):
     return {"gemma4_unified": Patches, "gemma3": Siglip}.get(config["model_type"], Tower)
 
 
-def tower_bytes(path) -> int:
+def tower_bytes(path, image_tokens=USUAL_TOKENS) -> int:
     """About how much memory the images and sounds of a model take, or 0 without any."""
     config = json.loads((Path(path) / "config.json").read_text())
     if unsupported(config) and deaf(config):
         return 0
-    return tower_of(config).bytes_needed(path)
+    options = {"most": image_tokens} if config["model_type"] in QWEN else {}
+    return tower_of(config).bytes_needed(path, **options)
 
 
 # ---------------------------------------------------------------- messages
@@ -749,6 +759,7 @@ class Senses:
     def __init__(self, path, model):
         self.path, self.model = Path(path), model
         self.config = json.loads((self.path / "config.json").read_text())
+        self.qwen = self.config.get("model_type") in QWEN
         self.reasons = {"image": unsupported(self.config), "audio": deaf(self.config)}
         if not model.can_see:
             for kind, reason in self.reasons.items():
@@ -768,8 +779,9 @@ class Senses:
             piece = self.config["audio_config"]["audio_samples_per_token"]
             return Sound(self._samples(source), piece)
         v = self.config["vision_config"]
-        if self.config["model_type"] in QWEN:
-            sizes = v["patch_size"], v["spatial_merge_size"], MOST_TOKENS, None, LEAST_TOKENS
+        if self.qwen:
+            most = self.model.image_tokens
+            sizes = v["patch_size"], v["spatial_merge_size"], most, None, LEAST_TOKENS
         elif "model_patch_size" in v:
             sizes = v["model_patch_size"], 1, v["num_soft_tokens"]
         elif "image_size" in v:
@@ -802,8 +814,9 @@ class Senses:
             vectors = self._known.pop(item.digest, None)
             if vectors is None:
                 if self._tower is None:
+                    options = {"most": self.model.image_tokens} if self.qwen else {}
                     make = tower_of(self.config)
-                    self._tower = make(self.path, self.model.config.tensor)
+                    self._tower = make(self.path, self.model.config.tensor, **options)
                 make = self._tower.hear if isinstance(item, Sound) else self._tower.encode
                 vectors = self.model.stored(make(item))
             self._known[item.digest] = vectors
@@ -830,7 +843,7 @@ class Senses:
         parts = []
         for (kind, _), item in zip(media, items):
             begin, one, end = tokens_of[kind]
-            if self.config["model_type"] in QWEN:  # the template has the tokens around it
+            if self.qwen:  # the template has the tokens around it
                 parts.append((text.tokenizer.id_to_token(one), "", [one] * item.tokens))
                 continue
             # In Gemma 3, the template writes the first token, and newlines belong around it all.
@@ -844,7 +857,7 @@ class Senses:
         inserts = []
         for start, item in zip(starts, items):
             vectors = self._encode(item)
-            if self.config["model_type"] in QWEN:
+            if self.qwen:
                 inserts.append(Insert(start, vectors, item.digest, False, item.grid))
             else:
                 inserts.append(Insert(start + 1, vectors, item.digest, not isinstance(item, Sound)))
