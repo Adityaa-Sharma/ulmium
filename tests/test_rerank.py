@@ -32,7 +32,7 @@ def folder(tmp_path):
 def asked(folder, *pair):
     text = Text(folder)
     prepare(folder, text)
-    return text.decode(text.encode_pair(*pair))
+    return text.decode(text.encode_pair(*pair)[0])
 
 
 def test_name(folder):

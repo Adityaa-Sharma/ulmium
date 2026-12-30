@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
+from .encoder import Batches, Encoder, is_encoder
 from .engine import BLOCK_TOKENS, EngineError, Model, is_trained_guesser
 from .guess import ALWAYS, GUESSES, MOST_GUESSES, Draft, Guesser, Trained
 from .guide import Guides
@@ -51,6 +52,20 @@ class LLM:
             raise EngineError(f"guesses must be from 1 to {MOST_GUESSES}")
         path = resolve(model)
         self.text = Text(path)
+        self.draft = None
+        if is_encoder(json.loads((path / "config.json").read_text())):
+            if draft:
+                raise EngineError("this model makes no text that a draft model could guess")
+            # The other options are for the KV cache and for generating.
+            options = {k: v for k, v in options.items() if k in ("max_context", "tensor")}
+            self.model = Encoder(path, **options)
+            if rerank is not None and rerank != self.model.can_rank:
+                raise EngineError(
+                    f"this model {'cannot rank' if rerank else 'only ranks'} documents"
+                )
+            self.scheduler = Batches(self.model)
+            self.guides = Guides(self.text, self.model.config.vocab)
+            return
         if rerank or (rerank is None and answers_yes_or_no(model, path, self.text)):
             options["answers"] = prepare(path, self.text)
             if draft:
@@ -109,7 +124,10 @@ class LLM:
         return [self.text.decode(r.output) for r in self.run(requests)]
 
     def embed(self, texts: list[str | list[int]], dimensions: int | None = None) -> np.ndarray:
-        """Returns one unit-length vector per text, as rows of a float32 array."""
+        """Returns one vector per text, as rows of a float32 array.
+
+        They have unit length, unless the files of the model say that it does without.
+        """
         size = self.model.config.dim if dimensions is None else dimensions
         if size < 1:
             raise ValueError("dimensions must be at least 1")
@@ -126,8 +144,8 @@ class LLM:
         """
         if not self.model.can_rank:
             raise ValueError("this model cannot rank documents")
-        prompts = [self.text.encode_pair(query, d, instruction) for d in documents]
-        requests = self.run([Request(p, rank=True) for p in prompts])
+        pairs = [self.text.encode_pair(query, d, instruction) for d in documents]
+        requests = self.run([Request(ids, rank=True, types=types) for ids, types in pairs])
         return np.array([r.score for r in requests], np.float32)
 
     def hidden_states(self, text: str | list[int]) -> np.ndarray:
@@ -137,6 +155,8 @@ class LLM:
         first layer, and the last are what the last layer made, before the final norm.
         Nothing else can run at the same time.
         """
+        if isinstance(self.model, Encoder):
+            raise ValueError("this only works with language models")
         tokens = self.text.encode(text) if isinstance(text, str) else text
         model, pool, c = self.model, self.scheduler.pool, self.model.config
         if self.scheduler.busy:

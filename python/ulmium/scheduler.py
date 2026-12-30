@@ -45,6 +45,7 @@ class Request:
     embed: int = 0  # make a vector with this many dimensions instead of text
     guide: Guide | None = None  # makes the answer follow a schema
     rank: bool = False  # say how well a document fits a query instead, both are in the prompt
+    types: list[int] | None = None  # of the tokens, for encoders that tell two texts apart
 
     output: list[int] = field(default_factory=list, init=False)
     vector: np.ndarray | None = field(default=None, init=False)

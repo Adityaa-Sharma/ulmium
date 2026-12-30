@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 
 HERE = Path(__file__).parent
+STANDARD = "#include <metal_stdlib>\n"
 HEADERS = """#include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -27,6 +28,7 @@ def _library():
         ("error", s, []),
         ("create", p, []),
         ("destroy", None, [p]),
+        ("name", s, [p]),
         ("has_accelerators", i, [p]),
         ("library", i, [p, s, i]),
         ("pipeline", i, [p, i, s, p, i]),
@@ -70,6 +72,7 @@ class Gpu:
         if not self._handle:
             raise GpuError(self._error())
         self.has_accelerators = bool(self._lib.ulm_gpu_has_accelerators(self._handle))
+        self.name = self._lib.ulm_gpu_name(self._handle).decode()
         self._pipelines = {}
 
     def _error(self):
@@ -80,9 +83,10 @@ class Gpu:
             raise GpuError(self._error())
         return result
 
-    def compile(self, source):
-        text = (HEADERS + source).encode()
-        return self._check(self._lib.ulm_gpu_library(self._handle, text, 1))
+    def compile(self, source, tensor=True):
+        """tensor is whether it uses the neural accelerators."""
+        text = ((HEADERS if tensor else STANDARD) + source).encode()
+        return self._check(self._lib.ulm_gpu_library(self._handle, text, int(tensor)))
 
     def pipeline(self, library, name, *constants):
         key = library, name, constants

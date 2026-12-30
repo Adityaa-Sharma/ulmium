@@ -47,7 +47,11 @@ class Text:
     def __init__(self, path: str | Path):
         path = Path(path)
         self.file = str(path / "tokenizer.json")
-        self.tokenizer = Tokenizer.from_file(self.file).compile()
+        tokenizer = Tokenizer.from_file(self.file)
+        # Some files ask to cut or fill up every text. Too long ones get an error instead.
+        tokenizer.truncation = tokenizer.padding = None
+        self.tokenizer = tokenizer.compile()
+        self.lower = bool(self._read(path / "sentence_bert_config.json").get("do_lower_case"))
         cfg = self._read(path / "tokenizer_config.json")
         generation = self._read(path / "generation_config.json")
         eos = generation.get("eos_token_id") or self._read(path / "config.json").get("eos_token_id")
@@ -80,8 +84,6 @@ class Text:
         if (path / "chat_template.jinja").exists():
             template = (path / "chat_template.jinja").read_text()
         self.template, self.template_source = None, template or ""
-        # Models that rank documents replace this, see rerank.py.
-        self.encode_pair = None
         self.calls = self._call_format(template or "")  # how it writes tool calls, if it can
         found = {self.tokenizer.token_to_id(mark): mark for mark in CALL_MARKS}
         self.call_marks = {i: mark for i, mark in found.items() if i is not None}
@@ -117,7 +119,14 @@ class Text:
         return json.loads(path.read_text()) if path.exists() else {}
 
     def encode(self, text: str) -> list[int]:
-        return self.tokenizer.encode(text).ids
+        return self.tokenizer.encode(text.lower() if self.lower else text).ids
+
+    def encode_pair(self, query: str, document: str, instruction: str | None = None) -> tuple:
+        """Returns the tokens and their types. Language models replace this, see rerank.py."""
+        if instruction:
+            raise ValueError("this model does not take an instruction")
+        encoding = self.tokenizer.encode((query, document))
+        return encoding.ids, encoding.type_ids
 
     def decode(self, tokens: list[int]) -> str:
         return Detokenizer(self).add(tokens, True)

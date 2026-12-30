@@ -156,7 +156,7 @@ def ranker():
     model.can_rank, model.can_generate, model.can_embed = True, False, False
     model.relevance = lambda vector: float(vector[0])
     model.hidden = lambda slot, n: model.lengths.popleft()
-    text.encode_pair = lambda query, document, task: text.encode(f"{query}{document}{task or ''}")
+    text.encode_pair = lambda *texts: (text.encode("".join(t or "" for t in texts)), None)
     model.lengths = deque()
     submit = model.submit
 

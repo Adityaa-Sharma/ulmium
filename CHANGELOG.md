@@ -2,7 +2,10 @@
 
 ## Unreleased
 
-- Reranking with Qwen3-Reranker, through `/v1/rerank` or `LLM.rerank`
+- Embeddings with BERT, RoBERTa and XLM-RoBERTa models, such as all-MiniLM, BGE and multilingual E5,
+  and with EmbeddingGemma
+- Reranking with Qwen3-Reranker, and with BERT and RoBERTa models such as bge-reranker-v2-m3, through
+  `/v1/rerank` or `LLM.rerank`
 - Chat and completion requests to a model that only makes embeddings get a clearer error.
 
 ## 0.2.0
