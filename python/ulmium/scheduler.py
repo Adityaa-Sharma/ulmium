@@ -570,6 +570,9 @@ class Scheduler:
             at = end
         more = {}
         if given_rows:
+            # The smallest Gemma 4 models look up more than the vector that is replaced, and get
+            # that of the padding token.
+            tokens[given_rows] = 0
             more["given"] = given_rows, np.concatenate(vectors), ends
         if places is not None:
             more["places"] = places

@@ -21,6 +21,7 @@ from ulmium.scheduler import Scheduler
 from ulmium.server import create_app
 from ulmium.text import Text
 from ulmium.vision import (
+    Ears,
     Grid,
     ImageError,
     Patches,
@@ -28,6 +29,7 @@ from ulmium.vision import (
     Senses,
     Siglip,
     Sound,
+    Speech,
     Tower,
     deaf,
     fit,
@@ -126,10 +128,43 @@ def to_bfloat(a):
     return ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype(np.uint16)
 
 
+def quantized(rng, tensors, name, outputs, inputs):
+    """Adds a random matrix with 4 bits to the tensors, and returns what it stands for."""
+    codes = rng.integers(0, 16, (outputs, inputs // 64, 64))
+    scales = np.full((outputs, inputs // 64), 1 / 64)
+    words = codes.reshape(outputs, -1, 8) << (np.arange(8) * 4)
+    tensors[name + ".weight"] = "U32", words.sum(-1).astype(np.uint32)
+    tensors[name + ".scales"] = "BF16", to_bfloat(scales)
+    tensors[name + ".biases"] = "BF16", to_bfloat(scales * -7.5)
+    return ((codes - 7.5) / 64).reshape(outputs, inputs)
+
+
+def add_ranges(rng, small, tensors, name, same=None):
+    """Limits what a matrix reads, or gives it the same limits as another, and what it makes. These
+    are so close to zero that many numbers are beyond them."""
+    ends = np.round(rng.uniform(0.6, 1.6, 4) * 16) / 16 * [-1, 1, -1, 1]  # exact as bfloat
+    if same is not None:
+        ends[:2] = same
+    small.ranges[name] = ends
+    for x, end in zip(("input_min", "input_max", "output_min", "output_max"), ends, strict=True):
+        tensors[f"{name}.{x}"] = "BF16", to_bfloat(end).reshape(())
+    return ends[:2]
+
+
+def clipped(small, name, x, weights):
+    """x times a matrix, within the ranges if it has any."""
+    if name not in small.ranges:
+        return x @ weights.T
+    low, high, least, most = small.ranges[name]
+    return np.clip(np.clip(x, low, high) @ weights.T, least, most)
+
+
 class Small:
     """The files of a small random tower, and what it should make of an image."""
 
-    def __init__(self, folder, heads, head, mlp, kind="BF16", layers=5, text=96, most=40):
+    def __init__(
+        self, folder, heads, head, mlp, kind="BF16", layers=5, text=96, most=40, clips=False
+    ):
         rng = np.random.default_rng(heads)
         dim = heads * head
         self.heads, self.head, self.layers, self.dim = heads, head, layers, dim
@@ -141,7 +176,7 @@ class Small:
                 "intermediate_size": mlp, "num_hidden_layers": layers, "patch_size": 16,
                 "pooling_kernel_size": 3, "default_output_length": most, "rms_norm_eps": EPS,
                 "rope_parameters": {"rope_theta": 100.0}, "standardize": True,
-                "hidden_activation": "gelu_pytorch_tanh", "use_clipped_linears": False,
+                "hidden_activation": "gelu_pytorch_tanh", "use_clipped_linears": clips,
             },
         }  # fmt: skip
         shapes = {
@@ -175,14 +210,19 @@ class Small:
                 stored = a.astype(np.float16)
                 self.w[name] = stored.astype(np.float32)
             tensors[name] = kind, stored
-        name = "embed_vision.embedding_projection"
-        codes = rng.integers(0, 16, (text, dim // 64, 64))
-        scales = np.full((text, dim // 64), 1 / 64)
-        words = codes.reshape(text, -1, 8) << (np.arange(8) * 4)
-        tensors[name + ".weight"] = "U32", words.sum(-1).astype(np.uint32)
-        tensors[name + ".scales"] = "BF16", to_bfloat(scales)
-        tensors[name + ".biases"] = "BF16", to_bfloat(scales * -7.5)
-        self.w[name] = ((codes - 7.5) / 64).reshape(text, dim)
+        self.w["embed_vision.embedding_projection"] = quantized(
+            rng, tensors, "embed_vision.embedding_projection", text, dim
+        )
+        self.ranges = {}
+        for i in range(layers if clips else 0):
+            p = f"vision_tower.encoder.layers.{i}."
+            same = add_ranges(rng, self, tensors, p + "self_attn.q_proj")
+            for x in "kv":
+                add_ranges(rng, self, tensors, f"{p}self_attn.{x}_proj", same)
+            add_ranges(rng, self, tensors, p + "self_attn.o_proj")
+            same = add_ranges(rng, self, tensors, p + "mlp.gate_proj")
+            add_ranges(rng, self, tensors, p + "mlp.up_proj", same)
+            add_ranges(rng, self, tensors, p + "mlp.down_proj")
         self.write(folder, tensors)
 
     def write(self, folder, tensors):
@@ -225,7 +265,8 @@ class Small:
             p = f"vision_tower.encoder.layers.{i}."
 
             def product(x, name, p=p):
-                return x @ w[f"{p}{name}_proj.linear.weight"].T
+                name = f"{p}{name}_proj"
+                return clipped(self, name, x, w[name + ".linear.weight"])
 
             x = norm(h, w[p + "input_layernorm.weight"])
             q, k, v = (
@@ -259,14 +300,21 @@ def difference(a, b):
 @mac
 @pytest.mark.parametrize("tensor", [True, False])
 @pytest.mark.parametrize(
-    "heads, head, mlp, kind", [(8, 72, 1100, "BF16"), (2, 64, 256, "BF16"), (4, 32, 200, "F16")]
+    "heads, head, mlp, kind, clips",
+    [
+        (8, 72, 1100, "BF16", False),
+        (2, 64, 256, "BF16", False),
+        (4, 32, 200, "F16", False),
+        (3, 64, 300, "BF16", True),
+        (4, 80, 256, "F16", True),
+    ],
 )
-def test_tower(tmp_path, heads, head, mlp, kind, tensor):
+def test_tower(tmp_path, heads, head, mlp, kind, clips, tensor):
     try:
         Gpu()
     except GpuError as e:
         pytest.skip(str(e))
-    small = Small(tmp_path, heads, head, mlp, kind)
+    small = Small(tmp_path, heads, head, mlp, kind, clips=clips)
     tower = Tower(tmp_path, tensor=tensor)
     if tensor and not tower.tensor:
         pytest.skip("needs a GPU with neural accelerators")
@@ -278,6 +326,190 @@ def test_tower(tmp_path, heads, head, mlp, kind, tensor):
         assert difference(got, want) < 0.02
     few = Picture(picture_of(96, 48), 16, 3, 2)
     assert difference(tower.encode(few), small.encode(few)) < 0.02
+
+
+class SmallEars:
+    """The files of a small random conformer, and what it should make of a sound."""
+
+    WINDOW, TAPS = 5, 3
+
+    def __init__(self, folder, heads, head, kind="BF16", layers=5, text=96, clips=True, last=True):
+        """last is whether convolutions have the channels last, as MLX does it."""
+        rng = np.random.default_rng(heads)
+        dim, out = heads * head, 128
+        self.heads, self.head, self.layers, self.dim = heads, head, layers, dim
+        self.config = {
+            "model_type": "gemma4",
+            "audio_config": {
+                "model_type": "gemma4_audio", "hidden_size": dim, "num_attention_heads": heads,
+                "num_hidden_layers": layers, "attention_chunk_size": self.WINDOW,
+                "attention_context_left": self.WINDOW + 1, "attention_context_right": 0,
+                "attention_logit_cap": 50.0, "conv_kernel_size": self.TAPS, "hidden_act": "silu",
+                "residual_weight": 0.5, "rms_norm_eps": EPS, "output_proj_dims": out,
+                "subsampling_conv_channels": [6, 4], "use_clipped_linears": clips,
+            },
+        }  # fmt: skip
+        front = "audio_tower.subsample_conv_projection."
+        shapes = {
+            front + "layer0.conv.weight": (6, 3, 3, 1),
+            front + "layer0.norm.weight": (6,),
+            front + "layer1.conv.weight": (4, 3, 3, 6),
+            front + "layer1.norm.weight": (4,),
+            front + "input_proj_linear.weight": (dim, 32 * 4),
+            "audio_tower.output_proj.weight": (out, dim),
+            "audio_tower.output_proj.bias": (out,),
+        }
+        clipping = []
+        for i in range(layers):
+            p = f"audio_tower.layers.{i}."
+            matrices = {
+                f"self_attn.{x}": (dim, dim) for x in ("q_proj", "k_proj", "v_proj", "post")
+            }
+            matrices |= {"lconv1d.linear_start": (2 * dim, dim), "lconv1d.linear_end": (dim, dim)}
+            for x in ("feed_forward1.", "feed_forward2."):
+                matrices |= {x + "ffw_layer_1": (4 * dim, dim), x + "ffw_layer_2": (dim, 4 * dim)}
+                shapes[f"{p}{x}pre_layer_norm.weight"] = (dim,)
+                shapes[f"{p}{x}post_layer_norm.weight"] = (dim,)
+            shapes |= {f"{p}{x}.linear.weight": shape for x, shape in matrices.items()}
+            clipping += [p + x for x in matrices]
+            shapes[p + "self_attn.relative_k_proj.weight"] = dim, dim
+            shapes[p + "self_attn.per_dim_scale"] = (head,)
+            shapes[p + "lconv1d.depthwise_conv1d.weight"] = dim, self.TAPS, 1
+            for x in ("norm_pre_attn", "norm_post_attn", "norm_out", "lconv1d.pre_layer_norm",
+                      "lconv1d.conv_norm"):  # fmt: skip
+                shapes[f"{p}{x}.weight"] = (dim,)
+        self.w, self.ranges, tensors = {}, {}, {}
+        for name, shape in shapes.items():
+            size = 0.5 if len(shape) == 1 else np.prod(shape[1:]) ** -0.5
+            a = rng.standard_normal(shape) * size + (len(shape) == 1)
+            if kind == "BF16":
+                stored = to_bfloat(a)
+                self.w[name] = (stored.astype(np.uint32) << 16).view(np.float32).astype(np.float64)
+            else:
+                stored = a.astype(np.float16)
+                self.w[name] = stored.astype(np.float64)
+            if not last and len(shape) > 2:
+                stored = np.moveaxis(stored, -1, 1).copy()
+            tensors[name] = kind, stored
+        same = None
+        for name in clipping if clips else ():
+            shared = name.endswith(("k_proj", "v_proj"))
+            read = add_ranges(rng, self, tensors, name, same if shared else None)
+            same = read if name.endswith("q_proj") else same
+        name = "embed_audio.embedding_projection"
+        self.w[name] = quantized(rng, tensors, name, text, out)
+        Small.write(self, folder, tensors)
+
+    def hear(self, sound):
+        w, n = self.w, sound.tokens
+
+        def norm(x, name=None):
+            x = x / np.sqrt((x * x).mean(-1, keepdims=True) + EPS)
+            return x * w[name + ".weight"] if name else x
+
+        def swish(x):
+            return x / (1 + np.exp(-x))
+
+        def product(x, name):
+            return clipped(self, name, x, w[name + ".linear.weight"])
+
+        front = "audio_tower.subsample_conv_projection."
+        h = sound.features[..., None].astype(np.float64)
+        for i in (0, 1):
+            kernel, padded = w[f"{front}layer{i}.conv.weight"], np.pad(h, ((1, 1), (1, 1), (0, 0)))
+            h = np.array([
+                [np.einsum("oijc,ijc->o", kernel, padded[t : t + 3, f : f + 3])
+                 for f in range(0, padded.shape[1] - 2, 2)]
+                for t in range(0, len(padded) - 2, 2)
+            ])  # fmt: skip
+            h = h - h.mean(-1, keepdims=True)
+            h = (
+                h
+                / np.sqrt((h * h).mean(-1, keepdims=True) + EPS)
+                * w[f"{front}layer{i}.norm.weight"]
+            )
+            h = np.maximum(h, 0)
+        h = h.reshape(n, -1) @ w[front + "input_proj_linear.weight"].T
+        half = self.dim // 2
+        steps = 10000.0 ** (-np.arange(half) / (half - 1))
+        for i in range(self.layers):
+            p = f"audio_tower.layers.{i}."
+
+            def feed(h, f):
+                x = swish(product(norm(h, f + "pre_layer_norm"), f + "ffw_layer_1"))
+                return h + 0.5 * norm(product(x, f + "ffw_layer_2"), f + "post_layer_norm")
+
+            h = feed(h, p + "feed_forward1.")
+            a = p + "self_attn."
+            x = norm(h, p + "norm_pre_attn")
+            shape = n, self.heads, self.head
+            q, k, v = (product(x, f"{a}{y}_proj").reshape(shape) for y in "qkv")
+            q = q * np.log1p(np.exp(w[a + "per_dim_scale"])) / np.log(2) / np.sqrt(self.head)
+            k = k * np.log(1 + np.e) / np.log(2)
+            mixed = np.zeros(shape)
+            for t in range(n):
+                first = max(0, t - self.WINDOW + 1)
+                angles = (t - np.arange(first, t + 1))[:, None] * steps
+                far = np.concatenate([np.sin(angles), np.cos(angles)], 1)
+                far = (far @ w[a + "relative_k_proj.weight"].T).reshape(-1, *shape[1:])
+                s = np.einsum("hd,jhd->hj", q[t], k[first : t + 1] + far)
+                s = np.exp(50 * np.tanh(s / 50))
+                mixed[t] = np.einsum("hj,jhd->hd", s / s.sum(1, keepdims=True), v[first : t + 1])
+            h = h + norm(product(mixed.reshape(n, -1), a + "post"), p + "norm_post_attn")
+            c = p + "lconv1d."
+            x = product(norm(h, c + "pre_layer_norm"), c + "linear_start")
+            x = x[:, : self.dim] / (1 + np.exp(-x[:, self.dim :]))
+            x = np.pad(x, ((self.TAPS - 1, 0), (0, 0)))
+            taps = w[c + "depthwise_conv1d.weight"][..., 0]
+            x = np.array([(x[t : t + self.TAPS] * taps.T).sum(0) for t in range(n)])
+            h = h + product(swish(norm(x, c + "conv_norm")), c + "linear_end")
+            h = norm(feed(h, p + "feed_forward2."), p + "norm_out")
+        h = h @ w["audio_tower.output_proj.weight"].T + w["audio_tower.output_proj.bias"]
+        return norm(h) @ w["embed_audio.embedding_projection"].T
+
+
+@mac
+@pytest.mark.parametrize("tensor", [True, False])
+@pytest.mark.parametrize(
+    "heads, head, kind, clips, last",
+    [(4, 64, "BF16", True, True), (2, 32, "F16", True, False), (2, 128, "BF16", False, True)],
+)
+def test_ears(tmp_path, heads, head, kind, clips, last, tensor):
+    try:
+        Gpu()
+    except GpuError as e:
+        pytest.skip(str(e))
+    small = SmallEars(tmp_path, heads, head, kind, clips=clips, last=last)
+    ears = Ears(tmp_path, tensor=tensor)
+    if tensor and not ears.tensor:
+        pytest.skip("needs a GPU with neural accelerators")
+    rng = np.random.default_rng(5)
+    # A short sound after a long one must not hear what that has left.
+    for length in (40000, 9000, 1, 30001):
+        sound = Speech(rng.normal(0, 0.1, length))
+        want, got = small.hear(sound), ears.hear(sound)
+        assert got.shape == want.shape == (sound.tokens, 96)
+        assert difference(got, want) < 0.02
+
+
+def test_speech():
+    # Pieces of 20 ms start every 10 ms, the first before the sound. Four make a token.
+    for samples, pieces, tokens in [
+        (1, 1, 1), (160, 1, 1), (320, 1, 1), (321, 2, 1), (641, 4, 1), (801, 5, 2),
+        (16000, 99, 25), (480000, 2999, 750),
+    ]:  # fmt: skip
+        speech = Speech(np.zeros(samples))
+        assert (speech.features.shape, speech.tokens) == ((pieces, 128), tokens)
+        assert np.allclose(speech.features, np.log(0.001))
+        assert Speech.tokens_of(samples) == tokens
+    # A tone is loudest in the band around it. These are equally far apart in mel.
+    ends = 700 * (10 ** (np.linspace(0, 2595 * np.log10(1 + 8000 / 700), 130) / 2595) - 1)
+    for hertz in (500, 1500, 5000):
+        loud = Speech(np.sin(2 * np.pi * hertz * np.arange(8000) / 16000)).features[5:]
+        band = loud.mean(0).argmax()
+        assert ends[band] - 32 < hertz < ends[band + 2] + 32  # frequencies are 31 Hz apart
+    a, b = Speech(np.full(500, 0.1)), Speech(np.full(501, 0.1))
+    assert a.digest != b.digest and a.digest == Speech(np.full(500, 0.1)).digest
 
 
 class SmallSiglip:
@@ -628,14 +860,26 @@ def test_which_models_see_and_hear(tmp_path):
     both = json.loads((tmp_path / "config.json").read_text())
     assert unsupported(both) is None and deaf(both) is None and vision.tower_bytes(tmp_path) > 0
     assert "cannot hear" in deaf({"model_type": "llama"})
-    assert "yet" in deaf({"model_type": "gemma4", "audio_config": {"model_type": "gemma4_audio"}})
+    assert "yet" in deaf({"model_type": "gemma3n", "audio_config": {"model_type": "gemma3n_audio"}})
+
+
+def test_room_for_both_towers(tmp_path):
+    Small(tmp_path, 2, 64, 256, clips=True)
+    config = json.loads((tmp_path / "config.json").read_text())
+    see = vision.tower_bytes(tmp_path)
+    SmallEars(tmp_path, 2, 64)
+    config |= json.loads((tmp_path / "config.json").read_text())
+    hear = vision.tower_bytes(tmp_path)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    assert unsupported(config) is None and deaf(config) is None
+    assert vision.tower_bytes(tmp_path) == see + hear and min(see, hear) > 0
+    config["audio_config"]["attention_context_right"] = 2
+    assert "shape" in deaf(config)
 
 
 def test_models_without_a_tower():
     assert "cannot see" in unsupported({"model_type": "llama"})
     assert "yet" in unsupported({"model_type": "llava", "vision_config": {"model_type": "siglip"}})
-    small = {"model_type": "gemma4_vision", "use_clipped_linears": True}  # of E2B and E4B
-    assert "size of Gemma 4" in unsupported({"model_type": "gemma4", "vision_config": small})
 
 
 # ---------------------------------------------------------------- chats
@@ -701,6 +945,7 @@ def hearing(senses, tmp_path, monkeypatch):
     config = CONFIG | {
         "model_type": "gemma4_unified", "boa_token_id": HEAR, "audio_token_id": PIECE,
         "eoa_token_index": STOP, "audio_config": {"audio_samples_per_token": 640},
+        "text_config": {"use_bidirectional_attention": "vision"},
         "vision_config": {"model_patch_size": 48, "num_soft_tokens": 6},
     }  # fmt: skip
     (tmp_path / "config.json").write_text(json.dumps(config))
@@ -762,6 +1007,34 @@ def test_chats_with_sound(hearing):
     for bad in (np.zeros(0), np.zeros((2, 9)), np.arange(9), np.zeros(480001), np.array([np.nan])):
         with pytest.raises(SoundError):
             hearing.read(hearing.text, [], [("audio", bad)])
+
+
+def test_small_models_hear_and_see(senses, tmp_path, monkeypatch):
+    """E2B and E4B have a tower for each, and tokens of images do not see those after them."""
+    config = CONFIG | {
+        "boa_token_id": HEAR, "audio_token_id": PIECE, "eoa_token_id": STOP,
+        "text_config": {"use_bidirectional_attention": None},
+        "audio_config": {
+            "model_type": "gemma4_audio", "hidden_size": 64, "num_attention_heads": 1,
+            "attention_chunk_size": 12, "attention_context_left": 13,
+            "subsampling_conv_channels": [128, 32],
+        },
+    }  # fmt: skip
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    class FakeEars(vision.Tower):
+        def hear(self, sound):
+            senses.worked.append("sound")
+            return np.zeros((sound.tokens, DIM))
+
+    monkeypatch.setattr(vision, "Ears", FakeEars)
+    small = Senses(tmp_path, senses.model)
+    parts = [sound_part(wav(np.full(1500, 0.25))), image_part(url_of(gray(7)))]
+    asked, media = take_media([{"role": "user", "content": parts}])
+    tokens, (sound, image) = small.read(senses.text, asked, media)
+    assert tokens == [HEAR, *[PIECE] * 3, STOP, BEGIN, *[ONE] * 6, END, 900]
+    assert not image.whole and not sound.whole and len(sound.vectors) == 3
+    assert senses.worked == ["sound", 6]
 
 
 def test_models_that_only_see(senses):
