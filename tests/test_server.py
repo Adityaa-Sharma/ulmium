@@ -1,5 +1,6 @@
 import base64
 import json
+from collections import deque
 from types import SimpleNamespace
 
 import numpy as np
@@ -146,6 +147,81 @@ def test_bad_embedding_requests(client, body):
     assert r.status_code == 400 and r.json()["error"]["message"]
     # One bad text must not leave the server stuck.
     assert client.post("/v1/embeddings", json={"input": "hi"}).status_code == 200
+
+
+@pytest.fixture
+def ranker():
+    """Scores a pair with the number of its tokens."""
+    model, text = FakeModel(), FakeText()
+    model.can_rank, model.can_generate, model.can_embed = True, False, False
+    model.relevance = lambda vector: float(vector[0])
+    model.hidden = lambda slot, n: model.lengths.popleft()
+    text.encode_pair = lambda query, document, task: text.encode(f"{query}{document}{task or ''}")
+    model.lengths = deque()
+    submit = model.submit
+
+    def spy(tokens, pos, *rest):
+        rows = rest[5]
+        model.lengths.append(np.array([[pos[r] + 1] * DIM for r in rows], np.float32))
+        return submit(tokens, pos, *rest)
+
+    model.submit = spy
+    app = create_app(Scheduler(model), text, "fake")
+    yield TestClient(app)
+    app.state.worker.stop()
+
+
+@pytest.mark.parametrize("path", ["/v1/rerank", "/v2/rerank", "/rerank"])
+def test_rerank(ranker, path):
+    documents = ["bb", "dddd", {"text": "ccc"}, ""]
+    body = {"model": "x", "query": "q", "documents": documents}
+    r = ranker.post(path, json=body).json()
+    assert [(d["index"], d["relevance_score"]) for d in r["results"]] == [
+        (1, 5),
+        (2, 4),
+        (0, 3),
+        (3, 1),
+    ]
+    assert [d["document"]["text"] for d in r["results"]] == ["dddd", "ccc", "bb", ""]
+    assert r["usage"] == {"prompt_tokens": 13, "total_tokens": 13} and r["model"] == "fake"
+    r = ranker.post(path, json=body | {"top_n": 2, "return_documents": False}).json()
+    assert r["results"] == [{"index": 1, "relevance_score": 5}, {"index": 2, "relevance_score": 4}]
+    r = ranker.post(path, json=body | {"instruction": "now", "top_n": 9, "documents": "a"}).json()
+    assert [d["relevance_score"] for d in r["results"]] == [5]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"query": ""},
+        {"query": ["q"]},
+        {"documents": []},
+        {"documents": None},
+        {"documents": ["a", 5]},
+        {"documents": [{"image": "a"}]},
+        {"documents": ["a", "b" * 100]},
+        {"top_n": -1},
+        {"instruction": 5},
+    ],
+)
+def test_bad_rerank_requests(ranker, change):
+    good = {"query": "q", "documents": ["a"]}
+    r = ranker.post("/v1/rerank", json=good | change)
+    assert r.status_code == 400 and r.json()["error"]["message"]
+    assert ranker.post("/v1/rerank", json=good).status_code == 200
+
+
+def test_requests_that_a_model_cannot_answer(client, ranker):
+    chat = {"messages": [{"role": "user", "content": "hi"}]}
+    for path, body in [
+        ("/v1/chat/completions", chat),
+        ("/v1/completions", {"prompt": "hi"}),
+        ("/v1/embeddings", {"input": "hi"}),
+    ]:
+        r = ranker.post(path, json=body)
+        assert r.status_code == 400 and "only ranks documents" in r.json()["error"]["message"]
+    r = client.post("/v1/rerank", json={"query": "q", "documents": ["a"]})
+    assert r.status_code == 400 and "cannot rank" in r.json()["error"]["message"]
 
 
 def test_stop_strings_across_pieces():

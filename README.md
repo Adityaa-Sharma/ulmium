@@ -200,6 +200,30 @@ layers made of them. `llm.hidden_states(text)` returns that as an array
 `[layers + 1][tokens][dim]`, from the embeddings to the output of the last layer, before the
 final norm.
 
+### Reranking
+
+Qwen3-Reranker says how well each of your documents answers a query, from 0 to 1:
+
+```sh
+ulmium serve mlx-community/Qwen3-Reranker-0.6B-4bit
+curl http://localhost:8000/v1/rerank -H "Content-Type: application/json" -d '{
+  "query": "What is the capital of China?",
+  "documents": ["Gravity attracts bodies.", "The capital of China is Beijing."],
+  "top_n": 1
+}'
+```
+
+The results are sorted, best first, in the format that Jina and vLLM use. `instruction` can say what
+to look for, and `"return_documents": false` leaves the texts out. In Python:
+
+```python
+llm = LLM("mlx-community/Qwen3-Reranker-0.6B-4bit")
+scores = llm.rerank("What is the capital of China?", ["Gravity attracts bodies.", "Beijing"])
+```
+
+Nothing in the config of such a model tells it from a chat model, so Ulmium looks at its other
+files and its name. If that fails, use `ulmium serve --rerank` or `LLM(model, rerank=True)`.
+
 ### Images
 
 ```sh
@@ -244,6 +268,7 @@ Ulmium loads 4-bit and 8-bit MLX checkpoints of these families of language model
 | Mistral Small 3 | tested with small random models only |
 | Llama | Llama-3.2-1B |
 | Qwen3-Embedding | 0.6B |
+| Qwen3-Reranker | 0.6B |
 
 And these models for images and videos:
 
@@ -288,7 +313,7 @@ Ulmium is young and changes quickly. These are missing:
 - Prompts with images or sound
 - Changing images, starting videos from an image, and LoRAs
 - Images and videos through the server
-- Reranking models, and embedding models that average their tokens
+- Reranking models other than Qwen3-Reranker, and embedding models that average their tokens
 - The smallest Gemma 4 models (E2B and E4B)
 
 ## Develop

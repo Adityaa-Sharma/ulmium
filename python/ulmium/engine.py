@@ -491,6 +491,40 @@ def read_header(path: Path) -> tuple[dict, int]:
     return header, 8 + size
 
 
+def matrix_rows(files: list[Path], name: str, rows: list[int], group: int = 64) -> np.ndarray:
+    """Some rows of a matrix with 4 or 8 bits, or of one that is not quantized, as float32."""
+    found = {}
+    for file in files:
+        header, start = read_header(file)
+        found |= {k: (file, start, v) for k, v in header.items() if k.startswith(name + ".")}
+
+    def read(part):
+        if f"{name}.{part}" not in found:
+            raise EngineError(f"missing tensor {name}.{part}")
+        file, start, info = found[f"{name}.{part}"]
+        first, last = info["data_offsets"]
+        raw = np.memmap(file, np.uint8, "r", start + first, (last - first,))
+        raw = raw.reshape(info["shape"][0], -1)[rows]
+        if info["dtype"] == "BF16":
+            return from_bfloat(raw.view(np.uint16))
+        if info["dtype"] in ("F16", "F32"):
+            return raw.view({"F16": np.float16, "F32": np.float32}[info["dtype"]]).astype(
+                np.float32
+            )
+        return raw
+
+    weight = read("weight")
+    if f"{name}.scales" not in found:
+        return weight
+    scales, biases = read("scales"), read("biases")
+    if weight.shape[1] * 2 == scales.shape[1] * group:
+        weight = np.stack([weight & 15, weight >> 4], -1)
+    elif weight.shape[1] != scales.shape[1] * group:
+        raise EngineError(f"{name} must have 4 or 8 bits, in groups of {group}")
+    weight = weight.reshape(*scales.shape, group).astype(np.float32)
+    return (weight * scales[..., None] + biases[..., None]).reshape(len(rows), -1)
+
+
 class Model:
     """A quantized Llama, Mistral, Qwen or Gemma checkpoint in the MLX safetensors format."""
 
@@ -505,13 +539,15 @@ class Model:
         int8: bool = True,
         reserved: int = 0,
         guesser: str | Path | None = None,
+        answers: tuple[int, int] | None = None,
     ):
         """tensor=False keeps to the kernels for GPUs without neural accelerators.
 
         int8 rounds activations to 8 bits in steps of more than 32 tokens, which only the
         accelerators can do. Prompts are read faster, with slightly different results.
         reserved is memory in bytes that another model takes. guesser is a small model that was
-        trained to guess what this one says, see guess.py.
+        trained to guess what this one says, see guess.py. answers are the tokens for yes and no
+        of a model that only ranks documents, see rerank.py.
         """
         self._handle = None
         path = Path(path)
@@ -607,6 +643,14 @@ class Model:
         if not files:
             raise EngineError(f"no safetensors files in {path}")
         headers = [read_header(f) for f in files]
+        self.can_rank = answers is not None
+        if self.can_rank:
+            # Only two logits count, so the output layer is not needed.
+            self.can_generate = self.can_embed = False
+            untied = any("lm_head.weight" in h for h, _ in headers)
+            head = "lm_head" if untied else "model.embed_tokens"
+            yes, no = matrix_rows(files, head, list(answers), group)
+            self.verdict = yes - no
         if not any(k.startswith(prefix) for h, _ in headers for k in h):
             prefix = ""
         headers = [
@@ -891,6 +935,10 @@ class Model:
     def hidden(self, slot: int, rows: int) -> np.ndarray:
         """Copies the hidden states that a finished step kept, as float32."""
         return self._read(self._lib.ulm_hidden(self._handle, slot), 0, rows, self.config.dim)
+
+    def relevance(self, hidden: np.ndarray) -> float:
+        """How likely the answer is yes and not no, from the hidden state before it."""
+        return float(1 / (1 + np.exp(-(hidden @ self.verdict))))
 
     def set_trace(self, on: bool):
         """While on, every step keeps the hidden states between the layers. See trace."""

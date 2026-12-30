@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Reranking with Qwen3-Reranker, through `/v1/rerank` or `LLM.rerank`
+- Chat and completion requests to a model that only makes embeddings get a clearer error.
+
 ## 0.2.0
 
 More models, answers that follow a JSON schema, tool calls, and single answers of large Qwen models

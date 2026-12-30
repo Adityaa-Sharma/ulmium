@@ -173,6 +173,12 @@ def main():
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--name", help="model name to report")
+    p.add_argument(
+        "--rerank",
+        action="store_true",
+        default=None,
+        help="the model is a Qwen3-Reranker, if its files and name do not say so",
+    )
 
     p = command("generate", generate, "answer one prompt")
     p.add_argument("prompt")
@@ -233,6 +239,7 @@ def main():
             int8=args.int8,
             draft=args.draft,
             guesses=args.guesses,
+            rerank=getattr(args, "rerank", None),
         )
     except EngineError as error:
         sys.exit(f"error: {error}")

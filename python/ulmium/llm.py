@@ -1,4 +1,4 @@
-"""Offline generation and embeddings."""
+"""Offline generation, embeddings and reranking."""
 
 import json
 from pathlib import Path
@@ -8,6 +8,7 @@ import numpy as np
 from .engine import BLOCK_TOKENS, EngineError, Model, is_trained_guesser
 from .guess import ALWAYS, GUESSES, MOST_GUESSES, Draft, Guesser, Trained
 from .guide import Guides
+from .rerank import answers_yes_or_no, prepare
 from .scheduler import Request, Scheduler
 from .text import Text
 
@@ -29,18 +30,31 @@ class LLM:
     >>> llm.generate(["The capital of France is"], max_tokens=16)
     """
 
-    def __init__(self, model: str, draft: str | None = None, guesses: int | None = None, **options):
+    def __init__(
+        self,
+        model: str,
+        draft: str | None = None,
+        guesses: int | None = None,
+        rerank: bool | None = None,
+        **options,
+    ):
         """draft is a small model with the same tokens, or a guesser trained for this model. While
         there is only one request, it guesses what the large one will say, which can then check
         several tokens at a time.
         guesses is how many, from 1 to 7. The default is 7 with a trained guesser, and otherwise
         4. With a small model, 6 or 7 are faster for texts that are easy to guess, but the large
         one rounds differently then, which can change an answer.
+        rerank says whether the model is one that ranks documents. By default, its files and its
+        name decide.
         """
         if guesses is not None and not 1 <= guesses <= MOST_GUESSES:
             raise EngineError(f"guesses must be from 1 to {MOST_GUESSES}")
         path = resolve(model)
         self.text = Text(path)
+        if rerank or (rerank is None and answers_yes_or_no(model, path, self.text)):
+            options["answers"] = prepare(path, self.text)
+            if draft:
+                raise EngineError("a model that ranks documents has no use for a draft model")
         guesser = None
         if draft:
             guesser = resolve(draft)
@@ -102,6 +116,19 @@ class LLM:
         prompts = [self.text.encode(t) if isinstance(t, str) else t for t in texts]
         requests = self.run([Request(p, embed=size) for p in prompts])
         return np.array([r.vector for r in requests], np.float32).reshape(-1, size)
+
+    def rerank(
+        self, query: str, documents: list[str], instruction: str | None = None
+    ) -> np.ndarray:
+        """Returns how well each document fits the query, as float32. Higher is better.
+
+        Some models take an instruction, which says in English what to look for.
+        """
+        if not self.model.can_rank:
+            raise ValueError("this model cannot rank documents")
+        prompts = [self.text.encode_pair(query, d, instruction) for d in documents]
+        requests = self.run([Request(p, rank=True) for p in prompts])
+        return np.array([r.score for r in requests], np.float32)
 
     def hidden_states(self, text: str | list[int]) -> np.ndarray:
         """Returns the hidden states of a text between all layers, as float32.
