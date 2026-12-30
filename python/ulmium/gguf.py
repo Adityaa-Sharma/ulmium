@@ -919,7 +919,8 @@ def choose(names: list[str], wanted: str = "") -> list[str]:
     for name in sorted(names):
         stem = _PART.sub("", name).removesuffix(".gguf")
         last = stem.rsplit("/", 1)[-1].lower()
-        if name.endswith(".gguf") and not last.startswith(("mmproj", "mtp-", "imatrix")):
+        other = "mmproj" in last or last.startswith(("mtp-", "dflash-", "imatrix"))
+        if name.endswith(".gguf") and not other:
             models.setdefault(stem, []).append(name)
     if not models:
         raise EngineError("there are no models in GGUF format")

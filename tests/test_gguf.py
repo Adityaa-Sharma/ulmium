@@ -841,7 +841,8 @@ def test_choose():
     assert gguf.choose(names, "q4_0") == ["m-Q4_0.gguf"]
     assert gguf.choose(names, "UD-Q4_K_M") == ["m-UD-Q4_K_M.gguf"]
     assert gguf.choose(names, "Q8_0") == sorted(names[-2:])
-    assert gguf.choose(["mmproj-F16.gguf", "only-Q6_K.gguf"]) == ["only-Q6_K.gguf"]
+    others = ["mmproj-F16.gguf", "only-mmproj-f16.gguf", "MTP/dflash-only-Q4_K_M.gguf"]
+    assert gguf.choose([*others, "only-Q6_K.gguf"]) == ["only-Q6_K.gguf"]
     with pytest.raises(EngineError, match="no single model matches 'Q5_0'.*m-Q4_0, m-Q4_K_M"):
         gguf.choose(names, "Q5_0")
     with pytest.raises(EngineError, match="no models"):
