@@ -288,6 +288,28 @@ write_png("fox.png", model.generate("a red fox in fresh snow", height=1024, widt
 Z-Image-Turbo is published with 32-bit weights, a download of 33 GB. Ulmium rounds them to 8
 bits while it loads them, so it needs about 13 GB of memory.
 
+### Changing images
+
+FLUX.2 klein looks at one or more images and follows what the prompt says about them:
+
+```sh
+ulmium image mflux-community/flux2-klein-4b-mflux-q8 "make the fox blue" --image fox.png -o blue.png
+ulmium image mflux-community/flux2-klein-4b-mflux-q8 "put the fox of image 1 on the boat of image 2" \
+  --image fox.png --image boat.jpg
+```
+
+Z-Image-Turbo cannot do that, as it was made for text only. It can start from one image instead of
+pure noise. `--strength` says how much may change, from just above 0 to 1. The prompt then describes
+the whole result. The default of 0.6 keeps the scene and changes details, and another style needs
+about 0.9:
+
+```sh
+ulmium image Tongyi-MAI/Z-Image-Turbo "an oil painting of a fox in the snow" --image fox.png --strength 0.9
+```
+
+In Python, pass `images=["fox.png"]` to `generate`, as files, bytes or arrays. PNG, JPEG and WebP
+work. Without a size, the result has the shape of the first image, with at most a megapixel.
+
 ### Videos with sound
 
 ```sh
@@ -412,7 +434,7 @@ Ulmium is young and changes quickly. These are missing:
 - GGUF files with 2-bit or 3-bit weights, or of gpt-oss, Qwen4 and Mistral Small 3
 - Prompts with images for models other than Gemma 4 12B and 26B-A4B, prompts with sound for
   models other than the 12B, and either of them with GGUF files
-- Changing images, and starting videos from an image
+- Starting videos from an image
 - Images and videos through the server
 - The smallest Gemma 4 models (E2B and E4B)
 

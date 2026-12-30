@@ -1,5 +1,6 @@
-"""Makes images from text."""
+"""Makes images from text and other images."""
 
+import io
 import struct
 import time
 import zlib
@@ -13,7 +14,7 @@ from .engine import EngineError
 from .llm import resolve
 from .qwen3 import TextEncoder
 from .text import Text
-from .vae import Decoder
+from .vae import Decoder, Encoder
 
 
 def write_png(path, pixels: np.ndarray):
@@ -34,6 +35,57 @@ def write_png(path, pixels: np.ndarray):
     Path(path).write_bytes(
         b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", body) + chunk(b"IEND", b"")
     )
+
+
+MOST_PIXELS = 64 << 20  # of an image that is still to be decoded
+FORMATS = "PNG", "JPEG", "WEBP"
+SEEN = 1024 * 1024  # larger images are made smaller before a model sees them
+
+
+def read_image(source) -> np.ndarray:
+    """Reads [height][width][3] of 8 bits from a file or bytes. What is transparent gets white."""
+    from PIL import Image, ImageOps
+
+    try:
+        file = io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source
+        with Image.open(file, formats=FORMATS) as image:
+            if image.width * image.height > MOST_PIXELS:
+                raise ValueError(f"images can have at most {MOST_PIXELS >> 20} megapixels")
+            image = ImageOps.exif_transpose(image)
+            if image.has_transparency_data:
+                image = image.convert("RGBA")
+                image = Image.alpha_composite(Image.new("RGBA", image.size, "white"), image)
+            return np.array(image.convert("RGB"))
+    except FileNotFoundError:
+        raise ValueError(f"there is no image {source}") from None
+    except Image.UnidentifiedImageError:
+        raise ValueError(f"not an image, or not one of {', '.join(FORMATS)}") from None
+    except (Image.DecompressionBombError, OSError, SyntaxError) as e:
+        raise ValueError(f"cannot read the image: {e}") from None
+
+
+def seen_size(height: int, width: int) -> tuple[int, int]:
+    """The size at which a model sees an image, before its sides are cut to multiples of 16."""
+    if height * width > SEEN:
+        factor = (SEEN / (height * width)) ** 0.5
+        height, width = round(height * factor), round(width * factor)
+    if min(height, width) < 16:
+        raise ValueError("an image to start from needs sides of 16 pixels or more")
+    return height, width
+
+
+def cut(pixels: np.ndarray, height: int, width: int) -> np.ndarray:
+    """The middle of an image."""
+    y, x = (pixels.shape[0] - height) // 2, (pixels.shape[1] - width) // 2
+    return pixels[y : y + height, x : x + width]
+
+
+def scaled(pixels: np.ndarray, height: int, width: int) -> np.ndarray:
+    from PIL import Image
+
+    if pixels.shape[:2] == (height, width):
+        return pixels
+    return np.array(Image.fromarray(pixels).resize((width, height), Image.Resampling.LANCZOS))
 
 
 def shifted(steps: int, mu: float) -> np.ndarray:
@@ -58,10 +110,13 @@ class Flux2:
         self.transformer = flux2.Transformer(k, weights)
         vae = Checkpoint(path / "vae")
         self.decoder = Decoder(k, vae)
+        self.encoder_of_images = lambda: Encoder(k, vae)
         self.mean = vae.read("bn.running_mean")
         self.deviation = np.sqrt(vae.read("bn.running_var") + 1e-4)
         weight = vae.read("post_quant_conv.weight")
         self.mix = weight.reshape(len(weight), -1), vae.read("post_quant_conv.bias")
+        weight = vae.read("quant_conv.weight")
+        self.unmix = weight.reshape(len(weight), -1), vae.read("quant_conv.bias")
 
     @staticmethod
     def levels(steps: int, tokens: int) -> np.ndarray:
@@ -90,6 +145,13 @@ class Flux2:
         x = x.transpose(0, 3, 1, 4, 2).reshape(height * 2, width * 2, -1)
         return x @ self.mix[0].T + self.mix[1]
 
+    def pack(self, x: np.ndarray) -> np.ndarray:
+        """The reverse: [height][width][channels] of what the encoder makes."""
+        x = (x @ self.unmix[0].T + self.unmix[1])[:, :, : self.CHANNELS // 4]
+        height, width, _ = x.shape
+        x = x.reshape(height // 2, 2, width // 2, 2, -1).transpose(0, 2, 4, 1, 3)
+        return (x.reshape(height // 2, width // 2, -1) - self.mean) / self.deviation
+
 
 class ZImage:
     """Z-Image-Turbo. Its weights become 8-bit while they load."""
@@ -103,7 +165,9 @@ class ZImage:
         self.text = Text(path / "tokenizer")
         self.encoder = TextEncoder(k, Checkpoint(path / "text_encoder"), 35, "model.")
         self.transformer = zimage.Transformer(k, weights)
-        self.decoder = Decoder(k, Checkpoint(path / "vae"))
+        vae = Checkpoint(path / "vae")
+        self.decoder = Decoder(k, vae)
+        self.encoder_of_images = lambda: Encoder(k, vae)
 
     @staticmethod
     def levels(steps: int, tokens: int) -> np.ndarray:
@@ -122,6 +186,13 @@ class ZImage:
     def unpack(tokens: np.ndarray, height: int, width: int) -> np.ndarray:
         x = tokens.reshape(height, width, 2, 2, -1).transpose(0, 2, 1, 3, 4)
         return x.reshape(height * 2, width * 2, -1) / 0.3611 + 0.1159
+
+    @staticmethod
+    def pack(x: np.ndarray) -> np.ndarray:
+        x = (x[:, :, :16] - 0.1159) * 0.3611
+        height, width, _ = x.shape
+        x = x.reshape(height // 2, 2, width // 2, 2, -1).transpose(0, 2, 1, 3, 4)
+        return x.reshape(height // 2, width // 2, -1)
 
 
 class ImageModel:
@@ -148,6 +219,7 @@ class ImageModel:
             raise EngineError(f"{model} is not an image model we know")
         self.kernels = Kernels(int8)
         self.model = kind(path, self.kernels, loras)
+        self.encoder = None  # loaded with the first image
 
     def decode(self, tokens: np.ndarray, height: int, width: int) -> np.ndarray:
         """Pixels of the latents of height x width tokens."""
@@ -155,14 +227,46 @@ class ImageModel:
         pixels = self.model.decoder(latents)
         return np.rint(np.clip(pixels * 127.5 + 127.5, 0, 255)).astype(np.uint8)
 
-    def generate(self, prompt: str, height=1024, width=1024, steps=None, seed=0, noise=None):
-        """Returns [height][width][3] of 8 bits. noise replaces the random start."""
+    def encode(self, pixels: np.ndarray) -> np.ndarray:
+        """Latents of an image, as [height / 16][width / 16][channels]."""
+        if self.encoder is None:
+            self.encoder = self.model.encoder_of_images()
+        return self.model.pack(self.encoder(pixels / np.float32(127.5) - 1)).astype(np.float32)
+
+    def generate(self, prompt: str, height=None, width=None, steps=None, seed=0, noise=None,
+                 images=(), strength=None):  # fmt: skip
+        """Returns [height][width][3] of 8 bits. noise replaces the random start.
+
+        images are files, bytes, or arrays like the result. FLUX.2 klein looks at them and follows
+        the prompt, as in "make the fox of image 1 blue". Z-Image-Turbo starts from one image
+        instead, with noise on it. strength says how much of it may change, up to 1 for all.
+        Without a height and width, the result has the shape of the first image.
+        """
         model = self.model
         steps = model.STEPS if steps is None else steps
-        if height % 16 or width % 16 or min(height, width) < 64:
-            raise ValueError("the sides of an image must be multiples of 16, and 64 or more")
         if steps < 1:
             raise ValueError("an image needs at least one step")
+        if (height is None) != (width is None):
+            raise ValueError("give both the height and the width, or none of them")
+        starts = isinstance(model, ZImage)
+        if starts and len(images) > 1:
+            raise ValueError("Z-Image-Turbo can start from one image only")
+        if strength is None:
+            strength = 0.6
+        elif not (starts and images):
+            raise ValueError("a strength needs Z-Image-Turbo and an image to start from")
+        if not 0 < strength <= 1:
+            raise ValueError("the strength must be more than 0, and at most 1")
+        images = [x if isinstance(x, np.ndarray) else read_image(x) for x in images]
+        for x in images:
+            if x.dtype != np.uint8 or x.ndim != 3 or x.shape[2] != 3:
+                raise ValueError("an image must be [height][width][3] of 8 bits")
+        sizes = [seen_size(*x.shape[:2]) for x in images]
+        if height is None:
+            height, width = [n // 16 * 16 for n in sizes[0]] if images else (1024, 1024)
+        if height % 16 or width % 16 or min(height, width) < 64:
+            raise ValueError("the sides of an image must be multiples of 16, and 64 or more")
+
         start = time.perf_counter()
         text = model.encode(prompt)
         encoded = time.perf_counter()
@@ -171,15 +275,34 @@ class ImageModel:
         if noise is None:
             noise = np.random.default_rng(seed).standard_normal((h * w, model.CHANNELS))
         x = np.array(noise, np.float32)
-        model.transformer.start(text, h, w, model.times(levels[:-1]))
-        for i in range(steps):
+        more = {}
+        if images and starts:
+            # As large as it must be to cover the result.
+            pixels = images[0]
+            factor = max(height / pixels.shape[0], width / pixels.shape[1])
+            size = [
+                max(round(n * factor), m)
+                for n, m in zip(pixels.shape[:2], (height, width), strict=True)
+            ]
+            clean = self.encode(cut(scaled(pixels, *size), height, width)).reshape(x.shape)
+            levels = levels[steps - max(1, round(steps * strength)) :]
+            x = np.float32(levels[0]) * x + np.float32(1 - levels[0]) * clean
+        elif images:
+            more["references"] = [
+                self.encode(cut(scaled(pixels, *size), *(n // 16 * 16 for n in size)))
+                for pixels, size in zip(images, sizes, strict=True)
+            ]
+        seen = time.perf_counter()
+        model.transformer.start(text, h, w, model.times(levels[:-1]), **more)
+        for i in range(len(levels) - 1):
             x += np.float32(levels[i + 1] - levels[i]) * model.transformer.step(i, x)
         denoised = time.perf_counter()
         pixels = self.decode(x, h, w)
         end = time.perf_counter()
         self.seconds = {
             "text": encoded - start,
-            "steps": denoised - encoded,
+            "images": seen - encoded,
+            "steps": denoised - seen,
             "decode": end - denoised,
             "total": end - start,
         }
