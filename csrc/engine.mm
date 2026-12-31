@@ -1974,6 +1974,12 @@ bool find_lookup(ulm_engine* m) {
     }
     m->tables.push_back(table);
   }
+  // Only now is it known how many bits the rows have.
+  const uint64_t row = parts[0] + parts[1] + parts[2];
+  for (Slot& s : m->slots) {
+    s.looked = m->allocate((uint64_t)c.max_tokens * table_count(c.lookup) * row);
+    if (!s.looked) return !fail("not enough memory for the lookups");
+  }
   m->look_up = m->pipeline("look_up", 0, 0, false, 1, 1, 1, false,
                            parts[0] == (uint64_t)c.lookup.width * c.bits / 8 ? 0 : kOtherBits);
   m->gate_lookups = m->pipeline("gate_lookups");
@@ -1991,9 +1997,12 @@ bool find_lookup(ulm_engine* m) {
 }
 
 // Reads the rows that the tokens of a step find in the tables.
-bool read_rows(ulm_engine* m, const std::vector<std::array<uint64_t, ULM_TABLES>>& rows, char* to) {
+bool read_rows(ulm_engine* m, const std::vector<std::array<uint64_t, ULM_TABLES>>& rows,
+               id<MTLBuffer> looked) {
   const auto parts = row_parts(m);
   const size_t row = parts[0] + parts[1] + parts[2], count = m->tables.size();
+  if (rows.size() * count * row > looked.length) return false;
+  char* to = (char*)looked.contents;
   std::atomic<bool> ok{true}, *done = &ok;  // a block cannot hold it itself
   dispatch_apply(rows.size() * count, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
                  ^(size_t i) {
@@ -2061,7 +2070,7 @@ void start_lookup(ulm_engine* m, Slot& s, const Slot& before, const int32_t* tok
         }
         if (t.use.keep_at == t.pos + 1) m->said[t.use.keep_in] = said;
       }
-      if (!read_rows(m, rows, (char*)slot->looked.contents)) slot->lost = true;
+      if (!read_rows(m, rows, slot->looked)) slot->lost = true;
       m->looked.signaledValue = value;
     }
   });
@@ -2443,10 +2452,6 @@ ulm_engine* ulm_create(const ulm_config* config, const char* source, const int32
       s.runs = m->allocate(n * 8);
       s.states = m->allocate(n * sizeof(ulm_state));
       s.stretches = m->allocate(n * 8);
-      if (found) {
-        const auto parts = row_parts(m);
-        s.looked = m->allocate(n * table_count(c.lookup) * (parts[0] + parts[1] + parts[2]));
-      }
       s.tables = m->allocate((uint64_t)c.max_tokens * c.max_blocks * 4);
       s.out_rows = m->allocate(c.max_outputs * 4);
       s.hidden_rows = m->allocate(n * 4);
